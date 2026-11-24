@@ -1,0 +1,846 @@
+import type { Bounds, DesignFile, ImportProgress } from '../shared/design.js'
+import type { EditDocument, EditSaveResult } from '../shared/edit.js'
+import {
+  boundsFromDrag,
+  commitEdit,
+  createNode,
+  deleteEdit,
+  effectiveBounds,
+  emptyEditDocument,
+  historyOf,
+  hitTestScene,
+  moveWithDescendants,
+  reconcileEdits,
+  redoEdit,
+  resizeEdit,
+  resizeImported,
+  setEditProperty,
+  setImportedBounds,
+  setImportedContent,
+  setImportedFill,
+  setImportedFontSize,
+  setImportedName,
+  undoEdit,
+  type EditHistory,
+  type ResizeHandle
+} from './edit-model.js'
+import { mountInspector, type InspectorProperty } from './inspector.js'
+import { markSelected, renderLayerTree, resetLayerState } from './layers.js'
+import { applyWheel, fitView, unionBounds, worldPoint, type ViewState } from './view.js'
+
+export interface ViewerElements {
+  pageSelect: HTMLSelectElement
+  pageList: HTMLElement
+  pageSearch: HTMLInputElement
+  fileName: HTMLElement
+  layers: HTMLElement
+  toolbar: HTMLElement
+  inspector: HTMLElement
+  viewport: HTMLElement
+  world: HTMLElement
+}
+
+export interface ViewerHost {
+  saveEdits(document: EditDocument): Promise<EditSaveResult>
+  setStatus(message: string): void
+}
+
+export interface Viewer {
+  setFile(file: DesignFile, edits: EditDocument): void
+  applyProgress(progress: ImportProgress): void
+}
+
+type ToolName = 'move' | 'frame' | 'rectangle' | 'text'
+
+interface GestureBase {
+  pointerId: number
+  startX: number
+  startY: number
+  origin: EditDocument
+  past: EditDocument[]
+}
+
+interface PanGesture {
+  kind: 'pan'
+  pointerId: number
+  startX: number
+  startY: number
+  panX: number
+  panY: number
+}
+
+interface MoveGesture extends GestureBase {
+  kind: 'move'
+  id: string
+  startWorldX: number
+  startWorldY: number
+  imported?: Bounds
+  moved: boolean
+}
+
+interface ResizeGesture extends GestureBase {
+  kind: 'resize'
+  id: string
+  handle: ResizeHandle
+  startWorldX: number
+  startWorldY: number
+  imported?: Bounds
+}
+
+interface CreateGesture extends GestureBase {
+  kind: 'create'
+  shape: 'frame' | 'rectangle'
+  startWorldX: number
+  startWorldY: number
+}
+
+type Gesture = PanGesture | MoveGesture | ResizeGesture | CreateGesture
+
+const HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+
+export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer {
+  const { pageSelect, pageList, pageSearch, fileName, layers, toolbar, inspector: inspectorRoot, viewport, world } = elements
+  const selection = document.createElement('div')
+  selection.className = 'selection'
+  selection.hidden = true
+  for (const handle of HANDLES) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.className = 'handle'
+    button.dataset.handle = handle
+    button.setAttribute('aria-label', `Resize ${handle}`)
+    selection.append(button)
+  }
+  const sizeLabel = document.createElement('span')
+  sizeLabel.className = 'selection-size'
+  selection.append(sizeLabel)
+  const draft = document.createElement('div')
+  draft.className = 'draft'
+  draft.hidden = true
+  const textEditor = document.createElement('div')
+  textEditor.className = 'text-editor'
+  textEditor.contentEditable = 'true'
+  textEditor.hidden = true
+  textEditor.spellcheck = false
+  textEditor.setAttribute('role', 'textbox')
+  textEditor.setAttribute('aria-label', 'Text')
+  world.append(draft, selection, textEditor)
+
+  const inspector = mountInspector(inspectorRoot, (property, value) => {
+    applyInspector(property, value)
+  })
+
+  let file: DesignFile | null = null
+  let pageId: string | null = null
+  let selectedId: string | null = null
+  let history: EditHistory = historyOf(emptyEditDocument(''))
+  let view: ViewState = { panX: 0, panY: 0, zoom: 1 }
+  let tool: ToolName = 'move'
+  let space = false
+  let gesture: Gesture | null = null
+  let stickToFit = true
+
+  const applyTransform = (): void => {
+    world.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`
+    placeSelection()
+  }
+
+  const paint = (): void => {
+    for (const image of world.querySelectorAll('.figma-node, .edit-node')) image.remove()
+    if (!file || !pageId) {
+      placeSelection()
+      return
+    }
+    const page = file.pages.find((item) => item.id === pageId)
+    if (!page) return
+    for (const id of page.childIds) paintFigmaNode(id)
+    for (const id of history.present.roots[pageId] ?? []) paintEdit(id)
+    world.append(draft, selection, textEditor)
+    placeSelection()
+  }
+
+  const paintFigmaNode = (id: string): void => {
+    if (!file) return
+    const node = file.nodes[id]
+    if (!node || node.visible === false) return
+    const bounds = node.renderBounds ?? node.bounds
+    if (node.imageUrl && bounds) {
+      const element = document.createElement('div')
+      element.className = 'figma-node'
+      element.dataset.nodeId = id
+      place(element, bounds)
+      const image = document.createElement('img')
+      image.alt = ''
+      image.src = node.imageUrl
+      element.append(image)
+      world.append(element)
+      return
+    }
+    for (const child of node.childIds) paintFigmaNode(child)
+  }
+
+  const paintEdit = (id: string): void => {
+    const node = history.present.nodes[id]
+    if (!node) return
+    const element = document.createElement('div')
+    element.className = `edit-node edit-${node.kind}`
+    element.dataset.nodeId = id
+    place(element, node.bounds)
+    if (node.kind === 'text') {
+      element.textContent = node.content
+      element.style.color = node.fill
+      element.style.fontSize = `${node.fontSize}px`
+    } else {
+      element.style.background = node.fill
+      world.append(element)
+      for (const child of node.childIds) paintEdit(child)
+      return
+    }
+    world.append(element)
+  }
+
+  const placeSelection = (): void => {
+    const bounds = selectionBounds()
+    if (!bounds) {
+      selection.hidden = true
+      return
+    }
+    selection.hidden = false
+    place(selection, bounds)
+    selection.style.outlineWidth = `${1.5 / view.zoom}px`
+    sizeLabel.textContent = `${Math.round(bounds.width)} × ${Math.round(bounds.height)}`
+    sizeLabel.style.fontSize = `${11 / view.zoom}px`
+    sizeLabel.style.marginTop = `${6 / view.zoom}px`
+    const size = 8 / view.zoom
+    const border = 1 / view.zoom
+    for (const handle of selection.querySelectorAll<HTMLElement>('.handle')) {
+      handle.style.width = `${size}px`
+      handle.style.height = `${size}px`
+      handle.style.borderWidth = `${border}px`
+    }
+  }
+
+  const renderLayers = (): void => {
+    if (!file || !pageId) return
+    renderLayerTree(layers, file, pageId, selectedId, select, history.present)
+    inspector.show(currentInspection())
+  }
+
+  const select = (id: string | null): void => {
+    selectedId = id
+    markSelected(layers, id)
+    placeSelection()
+    inspector.show(currentInspection())
+  }
+
+  const showPage = (nextPageId: string, refit: boolean): void => {
+    if (!file) return
+    pageId = nextPageId
+    pageSelect.value = nextPageId
+    selectedId = null
+    closeTextEditor(false)
+    renderPages()
+    paint()
+    renderLayers()
+    if (!refit) return
+    stickToFit = true
+    fitCurrent()
+    requestAnimationFrame(fitCurrent)
+  }
+
+  const fitCurrent = (): void => {
+    if (!stickToFit || !file || !pageId) return
+    const rect = viewport.getBoundingClientRect()
+    if (rect.width < 2 || rect.height < 2) return
+    const bounds = pageBounds(pageId)
+    view = bounds ? fitView(bounds, rect.width, rect.height) : { panX: 48, panY: 48, zoom: 1 }
+    applyTransform()
+  }
+
+  new ResizeObserver(() => {
+    fitCurrent()
+  }).observe(viewport)
+
+  const renderPages = (): void => {
+    pageList.replaceChildren()
+    if (!file) return
+    const query = pageSearch.value.trim().toLowerCase()
+    for (const page of file.pages) {
+      if (query && !page.name.toLowerCase().includes(query)) continue
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'page-row'
+      button.classList.toggle('is-selected', page.id === pageId)
+      button.textContent = page.name
+      button.addEventListener('click', () => {
+        showPage(page.id, true)
+      })
+      pageList.append(button)
+    }
+  }
+
+  const setTool = (next: ToolName): void => {
+    tool = next
+    for (const button of toolbar.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
+      button.setAttribute('aria-pressed', String(button.dataset.tool === tool))
+    }
+    viewport.classList.remove('tool-move', 'tool-frame', 'tool-rectangle', 'tool-text')
+    viewport.classList.add(`tool-${tool}`)
+  }
+
+  pageSearch.addEventListener('input', () => {
+    renderPages()
+  })
+  pageSelect.addEventListener('change', () => {
+    showPage(pageSelect.value, true)
+  })
+  for (const button of toolbar.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
+    button.addEventListener('click', () => {
+      const next = button.dataset.tool
+      if (next === 'move' || next === 'frame' || next === 'rectangle' || next === 'text') setTool(next)
+    })
+  }
+  setTool('move')
+
+  viewport.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault()
+      stickToFit = false
+      const rect = viewport.getBoundingClientRect()
+      view = applyWheel(view, {
+        cursorX: event.clientX - rect.left,
+        cursorY: event.clientY - rect.top,
+        deltaX: event.deltaX,
+        deltaY: event.deltaY,
+        deltaMode: event.deltaMode,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        shiftKey: event.shiftKey,
+        viewportWidth: rect.width,
+        viewportHeight: rect.height
+      })
+      applyTransform()
+    },
+    { passive: false }
+  )
+
+  viewport.addEventListener('pointerdown', (event) => {
+    if (event.button === 1 || (event.button === 0 && space)) {
+      beginPan(event)
+      return
+    }
+    if (event.button !== 0 || !file || !pageId) return
+    const target = event.target
+    if (target instanceof Element && target.closest('.text-editor')) return
+    closeTextEditor(true)
+    const handle = target instanceof Element ? target.closest<HTMLElement>('[data-handle]') : null
+    if (handle && selectedId && isHandle(handle.dataset.handle)) {
+      beginResize(event, handle.dataset.handle)
+      return
+    }
+    const point = pointerWorld(event)
+    if (tool === 'move') {
+      const hit = hitAt(point)
+      if (event.detail === 2 && hit && (history.present.nodes[hit]?.kind === 'text' || file.nodes[hit]?.type === 'TEXT')) {
+        select(hit)
+        openTextEditor()
+        return
+      }
+      select(hit)
+      if (hit) beginMove(event, hit, point)
+      return
+    }
+    if (tool === 'text') {
+      placeText(point)
+      return
+    }
+    beginCreate(event, point, tool)
+  })
+
+  viewport.addEventListener('pointermove', (event) => {
+    if (!gesture || gesture.pointerId !== event.pointerId) return
+    if (gesture.kind === 'pan') {
+      view = { ...view, panX: gesture.panX + event.clientX - gesture.startX, panY: gesture.panY + event.clientY - gesture.startY }
+      applyTransform()
+      return
+    }
+    const point = pointerWorld(event)
+    const dx = point.x - gesture.startWorldX
+    const dy = point.y - gesture.startWorldY
+    if (gesture.kind === 'move') {
+      if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) <= 4) return
+      gesture.moved = true
+      preview(shiftSelection(gesture.origin, gesture.id, dx, dy))
+      return
+    }
+    if (gesture.kind === 'resize') {
+      const next = gesture.imported
+        ? resizeImported(gesture.origin, gesture.id, gesture.imported, gesture.handle, dx, dy)
+        : resizeEdit(gesture.origin, gesture.id, gesture.handle, dx, dy)
+      preview(next)
+      return
+    }
+    const bounds = boundsFromDrag(gesture.startWorldX, gesture.startWorldY, point.x, point.y)
+    draft.hidden = false
+    place(draft, bounds)
+  })
+
+  viewport.addEventListener('pointerup', (event) => {
+    finishGesture(event, true)
+  })
+  viewport.addEventListener('pointercancel', (event) => {
+    finishGesture(event, false)
+  })
+  textEditor.addEventListener('blur', () => {
+    closeTextEditor(true)
+  })
+  window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('keyup', (event) => {
+    if (event.code === 'Space') space = false
+  })
+  window.addEventListener('blur', () => {
+    space = false
+  })
+
+  return {
+    setFile(next, edits) {
+      file = next
+      resetLayerState()
+      const incoming = edits.fileKey === next.fileKey ? edits : emptyEditDocument(next.fileKey)
+      const reconciled = reconcileEdits(incoming, new Set(Object.keys(next.nodes)))
+      history = historyOf(reconciled)
+      selectedId = null
+      closeTextEditor(false)
+      fileName.textContent = next.name || 'Untitled'
+      fileName.title = next.name
+      pageSelect.replaceChildren()
+      for (const page of next.pages) {
+        const option = document.createElement('option')
+        option.value = page.id
+        option.textContent = page.name
+        pageSelect.append(option)
+      }
+      pageSelect.disabled = next.pages.length === 0
+      const first = next.pages[0]
+      if (!first) {
+        layers.replaceChildren()
+        renderPages()
+        paint()
+        inspector.show(null)
+        return
+      }
+      showPage(first.id, true)
+      if (JSON.stringify(reconciled) !== JSON.stringify(edits)) void persist()
+    },
+    applyProgress(progress) {
+      if (!file || file.fileKey !== progress.fileKey) return
+      for (const update of progress.updates) {
+        const node = file.nodes[update.nodeId]
+        if (!node) continue
+        node.imageUrl = update.imageUrl
+        if (update.warning) file.warnings.push(update.warning)
+      }
+      if (progress.pageId === pageId) paint()
+    }
+  }
+
+  function pageBounds(id: string): Bounds | null {
+    if (!file) return null
+    const page = file.pages.find((item) => item.id === id)
+    const painted = (page?.childIds ?? []).flatMap((nodeId) => {
+      const node = file?.nodes[nodeId]
+      if (!node?.visible) return []
+      const box = effectiveBounds(node.renderBounds ?? node.bounds, history.present.overrides[nodeId])
+      return box ? [box] : []
+    })
+    const created = (history.present.roots[id] ?? []).flatMap((nodeId) => {
+      const node = history.present.nodes[nodeId]
+      return node ? [node.bounds] : []
+    })
+    return unionBounds([...painted, ...created])
+  }
+
+  function beginPan(event: PointerEvent): void {
+    stickToFit = false
+    gesture = { kind: 'pan', pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, panX: view.panX, panY: view.panY }
+    viewport.classList.add('is-panning')
+    viewport.setPointerCapture(event.pointerId)
+  }
+
+  function beginMove(event: PointerEvent, id: string, point: { x: number; y: number }): void {
+    gesture = {
+      kind: 'move',
+      pointerId: event.pointerId,
+      id,
+      startX: event.clientX,
+      startY: event.clientY,
+      startWorldX: point.x,
+      startWorldY: point.y,
+      origin: history.present,
+      past: history.past,
+      imported: importedBounds(id),
+      moved: false
+    }
+    viewport.setPointerCapture(event.pointerId)
+  }
+
+  function beginResize(event: PointerEvent, handle: ResizeHandle): void {
+    if (!selectedId) return
+    const point = pointerWorld(event)
+    gesture = {
+      kind: 'resize',
+      pointerId: event.pointerId,
+      id: selectedId,
+      handle,
+      startX: event.clientX,
+      startY: event.clientY,
+      startWorldX: point.x,
+      startWorldY: point.y,
+      origin: history.present,
+      past: history.past,
+      imported: importedBounds(selectedId)
+    }
+    viewport.setPointerCapture(event.pointerId)
+  }
+
+  function beginCreate(event: PointerEvent, point: { x: number; y: number }, shape: 'frame' | 'rectangle'): void {
+    gesture = {
+      kind: 'create',
+      pointerId: event.pointerId,
+      shape,
+      startX: event.clientX,
+      startY: event.clientY,
+      startWorldX: point.x,
+      startWorldY: point.y,
+      origin: history.present,
+      past: history.past
+    }
+    viewport.setPointerCapture(event.pointerId)
+  }
+
+  function finishGesture(event: PointerEvent, keep: boolean): void {
+    if (!gesture || gesture.pointerId !== event.pointerId) return
+    const current = gesture
+    gesture = null
+    viewport.classList.remove('is-panning')
+    if (current.kind === 'pan') return
+    if (!keep) {
+      history = { past: current.past, present: current.origin, future: [] }
+      draft.hidden = true
+      paint()
+      renderLayers()
+      return
+    }
+    if (current.kind === 'create') {
+      draft.hidden = true
+      const distance = Math.hypot(event.clientX - current.startX, event.clientY - current.startY)
+      if (distance <= 4 || !pageId) {
+        paint()
+        return
+      }
+      const point = pointerWorld(event)
+      const bounds = boundsFromDrag(current.startWorldX, current.startWorldY, point.x, point.y)
+      const next = createNode(current.origin, { pageId, kind: current.shape, bounds })
+      const created = Object.keys(next.nodes).find((id) => !current.origin.nodes[id]) ?? null
+      commitFrom(current, next)
+      if (created) select(created)
+      return
+    }
+    if (current.kind === 'move' && !current.moved) return
+    commitFrom(current, history.present)
+  }
+
+  function preview(next: EditDocument): void {
+    if (!gesture || gesture.kind === 'pan') return
+    history = { past: gesture.past, present: next, future: [] }
+    paint()
+  }
+
+  function commitFrom(current: GestureBase, next: EditDocument): void {
+    history = commitEdit({ past: current.past, present: current.origin, future: [] }, next)
+    paint()
+    renderLayers()
+    void persist()
+  }
+
+  function commitDocument(next: EditDocument): void {
+    const updated = commitEdit(history, next)
+    if (updated === history) {
+      inspector.show(currentInspection())
+      return
+    }
+    history = updated
+    paint()
+    renderLayers()
+    void persist()
+  }
+
+  function placeText(point: { x: number; y: number }): void {
+    if (!pageId) return
+    const next = createNode(history.present, {
+      pageId,
+      kind: 'text',
+      bounds: { x: point.x, y: point.y, width: 120, height: 24 }
+    })
+    const created = Object.keys(next.nodes).find((id) => !history.present.nodes[id]) ?? null
+    commitDocument(next)
+    if (created) select(created)
+  }
+
+  function hitAt(point: { x: number; y: number }): string | null {
+    if (!file || !pageId) return null
+    const page = file.pages.find((item) => item.id === pageId)
+    return hitTestScene(
+      history.present,
+      pageId,
+      { nodes: file.nodes, rootChildIds: page?.childIds ?? [] },
+      point.x,
+      point.y
+    )
+  }
+
+  function importedBounds(id: string): Bounds | undefined {
+    if (history.present.nodes[id] || !file?.nodes[id]) return undefined
+    return effectiveBounds(file.nodes[id].bounds, history.present.overrides[id]) ?? undefined
+  }
+
+  function shiftSelection(origin: EditDocument, id: string, dx: number, dy: number): EditDocument {
+    return moveWithDescendants(
+      origin,
+      id,
+      dx,
+      dy,
+      (nodeId) => {
+        const edit = origin.nodes[nodeId]
+        if (edit) return edit.bounds
+        const node = file?.nodes[nodeId]
+        return node ? effectiveBounds(node.bounds, origin.overrides[nodeId]) : null
+      },
+      (nodeId) => file?.nodes[nodeId]?.childIds ?? []
+    )
+  }
+
+  function selectionBounds(): Bounds | null {
+    if (!selectedId) return null
+    const edit = history.present.nodes[selectedId]
+    if (edit) return edit.bounds
+    const node = file?.nodes[selectedId]
+    if (!node) return null
+    return effectiveBounds(node.bounds, history.present.overrides[selectedId])
+  }
+
+  function currentInspection() {
+    if (!selectedId) return null
+    const edit = history.present.nodes[selectedId]
+    if (edit) {
+      return {
+        name: edit.name,
+        x: edit.bounds.x,
+        y: edit.bounds.y,
+        width: edit.bounds.width,
+        height: edit.bounds.height,
+        fill: edit.fill,
+        content: edit.kind === 'text' ? edit.content : null,
+        fontSize: edit.kind === 'text' ? edit.fontSize : null
+      }
+    }
+    const node = file?.nodes[selectedId]
+    const bounds = node ? effectiveBounds(node.bounds, history.present.overrides[selectedId]) : null
+    if (!node || !bounds) return null
+    const text = node.type === 'TEXT'
+    const fill = history.present.fills[selectedId] || node.fill
+    return {
+      name: history.present.names[selectedId] || node.name,
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      fill: text ? fill || '#000000' : fill,
+      content: text ? history.present.content[selectedId] ?? node.text ?? '' : null,
+      fontSize: text ? history.present.fontSizes[selectedId] ?? node.fontSize ?? 16 : null
+    }
+  }
+
+  function applyInspector(property: InspectorProperty, raw: string): void {
+    if (!selectedId) return
+    const present = history.present
+    if (present.nodes[selectedId]) {
+      if (property === 'name' || property === 'fill' || property === 'content') {
+        commitDocument(setEditProperty(present, selectedId, property, raw))
+        return
+      }
+      const number = Number(raw)
+      if (!Number.isFinite(number)) {
+        inspector.show(currentInspection())
+        return
+      }
+      commitDocument(setEditProperty(present, selectedId, property, number))
+      return
+    }
+    const node = file?.nodes[selectedId]
+    const bounds = node ? effectiveBounds(node.bounds, present.overrides[selectedId]) : null
+    if (!node || !bounds) return
+    if (property === 'name') {
+      commitDocument(setImportedName(present, selectedId, raw))
+      return
+    }
+    if (property === 'content') {
+      commitDocument(setImportedContent(present, selectedId, raw))
+      return
+    }
+    if (property === 'fill') {
+      commitDocument(setImportedFill(present, selectedId, raw))
+      return
+    }
+    const number = Number(raw)
+    if (!Number.isFinite(number)) {
+      inspector.show(currentInspection())
+      return
+    }
+    if (property === 'fontSize') {
+      commitDocument(setImportedFontSize(present, selectedId, number))
+      return
+    }
+    if (property !== 'x' && property !== 'y' && property !== 'width' && property !== 'height') {
+      inspector.show(currentInspection())
+      return
+    }
+    commitDocument(setImportedBounds(present, selectedId, bounds, { [property]: number }))
+  }
+
+  function openTextEditor(): void {
+    const edit = selectedId ? history.present.nodes[selectedId] : null
+    if (edit?.kind === 'text') {
+      showTextEditor(edit.content, edit.bounds, edit.fill, edit.fontSize)
+      return
+    }
+    const node = selectedId && file ? file.nodes[selectedId] : null
+    const bounds = node ? effectiveBounds(node.bounds, history.present.overrides[node.id]) : null
+    if (node?.type !== 'TEXT' || !bounds) return
+    showTextEditor(
+      history.present.content[node.id] ?? node.text ?? '',
+      bounds,
+      history.present.fills[node.id] || node.fill || '#000000',
+      history.present.fontSizes[node.id] ?? node.fontSize ?? 16
+    )
+  }
+
+  function showTextEditor(content: string, bounds: Bounds, color: string, fontSize: number): void {
+    textEditor.hidden = false
+    textEditor.textContent = content
+    place(textEditor, bounds)
+    textEditor.style.color = color
+    textEditor.style.fontSize = `${fontSize}px`
+    textEditor.focus()
+  }
+
+  function closeTextEditor(save: boolean): void {
+    if (textEditor.hidden) return
+    const id = selectedId
+    const value = textEditor.textContent ?? ''
+    textEditor.hidden = true
+    if (!save || !id) return
+    if (history.present.nodes[id]?.kind === 'text') {
+      commitDocument(setEditProperty(history.present, id, 'content', value))
+      return
+    }
+    if (file?.nodes[id]?.type === 'TEXT') commitDocument(setImportedContent(history.present, id, value))
+  }
+
+  function onKeyDown(event: KeyboardEvent): void {
+    const typing = isTyping(event.target)
+    if (event.code === 'Space' && !typing) {
+      space = true
+      event.preventDefault()
+      return
+    }
+    if (typing) {
+      if (event.key === 'Escape') closeTextEditor(true)
+      return
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
+      event.preventDefault()
+      if (gesture) return
+      const next = event.shiftKey ? redoEdit(history) : undoEdit(history)
+      if (next === history) return
+      history = next
+      if (selectedId && !history.present.nodes[selectedId] && !file?.nodes[selectedId]) selectedId = null
+      paint()
+      renderLayers()
+      void persist()
+      return
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return
+    const nextTool = toolKey(event.key)
+    if (nextTool) {
+      setTool(nextTool)
+      return
+    }
+    if (event.key === 'Escape') {
+      setTool('move')
+      return
+    }
+    if ((event.key === 'Backspace' || event.key === 'Delete') && selectedId) {
+      const removed = deleteEdit(history.present, selectedId)
+      if (!removed) return
+      event.preventDefault()
+      selectedId = null
+      commitDocument(removed)
+      return
+    }
+    const direction = nudge(event.key)
+    if (!direction || !selectedId) return
+    event.preventDefault()
+    const step = event.shiftKey ? 10 : 1
+    commitDocument(shiftSelection(history.present, selectedId, direction[0] * step, direction[1] * step))
+  }
+
+  function pointerWorld(event: PointerEvent): { x: number; y: number } {
+    const rect = viewport.getBoundingClientRect()
+    return worldPoint(view, event.clientX - rect.left, event.clientY - rect.top)
+  }
+
+  let saveQueue: Promise<void> = Promise.resolve()
+  let saveGeneration = 0
+
+  function persist(): void {
+    const generation = ++saveGeneration
+    const document = history.present
+    saveQueue = saveQueue.then(async () => {
+      const result = await host.saveEdits(document)
+      if (!result.ok && generation === saveGeneration) host.setStatus(result.message)
+    })
+  }
+}
+
+function place(element: HTMLElement, bounds: Bounds): void {
+  element.style.left = `${bounds.x}px`
+  element.style.top = `${bounds.y}px`
+  element.style.width = `${bounds.width}px`
+  element.style.height = `${bounds.height}px`
+}
+
+function isHandle(value: string | undefined): value is ResizeHandle {
+  return value === 'n' || value === 'ne' || value === 'e' || value === 'se' || value === 's' || value === 'sw' || value === 'w' || value === 'nw'
+}
+
+function isTyping(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, .text-editor') !== null)
+}
+
+function toolKey(key: string): ToolName | null {
+  if (key === 'v' || key === 'V') return 'move'
+  if (key === 'f' || key === 'F') return 'frame'
+  if (key === 'r' || key === 'R') return 'rectangle'
+  if (key === 't' || key === 'T') return 'text'
+  return null
+}
+
+function nudge(key: string): [number, number] | null {
+  if (key === 'ArrowLeft') return [-1, 0]
+  if (key === 'ArrowRight') return [1, 0]
+  if (key === 'ArrowUp') return [0, -1]
+  if (key === 'ArrowDown') return [0, 1]
+  return null
+}
