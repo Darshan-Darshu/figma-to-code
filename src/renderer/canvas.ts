@@ -1,5 +1,7 @@
 import type { Bounds, DesignFile, ImportProgress } from '../shared/design.js'
 import type { EditDocument, EditSaveResult } from '../shared/edit.js'
+import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecSaveResult } from '../shared/spec.js'
+import { mountAnnotations, type Annotations } from './annotations.js'
 import {
   boundsFromDrag,
   commitEdit,
@@ -26,7 +28,7 @@ import {
 } from './edit-model.js'
 import { mountInspector, type InspectorProperty } from './inspector.js'
 import { markSelected, renderLayerTree, resetLayerState } from './layers.js'
-import { applyWheel, fitView, unionBounds, worldPoint, type ViewState } from './view.js'
+import { applyWheel, openingView, unionBounds, worldPoint, type ViewState } from './view.js'
 
 export interface ViewerElements {
   pageSelect: HTMLSelectElement
@@ -38,15 +40,28 @@ export interface ViewerElements {
   inspector: HTMLElement
   viewport: HTMLElement
   world: HTMLElement
+  apiList: HTMLElement
+  detachedList: HTMLElement
+  addApi: HTMLButtonElement
+  designPane: HTMLElement
+  stylesPane: HTMLElement
+  styleList: HTMLElement
+  inspectBlock: HTMLElement
+  inspectBody: HTMLElement
+  behaviorBlock: HTMLElement
+  behaviorForm: HTMLFormElement
+  apiPane: HTMLFormElement
 }
 
 export interface ViewerHost {
   saveEdits(document: EditDocument): Promise<EditSaveResult>
+  saveSpec(spec: AppSpec): Promise<SpecSaveResult>
+  exportNode(input: ExportNodeInput): Promise<ExportNodeResult>
   setStatus(message: string): void
 }
 
 export interface Viewer {
-  setFile(file: DesignFile, edits: EditDocument): void
+  setFile(file: DesignFile, edits: EditDocument, spec: AppSpec): void
   applyProgress(progress: ImportProgress): void
 }
 
@@ -124,7 +139,10 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   textEditor.spellcheck = false
   textEditor.setAttribute('role', 'textbox')
   textEditor.setAttribute('aria-label', 'Text')
-  world.append(draft, selection, textEditor)
+  const hover = document.createElement('div')
+  hover.className = 'hover-outline'
+  hover.hidden = true
+  world.append(draft, hover, selection, textEditor)
 
   const inspector = mountInspector(inspectorRoot, (property, value) => {
     applyInspector(property, value)
@@ -133,6 +151,8 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   let file: DesignFile | null = null
   let pageId: string | null = null
   let selectedId: string | null = null
+  let hoveredId: string | null = null
+  let annotations: Annotations
   let history: EditHistory = historyOf(emptyEditDocument(''))
   let view: ViewState = { panX: 0, panY: 0, zoom: 1 }
   let tool: ToolName = 'move'
@@ -153,13 +173,15 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     }
     const page = file.pages.find((item) => item.id === pageId)
     if (!page) return
-    for (const id of page.childIds) paintFigmaNode(id)
+    const fragment = document.createDocumentFragment()
+    for (const id of page.childIds) paintFigmaNode(id, fragment)
+    world.append(fragment)
     for (const id of history.present.roots[pageId] ?? []) paintEdit(id)
-    world.append(draft, selection, textEditor)
+    world.append(draft, hover, selection, textEditor)
     placeSelection()
   }
 
-  const paintFigmaNode = (id: string): void => {
+  const paintFigmaNode = (id: string, parent: ParentNode): void => {
     if (!file) return
     const node = file.nodes[id]
     if (!node || node.visible === false) return
@@ -173,10 +195,10 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       image.alt = ''
       image.src = node.imageUrl
       element.append(image)
-      world.append(element)
+      parent.append(element)
       return
     }
-    for (const child of node.childIds) paintFigmaNode(child)
+    for (const child of node.childIds) paintFigmaNode(child, parent)
   }
 
   const paintEdit = (id: string): void => {
@@ -208,6 +230,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     selection.hidden = false
     place(selection, bounds)
     selection.style.outlineWidth = `${1.5 / view.zoom}px`
+    selection.classList.toggle('is-annotated', Boolean(selectedId && annotations.annotatedIds().has(selectedId)))
     sizeLabel.textContent = `${Math.round(bounds.width)} × ${Math.round(bounds.height)}`
     sizeLabel.style.fontSize = `${11 / view.zoom}px`
     sizeLabel.style.marginTop = `${6 / view.zoom}px`
@@ -218,11 +241,29 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       handle.style.height = `${size}px`
       handle.style.borderWidth = `${border}px`
     }
+    placeHover()
+  }
+
+  const placeHover = (): void => {
+    const bounds = hoveredId && hoveredId !== selectedId ? boundsFor(hoveredId) : null
+    if (!bounds) {
+      hover.hidden = true
+      return
+    }
+    hover.hidden = false
+    place(hover, bounds)
+    hover.style.outlineWidth = `${1.5 / view.zoom}px`
+  }
+
+  const setHover = (id: string | null): void => {
+    if (hoveredId === id) return
+    hoveredId = id
+    placeHover()
   }
 
   const renderLayers = (): void => {
     if (!file || !pageId) return
-    renderLayerTree(layers, file, pageId, selectedId, select, history.present)
+    renderLayerTree(layers, file, pageId, selectedId, select, history.present, annotations.annotatedIds())
     inspector.show(currentInspection())
   }
 
@@ -231,6 +272,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     markSelected(layers, id)
     placeSelection()
     inspector.show(currentInspection())
+    annotations.focusNode(id)
   }
 
   const showPage = (nextPageId: string, refit: boolean): void => {
@@ -239,6 +281,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     pageSelect.value = nextPageId
     selectedId = null
     closeTextEditor(false)
+    annotations.focusNode(null)
     renderPages()
     paint()
     renderLayers()
@@ -253,7 +296,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     const rect = viewport.getBoundingClientRect()
     if (rect.width < 2 || rect.height < 2) return
     const bounds = pageBounds(pageId)
-    view = bounds ? fitView(bounds, rect.width, rect.height) : { panX: 48, panY: 48, zoom: 1 }
+    view = bounds ? openingView(bounds, screenBounds(pageId), rect.width, rect.height) : { panX: 48, panY: 48, zoom: 1 }
     applyTransform()
   }
 
@@ -293,6 +336,14 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   })
   pageSelect.addEventListener('change', () => {
     showPage(pageSelect.value, true)
+  })
+  layers.addEventListener('mousemove', (event) => {
+    const target = event.target
+    const row = target instanceof Element ? target.closest('.layer-row') : null
+    setHover(row instanceof HTMLElement ? (row.dataset.nodeId ?? null) : null)
+  })
+  layers.addEventListener('mouseleave', () => {
+    setHover(null)
   })
   for (const button of toolbar.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
     button.addEventListener('click', () => {
@@ -403,15 +454,50 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     space = false
   })
 
+  annotations = mountAnnotations(
+    {
+      apiList: elements.apiList,
+      detachedList: elements.detachedList,
+      addApi: elements.addApi,
+      designPane: elements.designPane,
+      stylesPane: elements.stylesPane,
+      styleList: elements.styleList,
+      inspectBlock: elements.inspectBlock,
+      inspectBody: elements.inspectBody,
+      behaviorBlock: elements.behaviorBlock,
+      behaviorForm: elements.behaviorForm,
+      apiPane: elements.apiPane
+    },
+    {
+      saveSpec: host.saveSpec,
+      exportNode: host.exportNode,
+      setStatus: host.setStatus,
+      knownIds() {
+        const ids = new Set<string>(file ? Object.keys(file.nodes) : [])
+        for (const id of Object.keys(history.present.nodes)) ids.add(id)
+        return ids
+      },
+      file: () => file,
+      onChange() {
+        renderLayers()
+        placeSelection()
+      }
+    }
+  )
+
   return {
-    setFile(next, edits) {
+    setFile(next, edits, spec) {
       file = next
       resetLayerState()
       const incoming = edits.fileKey === next.fileKey ? edits : emptyEditDocument(next.fileKey)
       const reconciled = reconcileEdits(incoming, new Set(Object.keys(next.nodes)))
       history = historyOf(reconciled)
       selectedId = null
+      hoveredId = null
+      hover.hidden = true
       closeTextEditor(false)
+      annotations.focusNode(null)
+      annotations.setSpec(spec.fileKey === next.fileKey ? spec : { fileKey: next.fileKey, apis: [], annotations: [] })
       fileName.textContent = next.name || 'Untitled'
       fileName.title = next.name
       pageSelect.replaceChildren()
@@ -428,6 +514,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
         renderPages()
         paint()
         inspector.show(null)
+        annotations.focusNode(null)
         return
       }
       showPage(first.id, true)
@@ -435,14 +522,39 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     },
     applyProgress(progress) {
       if (!file || file.fileKey !== progress.fileKey) return
+      if (progress.styles && progress.styles.length > 0) {
+        file.styles = progress.styles
+        if (!selectedId) annotations.focusNode(null)
+      }
+      let painted = false
       for (const update of progress.updates) {
         const node = file.nodes[update.nodeId]
         if (!node) continue
         node.imageUrl = update.imageUrl
+        if (update.svgUrl !== undefined) node.svgUrl = update.svgUrl
         if (update.warning) file.warnings.push(update.warning)
+        painted = true
       }
-      if (progress.pageId === pageId) paint()
+      if (painted && progress.pageId === pageId) paint()
     }
+  }
+
+  function screenBounds(id: string): Bounds[] {
+    if (!file) return []
+    const page = file.pages.find((item) => item.id === id)
+    const screens: Bounds[] = []
+    const visit = (nodeId: string): void => {
+      const node = file?.nodes[nodeId]
+      if (!node?.visible) return
+      const box = node.renderBounds ?? node.bounds
+      if (box && box.width >= 900 && box.width <= 2200 && box.height >= 500 && box.height <= 2400) {
+        screens.push(box)
+        return
+      }
+      for (const child of node.childIds) visit(child)
+    }
+    for (const nodeId of page?.childIds ?? []) visit(nodeId)
+    return screens
   }
 
   function pageBounds(id: string): Bounds | null {
@@ -621,13 +733,17 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     )
   }
 
+  function boundsFor(id: string): Bounds | null {
+    const edit = history.present.nodes[id]
+    if (edit) return edit.bounds
+    const node = file?.nodes[id]
+    if (!node) return null
+    return effectiveBounds(node.bounds, history.present.overrides[id])
+  }
+
   function selectionBounds(): Bounds | null {
     if (!selectedId) return null
-    const edit = history.present.nodes[selectedId]
-    if (edit) return edit.bounds
-    const node = file?.nodes[selectedId]
-    if (!node) return null
-    return effectiveBounds(node.bounds, history.present.overrides[selectedId])
+    return boundsFor(selectedId)
   }
 
   function currentInspection() {

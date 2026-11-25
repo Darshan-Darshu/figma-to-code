@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { buildDesignFile, fallbackPaintTargetIds, paintTargetIds } from './model.ts'
+import { buildDesignFile, fallbackPaintTargetIds, fileStylesFromSources, paintTargetIds } from './model.ts'
 
 describe('buildDesignFile', () => {
   it('keeps every page and paints only the top-level nodes that have bounds', () => {
@@ -138,5 +138,176 @@ describe('buildDesignFile', () => {
     assert.deepEqual(fallbackPaintTargetIds(file, ['4:3']), { targets: ['4:4'], expandedIds: ['4:3'] })
     assert.deepEqual(fallbackPaintTargetIds(file, ['4:1']), { targets: [], expandedIds: [] })
     assert.deepEqual(file.warnings, [])
+  })
+
+  it('keeps named styles and the dev facts needed to generate layout', () => {
+    const file = buildDesignFile(
+      {
+        name: 'Styled',
+        version: '2',
+        styles: {
+          'S:fill': { name: 'Primary', styleType: 'FILL' },
+          'S:text': { name: 'Headings', styleType: 'TEXT' },
+          'S:shadow': { name: 'Card shadow', styleType: 'EFFECT' }
+        },
+        document: {
+          id: '0:0',
+          name: 'Document',
+          type: 'DOCUMENT',
+          children: [
+            {
+              id: '1:1',
+              name: 'Cover',
+              type: 'CANVAS',
+              children: [
+                {
+                  id: '5:1',
+                  name: 'Card',
+                  type: 'FRAME',
+                  layoutMode: 'VERTICAL',
+                  itemSpacing: 12,
+                  paddingTop: 16,
+                  paddingRight: 16,
+                  paddingBottom: 16,
+                  paddingLeft: 16,
+                  primaryAxisAlignItems: 'MIN',
+                  counterAxisAlignItems: 'CENTER',
+                  layoutSizingHorizontal: 'FILL',
+                  layoutSizingVertical: 'HUG',
+                  rectangleCornerRadii: [8, 8, 0, 0],
+                  styles: { fill: 'S:fill', effect: 'S:shadow' },
+                  fills: [{ type: 'SOLID', color: { r: 0.533, g: 0.318, b: 1, a: 1 } }],
+                  effects: [{ type: 'DROP_SHADOW', color: { r: 0, g: 0, b: 0, a: 1 }, offset: { x: 0, y: 4 }, radius: 12, spread: 0 }],
+                  absoluteBoundingBox: { x: 0, y: 0, width: 200, height: 120 },
+                  children: [
+                    {
+                      id: '5:2',
+                      name: 'Title',
+                      type: 'TEXT',
+                      characters: 'Welcome',
+                      styles: { text: 'S:text' },
+                      style: {
+                        fontFamily: 'Inter',
+                        fontSize: 24,
+                        fontWeight: 600,
+                        lineHeightPx: 32,
+                        letterSpacing: -0.2,
+                        textAlignHorizontal: 'LEFT',
+                        textCase: 'ORIGINAL'
+                      },
+                      absoluteBoundingBox: { x: 16, y: 16, width: 80, height: 32 }
+                    },
+                    {
+                      id: '5:3',
+                      name: 'Button',
+                      type: 'INSTANCE',
+                      componentProperties: { Size: { value: 'Large' }, State: { value: 'Hover' } },
+                      absoluteBoundingBox: { x: 16, y: 60, width: 96, height: 36 }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      'AbCdEf123456'
+    )
+
+    assert.equal(file.styles?.find((style) => style.kind === 'color')?.name, 'Primary')
+    const color = file.styles?.find((style) => style.kind === 'color')
+    assert.equal(color && color.kind === 'color' ? color.paints[0]?.type : null, 'solid')
+    const text = file.styles?.find((style) => style.kind === 'text')
+    assert.equal(text && text.kind === 'text' ? text.fontFamily : null, 'Inter')
+    const effect = file.styles?.find((style) => style.kind === 'effect')
+    assert.equal(effect && effect.kind === 'effect' ? effect.effects[0]?.type : null, 'shadow')
+    assert.equal(file.nodes['5:1']?.inspect?.fillStyle, 'Primary')
+    assert.equal(file.nodes['5:1']?.inspect?.effectStyle, 'Card shadow')
+    assert.equal(file.nodes['5:1']?.inspect?.layout?.direction, 'vertical')
+    assert.equal(file.nodes['5:1']?.inspect?.layout?.gap, 12)
+    assert.equal(file.nodes['5:1']?.inspect?.layout?.horizontal, 'FILL')
+    assert.deepEqual(file.nodes['5:1']?.inspect?.corners, [8, 8, 0, 0])
+    assert.equal(file.nodes['5:2']?.inspect?.textStyle, 'Headings')
+    assert.equal(file.nodes['5:2']?.inspect?.fontFamily, 'Inter')
+    assert.equal(file.nodes['5:2']?.inspect?.lineHeight, 32)
+    assert.deepEqual(file.nodes['5:3']?.inspect?.variants, [
+      { name: 'Size', value: 'Large' },
+      { name: 'State', value: 'Hover' }
+    ])
+    assert.equal(file.nodes['5:3']?.inspect?.componentName, 'Button')
+  })
+
+  it('paints the screens inside a section that is too large to render as one image', () => {
+    const file = buildDesignFile(
+      {
+        name: 'Boards',
+        version: '3',
+        document: {
+          id: '0:0',
+          name: 'Document',
+          type: 'DOCUMENT',
+          children: [
+            {
+              id: '1:1',
+              name: 'Design',
+              type: 'CANVAS',
+              children: [
+                {
+                  id: '9:1',
+                  name: 'Dashboard',
+                  type: 'SECTION',
+                  absoluteBoundingBox: { x: 0, y: 0, width: 4978, height: 2345 },
+                  children: [
+                    {
+                      id: '9:2',
+                      name: 'Dashboard-1',
+                      type: 'FRAME',
+                      absoluteBoundingBox: { x: 40, y: 80, width: 1440, height: 1851 }
+                    },
+                    {
+                      id: '9:3',
+                      name: 'Dashboard-2',
+                      type: 'FRAME',
+                      absoluteBoundingBox: { x: 1600, y: 80, width: 1440, height: 1636 }
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      },
+      'AbCdEf123456'
+    )
+
+    assert.deepEqual(paintTargetIds(file, '1:1'), ['9:2', '9:3'])
+    assert.deepEqual(fallbackPaintTargetIds(file, ['9:2']), { targets: [], expandedIds: [] })
+  })
+
+  it('reads a color style from the style node itself', () => {
+    const styles = fileStylesFromSources(
+      { '8:1': { name: 'Primary', styleType: 'FILL' } },
+      [
+        {
+          id: '8:1',
+          name: 'Primary',
+          type: 'RECTANGLE',
+          fills: [
+            {
+              type: 'GRADIENT_LINEAR',
+              gradientStops: [
+                { color: { r: 0.533, g: 0.318, b: 1, a: 1 }, position: 0 },
+                { color: { r: 0.129, g: 0.765, b: 0.988, a: 1 }, position: 1 }
+              ]
+            }
+          ]
+        }
+      ]
+    )
+
+    assert.equal(styles[0]?.name, 'Primary')
+    assert.equal(styles[0]?.kind, 'color')
+    const color = styles[0]
+    assert.equal(color && color.kind === 'color' ? color.paints[0]?.type : null, 'gradient')
   })
 })

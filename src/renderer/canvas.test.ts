@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { hitTest } from './hit-test.ts'
-import { applyWheel, fitView, worldPoint, zoomAt } from './view.ts'
+import { applyWheel, fitView, openingView, worldPoint, zoomAt } from './view.ts'
 
 describe('canvas geometry', () => {
   it('selects the nested front layer', () => {
@@ -52,6 +52,18 @@ describe('canvas geometry', () => {
     assert.ok(top >= 48)
     assert.ok(left + 2000 * next.zoom <= 952)
     assert.ok(top + 1000 * next.zoom <= 752)
+  })
+
+  it('opens a huge page on the first screen instead of shrinking every frame', () => {
+    const page = { x: 0, y: 0, width: 8768, height: 8650 }
+    const screen = { x: 620, y: 40, width: 1440, height: 1851 }
+    const shrunk = fitView(page, 900, 700)
+    assert.ok(shrunk.zoom < 0.22)
+    const opened = openingView(page, [screen], 900, 700)
+    assert.ok(opened.zoom > shrunk.zoom)
+    const center = worldPoint(opened, 450, 350)
+    assert.ok(center.x > screen.x && center.x < screen.x + screen.width)
+    assert.ok(center.y > screen.y && center.y < screen.y + screen.height)
   })
 
   it('turns shift-scroll into horizontal pan', () => {

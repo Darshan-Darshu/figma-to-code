@@ -33,10 +33,37 @@ const viewport = required<HTMLElement>('#viewport')
 const world = required<HTMLElement>('#world')
 
 const viewer = mountViewer(
-  { pageSelect, pageList, pageSearch, fileName, layers, toolbar, inspector, viewport, world },
+  {
+    pageSelect,
+    pageList,
+    pageSearch,
+    fileName,
+    layers,
+    toolbar,
+    inspector,
+    viewport,
+    world,
+    apiList: required('#api-list'),
+    detachedList: required('#detached-list'),
+    addApi: required('#add-api'),
+    designPane: required('#design-pane'),
+    stylesPane: required('#styles-pane'),
+    styleList: required('#style-list'),
+    inspectBlock: required('#inspect-block'),
+    inspectBody: required('#inspect-body'),
+    behaviorBlock: required('#behavior-block'),
+    behaviorForm: required('#behavior-form'),
+    apiPane: required('#api-pane')
+  },
   {
     saveEdits(document) {
       return window.api.saveEdits(document)
+    },
+    saveSpec(spec) {
+      return window.api.saveSpec(spec)
+    },
+    exportNode(input) {
+      return window.api.exportNode(input)
     },
     setStatus(message) {
       status.textContent = message
@@ -51,21 +78,43 @@ pageSearchButton.addEventListener('click', () => {
 
 const queuedProgress: ImportProgress[] = []
 let importing = false
+let closeAfterImport = false
+let rateLimited = false
 let cardError: { fileKey: string; message: string } | null = null
 
 window.api.onImportProgress((progress) => {
   if (importing) {
     queuedProgress.push(progress)
+    if (!rateLimited) {
+      importStatus.classList.remove('is-error')
+      importStatus.textContent = `Rendering ${progress.completedPages} of ${progress.totalPages} pages…`
+    }
     return
   }
   showProgress(progress)
+})
+
+window.api.onRateLimit((message) => {
+  if (!importing) return
+  rateLimited = true
+  importStatus.textContent = message
+  importStatus.classList.add('is-error')
+  cancelImport.disabled = false
 })
 
 openImport.addEventListener('click', () => {
   showImport()
 })
 
-cancelImport.addEventListener('click', hideImport)
+cancelImport.addEventListener('click', () => {
+  if (importing) {
+    closeAfterImport = true
+    cancelImport.disabled = true
+    void window.api.cancelImport()
+    return
+  }
+  hideImport()
+})
 modalBackdrop.addEventListener('click', hideImport)
 
 importForm.addEventListener('submit', (event) => {
@@ -134,6 +183,7 @@ function showImport(url = '', message = ''): void {
   fileUrl.value = url
   token.value = ''
   importStatus.textContent = message
+  importStatus.classList.toggle('is-error', message.length > 0)
   importModal.hidden = false
   if (url) token.focus()
   else fileUrl.focus()
@@ -146,11 +196,14 @@ function hideImport(): void {
 
 async function importFile(): Promise<void> {
   importing = true
+  closeAfterImport = false
+  rateLimited = false
   queuedProgress.length = 0
   importButton.disabled = true
   cancelImport.disabled = true
   fileUrl.disabled = true
   token.disabled = true
+  importStatus.classList.remove('is-error')
   importStatus.textContent = 'Importing from Figma…'
   let imported = false
   try {
@@ -158,8 +211,13 @@ async function importFile(): Promise<void> {
       url: fileUrl.value,
       token: token.value
     })
+    if (closeAfterImport || (!result.ok && result.error === 'cancelled')) {
+      importModal.hidden = true
+      return
+    }
     if (!result.ok) {
       importStatus.textContent = result.message
+      importStatus.classList.add('is-error')
       if (result.error === 'rate-limit') {
         token.value = ''
         token.focus()
@@ -170,7 +228,12 @@ async function importFile(): Promise<void> {
     await showFile(result.file, 'import')
     imported = true
   } catch (error) {
+    if (closeAfterImport) {
+      importModal.hidden = true
+      return
+    }
     importStatus.textContent = error instanceof Error ? error.message : 'Import failed.'
+    importStatus.classList.add('is-error')
   } finally {
     importing = false
     importButton.disabled = false
@@ -187,13 +250,15 @@ async function importFile(): Promise<void> {
 async function showFile(file: DesignFile, source: 'import' | 'recent'): Promise<void> {
   cardError = null
   const loaded = await window.api.loadEdits(file.fileKey)
+  const spec = await window.api.loadSpec(file.fileKey)
   importModal.hidden = true
   home.hidden = true
   workspace.hidden = false
-  viewer.setFile(file, loaded.document)
+  viewer.setFile(file, loaded.document, spec.spec)
   const warningText = file.warnings.length > 0 ? ` ${file.warnings.length} layers were skipped.` : ''
   const editWarning = loaded.warning ? ` ${loaded.warning}` : ''
-  status.textContent = source === 'import' ? `Imported ${file.name}.${warningText}${editWarning}` : editWarning.trim()
+  const specWarning = spec.warning ? ` ${spec.warning}` : ''
+  status.textContent = source === 'import' ? `Imported ${file.name}.${warningText}${editWarning}${specWarning}` : `${editWarning}${specWarning}`.trim()
 }
 
 function showProgress(progress: ImportProgress): void {

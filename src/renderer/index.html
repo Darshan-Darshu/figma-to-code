@@ -63,7 +63,7 @@
           </button>
         </div>
         <p id="status" role="status"></p>
-        <section class="panel-section">
+        <section class="panel-section pages-section">
           <header class="section-heading">
             <h2>Pages</h2>
             <span class="section-tools">
@@ -88,6 +88,16 @@
           </header>
           <div id="layers" aria-label="Layers"></div>
         </section>
+        <section class="panel-section apis-section">
+          <header class="section-heading">
+            <h2>APIs</h2>
+            <button id="add-api" class="icon-button" type="button" aria-label="Add API">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+            </button>
+          </header>
+          <div id="api-list"></div>
+          <div id="detached-list"></div>
+        </section>
       </aside>
       <div class="stage">
         <div id="toolbar" role="toolbar" aria-label="Tools">
@@ -109,22 +119,41 @@
         </div>
       </div>
       <aside id="inspector">
-        <header class="section-heading">
-          <h2>Design</h2>
-        </header>
-        <p id="inspector-empty">Select a layer to edit it.</p>
-        <form id="inspector-form" hidden>
-          <label>Name <input id="prop-name" type="text" autocomplete="off"></label>
-          <div class="prop-grid">
-            <label>X <input id="prop-x" inputmode="decimal" autocomplete="off"></label>
-            <label>Y <input id="prop-y" inputmode="decimal" autocomplete="off"></label>
-            <label>W <input id="prop-w" inputmode="decimal" autocomplete="off"></label>
-            <label>H <input id="prop-h" inputmode="decimal" autocomplete="off"></label>
-          </div>
-          <label id="prop-fill-row">Fill <input id="prop-fill" type="color"></label>
-          <label id="prop-content-row">Text <input id="prop-content" type="text" autocomplete="off"></label>
-          <label id="prop-size-row">Size <input id="prop-size" inputmode="decimal" autocomplete="off"></label>
-        </form>
+        <div id="design-pane" hidden>
+          <header class="section-heading">
+            <h2>Design</h2>
+          </header>
+          <p id="inspector-empty">Select a layer to edit or annotate it.</p>
+          <form id="inspector-form" hidden>
+            <label>Name <input id="prop-name" type="text" autocomplete="off"></label>
+            <div class="prop-grid">
+              <label>X <input id="prop-x" inputmode="decimal" autocomplete="off"></label>
+              <label>Y <input id="prop-y" inputmode="decimal" autocomplete="off"></label>
+              <label>W <input id="prop-w" inputmode="decimal" autocomplete="off"></label>
+              <label>H <input id="prop-h" inputmode="decimal" autocomplete="off"></label>
+            </div>
+            <label id="prop-fill-row">Fill <input id="prop-fill" type="color"></label>
+            <label id="prop-content-row">Text <input id="prop-content" type="text" autocomplete="off"></label>
+            <label id="prop-size-row">Size <input id="prop-size" inputmode="decimal" autocomplete="off"></label>
+          </form>
+          <section id="inspect-block" hidden>
+            <header class="section-heading">
+              <h2>Inspect</h2>
+            </header>
+            <div id="inspect-body"></div>
+          </section>
+          <section id="behavior-block" hidden>
+            <header class="section-heading">
+              <h2>Behavior</h2>
+            </header>
+            <form id="behavior-form"></form>
+          </section>
+        </div>
+        <div id="styles-pane">
+          <p id="styles-hint">Select a layer to edit or annotate it.</p>
+          <div id="style-list"></div>
+        </div>
+        <form id="api-pane" hidden></form>
       </aside>
     </div>
     <script type="module" src="./app.js"></script>

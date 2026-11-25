@@ -15,6 +15,7 @@ export interface DesignNode {
   renderBounds: Bounds | null
   visible: boolean
   imageUrl: string | null
+  svgUrl?: string | null
   imageRef: string | null
   text: string | null
   fontSize: number | null
@@ -22,6 +23,7 @@ export interface DesignNode {
   fill: string | null
   cornerRadius: number | null
   opacity: number
+  inspect?: NodeInspect
 }
 
 export interface DesignPage {
@@ -37,11 +39,80 @@ export interface DesignFile {
   pages: DesignPage[]
   nodes: Record<string, DesignNode>
   warnings: string[]
+  styles?: FileStyle[]
+}
+
+export type DesignPaint =
+  | { type: 'solid'; color: string }
+  | { type: 'gradient'; stops: { color: string; position: number }[] }
+  | { type: 'image' }
+
+export type DesignEffect =
+  | { type: 'shadow'; color: string | null; offsetX: number; offsetY: number; blur: number; spread: number }
+  | { type: 'blur'; blur: number }
+
+export interface FileColorStyle {
+  id: string
+  name: string
+  kind: 'color'
+  paints: DesignPaint[]
+}
+
+export interface FileTextStyle {
+  id: string
+  name: string
+  kind: 'text'
+  fontFamily: string | null
+  fontSize: number | null
+  fontWeight: number | null
+  lineHeight: number | null
+  letterSpacing: number | null
+}
+
+export interface FileEffectStyle {
+  id: string
+  name: string
+  kind: 'effect'
+  effects: DesignEffect[]
+}
+
+export type FileStyle = FileColorStyle | FileTextStyle | FileEffectStyle
+
+export interface NodeLayout {
+  direction: 'horizontal' | 'vertical'
+  gap: number
+  paddingTop: number
+  paddingRight: number
+  paddingBottom: number
+  paddingLeft: number
+  primaryAlign: string
+  counterAlign: string
+  horizontal: string | null
+  vertical: string | null
+}
+
+export interface NodeInspect {
+  fillStyle: string | null
+  textStyle: string | null
+  effectStyle: string | null
+  fontFamily: string | null
+  lineHeight: number | null
+  letterSpacing: number | null
+  textAlign: string | null
+  textCase: string | null
+  fills: DesignPaint[]
+  stroke: { color: string | null; weight: number | null } | null
+  effects: DesignEffect[]
+  corners: [number, number, number, number] | null
+  layout: NodeLayout | null
+  componentName: string | null
+  variants: { name: string; value: string }[]
 }
 
 export interface ImageUpdate {
   nodeId: string
   imageUrl: string | null
+  svgUrl?: string | null
   warning?: string
 }
 
@@ -51,6 +122,7 @@ export interface ImportProgress {
   completedPages: number
   totalPages: number
   updates: ImageUpdate[]
+  styles?: FileStyle[]
 }
 
 export interface ImportSuccess {
@@ -60,7 +132,7 @@ export interface ImportSuccess {
 
 export interface ImportFailure {
   ok: false
-  error: 'bad-url' | 'unauthorized' | 'not-found' | 'rate-limit' | 'figma'
+  error: 'bad-url' | 'unauthorized' | 'not-found' | 'rate-limit' | 'cancelled' | 'figma'
   message: string
 }
 

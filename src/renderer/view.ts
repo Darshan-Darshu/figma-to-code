@@ -69,16 +69,25 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-export function fitView(bounds: Bounds, width: number, height: number): ViewState {
+export function fitView(bounds: Bounds, width: number, height: number, maxZoom = MAX_ZOOM): ViewState {
   const padding = 48
   const availableWidth = Math.max(width - padding * 2, 1)
   const availableHeight = Math.max(height - padding * 2, 1)
-  const zoom = clamp(Math.min(availableWidth / bounds.width, availableHeight / bounds.height), MIN_ZOOM, MAX_ZOOM)
+  const zoom = clamp(Math.min(availableWidth / bounds.width, availableHeight / bounds.height), MIN_ZOOM, maxZoom)
   return {
     zoom,
     panX: (width - bounds.width * zoom) / 2 - bounds.x * zoom,
     panY: (height - bounds.height * zoom) / 2 - bounds.y * zoom
   }
+}
+
+const READABLE_ZOOM = 0.22
+
+export function openingView(page: Bounds, screens: Bounds[], width: number, height: number): ViewState {
+  const fitted = fitView(page, width, height)
+  const screen = screens[0]
+  if (!screen || fitted.zoom >= READABLE_ZOOM) return fitted
+  return fitView(screen, width, height)
 }
 
 export function unionBounds(bounds: Bounds[]): Bounds | null {

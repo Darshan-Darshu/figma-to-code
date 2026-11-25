@@ -1,16 +1,24 @@
 import { ipcMain } from 'electron/main'
 import type { ImportInput, ImportResult, OpenRecentResult, RecentProject } from '../shared/design.js'
 import type { EditLoad, EditSaveResult } from '../shared/edit.js'
+import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
-import { FigmaApiError } from './figma/client.js'
-import { readEditsFile, writeEditsFile } from './figma/edits.js'
-import { cacheDirectory, importDesign } from './figma/import-file.js'
-import { listRecents, openRecent, rememberProject } from './figma/recents.js'
+import { annotationProblems, emptySpec, parseSpec } from '../renderer/spec-model.js'
+import { FigmaApiError, RATE_LIMIT_MESSAGE, withFigmaRequestContext } from './figma/client.js'
+import { readEditsFile, readSpecFile, writeEditsFile, writeSpecFile } from './figma/edits.js'
+import { attachCachedImages, cacheDirectory, exportNodeAssets, importDesign, loadFileStyles, pageNeedsPaint, paintMissingPages } from './figma/import-file.js'
+import { listRecents, openRecent, readStoredDesign, rememberProject, saveDesignFile } from './figma/recents.js'
 import { FigmaUrlError, parseFigmaFileUrl } from './figma/parse-url.js'
-import { saveFigmaToken } from './figma/token-store.js'
+import { loadFigmaToken, saveFigmaToken } from './figma/token-store.js'
+
+let activeImport: AbortController | null = null
 
 export function registerFigmaIpc(userData: string): void {
   const cacheDir = cacheDirectory(userData)
+
+  ipcMain.handle('figma:cancel-import', () => {
+    activeImport?.abort()
+  })
 
   ipcMain.handle('figma:import', async (event, input: unknown): Promise<ImportResult> => {
     if (!isImportInput(input)) {
@@ -28,36 +36,94 @@ export function registerFigmaIpc(userData: string): void {
       return { ok: false, error: 'bad-url', message }
     }
 
+    const abort = new AbortController()
+    activeImport = abort
     try {
-      const file = await importDesign({
-        url: input.url,
-        token: input.token.trim(),
-        fileKey,
-        cacheDir,
-        onProgress: (progress) => {
-          if (!event.sender.isDestroyed()) event.sender.send('figma:progress', progress)
-        }
-      })
+      let writes = Promise.resolve()
+      const file = await withFigmaRequestContext(
+        {
+          signal: abort.signal,
+          onRateLimit() {
+            if (!event.sender.isDestroyed()) event.sender.send('figma:rate-limit', RATE_LIMIT_MESSAGE)
+          }
+        },
+        () =>
+          importDesign({
+            url: input.url,
+            token: input.token.trim(),
+            fileKey,
+            cacheDir,
+            persist: (design) => {
+              writes = writes.then(() => saveDesignFile(cacheDir, design)).catch(() => undefined)
+              return writes
+            },
+            onProgress: (progress) => {
+              if (!event.sender.isDestroyed()) event.sender.send('figma:progress', progress)
+            }
+          })
+      )
       try {
         await saveFigmaToken(input.token.trim())
-        await rememberProject(cacheDir, file, input.url.trim())
+        const published = writes.then(() => rememberProject(cacheDir, file, input.url.trim()))
+        writes = published.then(() => undefined)
+        await published
       } catch (error) {
         const message = error instanceof Error ? error.message : 'The Figma token could not be saved.'
         return { ok: false, error: 'figma', message }
       }
       return { ok: true, file }
     } catch (error) {
+      if (abort.signal.aborted) return { ok: false, error: 'cancelled', message: 'Import cancelled.' }
       return failureFrom(error)
+    } finally {
+      if (activeImport === abort) activeImport = null
     }
   })
 
   ipcMain.handle('figma:list-recents', async (): Promise<RecentProject[]> => listRecents(cacheDir))
 
-  ipcMain.handle('figma:open-recent', async (_event, fileKey: unknown): Promise<OpenRecentResult> => {
+  ipcMain.handle('figma:open-recent', async (event, fileKey: unknown): Promise<OpenRecentResult> => {
     if (typeof fileKey !== 'string' || !fileKey) {
       return { ok: false, message: 'This project could not be opened. Import it again.' }
     }
-    return openRecent(cacheDir, fileKey)
+    const opened = await openRecent(cacheDir, fileKey)
+    if (!opened.ok) return opened
+
+    const imagesLinked = await attachCachedImages(opened.file, cacheDir)
+    if (imagesLinked) await saveDesignFile(cacheDir, opened.file).catch(() => undefined)
+    const token = await loadFigmaToken()
+    if (token && opened.file.pages.some((page) => pageNeedsPaint(opened.file, page.id))) {
+      void paintMissingPages(opened.file, {
+        url: '',
+        token,
+        fileKey: opened.file.fileKey,
+        cacheDir,
+        persist: (design) => saveDesignFile(cacheDir, design),
+        onProgress: (progress) => {
+          if (!event.sender.isDestroyed()) event.sender.send('figma:progress', progress)
+        }
+      }).catch(() => undefined)
+    }
+    if (token && (opened.file.styles?.length ?? 0) === 0) {
+      void loadFileStyles(opened.file.fileKey, token)
+        .then(async (styles) => {
+          if (!styles || styles.length === 0) return
+          opened.file.styles = styles
+          await saveDesignFile(cacheDir, opened.file).catch(() => undefined)
+          if (!event.sender.isDestroyed()) {
+            event.sender.send('figma:progress', {
+              fileKey: opened.file.fileKey,
+              pageId: opened.file.pages[0]?.id ?? '',
+              completedPages: opened.file.pages.length,
+              totalPages: opened.file.pages.length,
+              updates: [],
+              styles
+            })
+          }
+        })
+        .catch(() => undefined)
+    }
+    return opened
   })
 
   ipcMain.handle('figma:load-edits', async (_event, fileKey: unknown): Promise<EditLoad> => {
@@ -85,9 +151,67 @@ export function registerFigmaIpc(userData: string): void {
       return { ok: false, message }
     }
   })
+
+  ipcMain.handle('figma:load-spec', async (_event, fileKey: unknown): Promise<SpecLoad> => {
+    if (typeof fileKey !== 'string' || !fileKey) {
+      return { spec: emptySpec(''), warning: SPEC_WARNING }
+    }
+    const read = await readSpecFile(cacheDir, fileKey)
+    if (read.status === 'missing') return { spec: emptySpec(fileKey), warning: null }
+    if (read.status === 'corrupt') return { spec: emptySpec(fileKey), warning: SPEC_WARNING }
+    const parsed = parseSpec(read.value, fileKey)
+    return { spec: parsed.spec, warning: parsed.corrupt ? SPEC_WARNING : null }
+  })
+
+  ipcMain.handle('figma:save-spec', async (_event, value: unknown): Promise<SpecSaveResult> => {
+    if (!isRecord(value) || typeof value.fileKey !== 'string') {
+      return { ok: false, message: 'Annotations could not be saved.' }
+    }
+    const parsed = parseSpec(value, value.fileKey)
+    if (parsed.corrupt) return { ok: false, message: 'Annotations could not be saved.' }
+    for (const annotation of parsed.spec.annotations) {
+      const problem = annotationProblems(parsed.spec, annotation)
+      if (problem) return { ok: false, message: problem }
+    }
+    try {
+      await writeSpecFile(cacheDir, parsed.spec.fileKey, parsed.spec)
+      return { ok: true }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Annotations could not be saved.'
+      return { ok: false, message }
+    }
+  })
+
+  ipcMain.handle('figma:export-node', async (_event, input: unknown): Promise<ExportNodeResult> => {
+    if (!isRecord(input) || typeof input.fileKey !== 'string' || typeof input.nodeId !== 'string' || !input.nodeId) {
+      return { ok: false, message: 'This layer could not be exported.' }
+    }
+    const design = await readStoredDesign(cacheDir, input.fileKey)
+    if (!design) {
+      return { ok: true, png: null, svg: null, warning: 'Import the file again before exporting this layer.' }
+    }
+    const token = await loadFigmaToken()
+    if (!token) {
+      return { ok: true, png: null, svg: null, warning: 'Import the file again to save a token for image export.' }
+    }
+    try {
+      const assets = await exportNodeAssets({
+        design,
+        nodeId: input.nodeId,
+        token,
+        cacheDir
+      })
+      await saveDesignFile(cacheDir, design)
+      return { ok: true, png: assets.png, svg: assets.svg, warning: assets.warning }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'This layer could not be exported.'
+      return { ok: true, png: null, svg: null, warning: message }
+    }
+  })
 }
 
 const EDIT_WARNING = 'Saved edits could not be read. Starting from the imported file.'
+const SPEC_WARNING = 'Saved annotations could not be read. Starting with an empty spec.'
 
 function failureFrom(error: unknown): ImportResult {
   if (error instanceof FigmaApiError) {
@@ -97,7 +221,7 @@ function failureFrom(error: unknown): ImportResult {
       return {
         ok: false,
         error: 'rate-limit',
-        message: 'This token is rate limited. Paste a different personal access token and import again.'
+        message: RATE_LIMIT_MESSAGE
       }
     }
     return { ok: false, error: 'figma', message: error.message }

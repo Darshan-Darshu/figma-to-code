@@ -37,6 +37,14 @@ export async function openRecent(cacheDir: string, fileKey: string): Promise<Ope
   return { ok: true, file }
 }
 
+export async function readStoredDesign(cacheDir: string, fileKey: string): Promise<DesignFile | null> {
+  return readDesign(cacheDir, fileKey)
+}
+
+export async function saveDesignFile(cacheDir: string, file: DesignFile): Promise<void> {
+  await writeDesign(cacheDir, file)
+}
+
 function thumbnailUrl(file: DesignFile): string | null {
   const page = file.pages[0]
   if (!page) return null

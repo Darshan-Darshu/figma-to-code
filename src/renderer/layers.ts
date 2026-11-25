@@ -1,10 +1,10 @@
 import type { DesignFile, DesignNode } from '../shared/design.js'
 import type { EditDocument, EditNode } from '../shared/edit.js'
 
-const collapsed = new Set<string>()
+const expanded = new Set<string>()
 
 export function resetLayerState(): void {
-  collapsed.clear()
+  expanded.clear()
 }
 
 export function renderLayerTree(
@@ -13,7 +13,8 @@ export function renderLayerTree(
   pageId: string,
   selectedId: string | null,
   onSelect: (id: string) => void,
-  edits: EditDocument
+  edits: EditDocument,
+  annotated: ReadonlySet<string>
 ): void {
   list.replaceChildren()
   const page = file.pages.find((item) => item.id === pageId)
@@ -23,16 +24,16 @@ export function renderLayerTree(
   tree.className = 'layer-tree'
   const refresh = (): void => {
     const current = list.querySelector<HTMLElement>('.layer-row.is-selected')
-    renderLayerTree(list, file, pageId, current?.dataset.nodeId ?? selectedId, onSelect, edits)
+    renderLayerTree(list, file, pageId, current?.dataset.nodeId ?? selectedId, onSelect, edits, annotated)
   }
   const roots = edits.roots[pageId] ?? []
   for (let index = roots.length - 1; index >= 0; index -= 1) {
-    const row = renderEditNode(edits, roots[index]!, 0, selectedId, onSelect, refresh)
+    const row = renderEditNode(edits, roots[index]!, 0, selectedId, onSelect, refresh, annotated)
     if (row) tree.append(row)
   }
   for (let index = page.childIds.length - 1; index >= 0; index -= 1) {
     const id = page.childIds[index]!
-    const row = renderNode(file.nodes, id, 0, selectedId, onSelect, refresh, edits.names)
+    const row = renderNode(file.nodes, id, 0, selectedId, onSelect, refresh, edits.names, annotated)
     if (row) tree.append(row)
   }
   list.append(tree)
@@ -45,7 +46,8 @@ function renderEditNode(
   depth: number,
   selectedId: string | null,
   onSelect: (id: string) => void,
-  rerender: () => void
+  rerender: () => void,
+  annotated: ReadonlySet<string>
 ): HTMLLIElement | null {
   const node = edits.nodes[id]
   if (!node) return null
@@ -59,7 +61,8 @@ function renderEditNode(
     selectedId,
     onSelect,
     rerender,
-    (childId, childDepth) => renderEditNode(edits, childId, childDepth, selectedId, onSelect, rerender)
+    (childId, childDepth) => renderEditNode(edits, childId, childDepth, selectedId, onSelect, rerender, annotated),
+    annotated.has(id)
   )
 }
 
@@ -70,7 +73,8 @@ function renderNode(
   selectedId: string | null,
   onSelect: (id: string) => void,
   rerender: () => void,
-  names: EditDocument['names']
+  names: EditDocument['names'],
+  annotated: ReadonlySet<string>
 ): HTMLLIElement | null {
   const node = nodes[id]
   if (!node) return null
@@ -84,7 +88,8 @@ function renderNode(
     selectedId,
     onSelect,
     rerender,
-    (childId, childDepth) => renderNode(nodes, childId, childDepth, selectedId, onSelect, rerender, names)
+    (childId, childDepth) => renderNode(nodes, childId, childDepth, selectedId, onSelect, rerender, names, annotated),
+    annotated.has(id)
   )
 }
 
@@ -97,11 +102,12 @@ function renderRow(
   selectedId: string | null,
   onSelect: (id: string) => void,
   rerender: () => void,
-  renderChild: (id: string, depth: number) => HTMLLIElement | null
+  renderChild: (id: string, depth: number) => HTMLLIElement | null,
+  annotated: boolean
 ): HTMLLIElement {
   const item = document.createElement('li')
   const hasChildren = childIds.length > 0
-  const isCollapsed = collapsed.has(id)
+  const isCollapsed = !expanded.has(id)
 
   const row = document.createElement('div')
   row.className = 'layer-row'
@@ -124,8 +130,8 @@ function renderRow(
   chevron.append(chevronIcon(hasChildren && !isCollapsed))
   chevron.addEventListener('click', () => {
     if (!hasChildren) return
-    if (collapsed.has(id)) collapsed.delete(id)
-    else collapsed.add(id)
+    if (expanded.has(id)) expanded.delete(id)
+    else expanded.add(id)
     rerender()
   })
 
@@ -141,7 +147,14 @@ function renderRow(
   actions.className = 'layer-actions'
   actions.append(actionIcon('lock'), actionIcon('eye'))
 
-  row.append(chevron, icon, name, actions)
+  if (annotated) {
+    const mark = document.createElement('span')
+    mark.className = 'layer-mark'
+    mark.title = 'Annotated'
+    row.append(chevron, icon, mark, name, actions)
+  } else {
+    row.append(chevron, icon, name, actions)
+  }
   item.append(row)
 
   if (hasChildren && !isCollapsed) {

@@ -10,3 +10,14 @@ export async function saveFigmaToken(token: string): Promise<void> {
   const file = path.join(app.getPath('userData'), 'figma-token.bin')
   await fs.writeFile(file, await safeStorage.encryptStringAsync(token))
 }
+
+export async function loadFigmaToken(): Promise<string | null> {
+  if (!(await safeStorage.isAsyncEncryptionAvailable())) return null
+  const file = path.join(app.getPath('userData'), 'figma-token.bin')
+  try {
+    const decrypted = await safeStorage.decryptStringAsync(await fs.readFile(file))
+    return typeof decrypted === 'string' ? decrypted : null
+  } catch {
+    return null
+  }
+}

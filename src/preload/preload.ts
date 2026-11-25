@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron/renderer'
 import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, RecentProject } from '../shared/design.js'
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
+import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 
 contextBridge.exposeInMainWorld('api', {
   importFigmaFile: (input: ImportInput): Promise<ImportResult> => ipcRenderer.invoke('figma:import', input),
@@ -8,9 +9,18 @@ contextBridge.exposeInMainWorld('api', {
   openRecent: (fileKey: string): Promise<OpenRecentResult> => ipcRenderer.invoke('figma:open-recent', fileKey),
   loadEdits: (fileKey: string): Promise<EditLoad> => ipcRenderer.invoke('figma:load-edits', fileKey),
   saveEdits: (document: EditDocument): Promise<EditSaveResult> => ipcRenderer.invoke('figma:save-edits', document),
+  loadSpec: (fileKey: string): Promise<SpecLoad> => ipcRenderer.invoke('figma:load-spec', fileKey),
+  saveSpec: (spec: AppSpec): Promise<SpecSaveResult> => ipcRenderer.invoke('figma:save-spec', spec),
+  exportNode: (input: ExportNodeInput): Promise<ExportNodeResult> => ipcRenderer.invoke('figma:export-node', input),
+  cancelImport: (): Promise<void> => ipcRenderer.invoke('figma:cancel-import'),
   onImportProgress: (callback: (progress: ImportProgress) => void): void => {
     ipcRenderer.on('figma:progress', (_event, progress: ImportProgress) => {
       callback(progress)
+    })
+  },
+  onRateLimit: (callback: (message: string) => void): void => {
+    ipcRenderer.on('figma:rate-limit', (_event, message: string) => {
+      callback(message)
     })
   }
 })
