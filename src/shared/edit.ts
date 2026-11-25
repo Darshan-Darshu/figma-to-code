@@ -1,13 +1,27 @@
 import type { Bounds } from './design.js'
 
+export type LineFlow = 'se' | 'sw' | 'ne' | 'nw'
+
 export interface EditShape {
   id: string
-  kind: 'frame' | 'rectangle'
+  kind: 'frame' | 'section' | 'rectangle' | 'ellipse' | 'polygon' | 'star' | 'slice' | 'line' | 'arrow'
   name: string
   parentId: string
   childIds: string[]
   bounds: Bounds
   fill: string
+  flow?: LineFlow
+}
+
+export interface EditMedia {
+  id: string
+  kind: 'image' | 'video'
+  name: string
+  parentId: string
+  childIds: string[]
+  bounds: Bounds
+  fill: string
+  src: string
 }
 
 export interface EditText {
@@ -19,9 +33,10 @@ export interface EditText {
   fill: string
   content: string
   fontSize: number
+  pathId?: string
 }
 
-export type EditNode = EditShape | EditText
+export type EditNode = EditShape | EditMedia | EditText
 
 export interface EditDocument {
   fileKey: string
@@ -49,4 +64,3 @@ export interface EditSaveFailure {
 }
 
 export type EditSaveResult = EditSaveSuccess | EditSaveFailure
-

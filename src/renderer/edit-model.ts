@@ -1,5 +1,5 @@
 import type { Bounds, DesignNode } from '../shared/design.js'
-import type { EditDocument, EditNode, EditShape } from '../shared/edit.js'
+import type { EditDocument, EditNode, EditShape, LineFlow } from '../shared/edit.js'
 
 export type ResizeHandle = 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'nw'
 export type EditProperty = 'name' | 'x' | 'y' | 'width' | 'height' | 'fill' | 'content' | 'fontSize'
@@ -15,11 +15,76 @@ export interface EditHistory {
   future: EditDocument[]
 }
 
-const FILL = {
+const FILL: Record<Exclude<EditNode['kind'], 'text'>, string> = {
   frame: '#ffffff',
+  section: '#ffffff',
   rectangle: '#d9d9d9',
-  text: '#000000'
-} as const
+  ellipse: '#d9d9d9',
+  polygon: '#d9d9d9',
+  star: '#d9d9d9',
+  slice: '#ffffff',
+  line: '#1e1e1e',
+  arrow: '#1e1e1e',
+  image: '#000000',
+  video: '#000000'
+}
+
+const NAME: Record<EditNode['kind'], string> = {
+  frame: 'Frame',
+  section: 'Section',
+  rectangle: 'Rectangle',
+  ellipse: 'Ellipse',
+  polygon: 'Polygon',
+  star: 'Star',
+  slice: 'Slice',
+  line: 'Line',
+  arrow: 'Arrow',
+  image: 'Image',
+  video: 'Video',
+  text: 'Text'
+}
+
+const SHAPE_KINDS = new Set<EditNode['kind']>([
+  'frame',
+  'section',
+  'rectangle',
+  'ellipse',
+  'polygon',
+  'star',
+  'slice',
+  'line',
+  'arrow'
+])
+
+export function isContainer(kind: EditNode['kind']): kind is 'frame' | 'section' {
+  return kind === 'frame' || kind === 'section'
+}
+
+export function isPathKind(kind: EditNode['kind']): kind is 'line' | 'arrow' | 'ellipse' | 'polygon' | 'star' {
+  return kind === 'line' || kind === 'arrow' || kind === 'ellipse' || kind === 'polygon' || kind === 'star'
+}
+
+export function lineFlow(x0: number, y0: number, x1: number, y1: number): LineFlow {
+  const east = x1 >= x0
+  const south = y1 >= y0
+  if (east && south) return 'se'
+  if (!east && south) return 'sw'
+  if (east && !south) return 'ne'
+  return 'nw'
+}
+
+export function lineEndpoints(
+  width: number,
+  height: number,
+  flow: LineFlow
+): { x1: number; y1: number; x2: number; y2: number } {
+  const right = Math.max(width - 1, 0)
+  const bottom = Math.max(height - 1, 0)
+  if (flow === 'sw') return { x1: right, y1: 0, x2: 0, y2: bottom }
+  if (flow === 'ne') return { x1: 0, y1: bottom, x2: right, y2: 0 }
+  if (flow === 'nw') return { x1: right, y1: bottom, x2: 0, y2: 0 }
+  return { x1: 0, y1: 0, x2: right, y2: bottom }
+}
 
 export function emptyEditDocument(fileKey: string): EditDocument {
   return { fileKey, overrides: {}, names: {}, content: {}, fontSizes: {}, fills: {}, nodes: {}, roots: {} }
@@ -29,10 +94,17 @@ export function effectiveBounds(bounds: Bounds | null, override: Bounds | undefi
   return override ?? bounds
 }
 
-export function createNode(
-  document: EditDocument,
-  input: { pageId: string; kind: EditNode['kind']; bounds: Bounds }
-): EditDocument {
+export interface CreateNodeInput {
+  pageId: string
+  kind: EditNode['kind']
+  bounds: Bounds
+  flow?: LineFlow
+  src?: string
+  pathId?: string
+}
+
+export function createNode(document: EditDocument, input: CreateNodeInput): EditDocument {
+  if ((input.kind === 'image' || input.kind === 'video') && !input.src?.startsWith('data:')) return document
   const bounds = normalizeBounds(input.bounds)
   const parentId = parentForNewNode(
     document,
@@ -41,10 +113,10 @@ export function createNode(
     bounds.y + bounds.height / 2
   )
   const id = nextId(document)
-  const node = nodeOf(id, input.kind, parentId, bounds)
+  const node = nodeOf(id, input.kind, parentId, bounds, input)
   const nodes = { ...document.nodes, [id]: node }
-  if (document.nodes[parentId]?.kind === 'frame') {
-    const parent = document.nodes[parentId] as EditShape
+  const parent = document.nodes[parentId]
+  if (parent && (parent.kind === 'frame' || parent.kind === 'section')) {
     nodes[parentId] = { ...parent, childIds: [...parent.childIds, id] }
     return { ...document, nodes }
   }
@@ -56,11 +128,11 @@ export function parentForNewNode(document: EditDocument, pageId: string, x: numb
   const hit = hitEdit(document, pageId, x, y)
   if (!hit) return pageId
   let current: EditNode | undefined = document.nodes[hit]
-  if (current?.kind === 'frame') return current.id
+  if (current && isContainer(current.kind)) return current.id
   while (current && current.parentId !== pageId) {
     const parent: EditNode | undefined = document.nodes[current.parentId]
     if (!parent) break
-    if (parent.kind === 'frame') return parent.id
+    if (isContainer(parent.kind)) return parent.id
     current = parent
   }
   return pageId
@@ -113,10 +185,27 @@ export function resizeBounds(bounds: Bounds, handle: ResizeHandle, dx: number, d
 export function resizeEdit(document: EditDocument, id: string, handle: ResizeHandle, dx: number, dy: number): EditDocument {
   const node = document.nodes[id]
   if (!node) return document
-  return {
-    ...document,
-    nodes: { ...document.nodes, [id]: { ...node, bounds: resizeBounds(node.bounds, handle, dx, dy) } }
+  const nodes = { ...document.nodes, [id]: { ...node, bounds: resizeBounds(node.bounds, handle, dx, dy) } }
+  syncTextPaths(nodes)
+  return { ...document, nodes }
+}
+
+export function scaleNode(document: EditDocument, id: string, factor: number, importedOrigin?: Bounds): EditDocument {
+  if (!Number.isFinite(factor) || factor <= 0) return document
+  const node = document.nodes[id]
+  if (node) {
+    const nodes = { ...document.nodes }
+    const pivotX = node.bounds.x + node.bounds.width / 2
+    const pivotY = node.bounds.y + node.bounds.height / 2
+    scaleLocal(nodes, id, pivotX, pivotY, factor, new Set())
+    syncTextPaths(nodes)
+    return { ...document, nodes }
   }
+  if (!importedOrigin) return document
+  const current = document.overrides[id] ?? importedOrigin
+  const pivotX = current.x + current.width / 2
+  const pivotY = current.y + current.height / 2
+  return { ...document, overrides: { ...document.overrides, [id]: scaleBox(current, pivotX, pivotY, factor) } }
 }
 
 export function resizeImported(
@@ -145,6 +234,12 @@ export function deleteEdit(document: EditDocument, id: string): EditDocument | n
   }
   const roots = { ...document.roots }
   if (roots[node.parentId]) roots[node.parentId] = roots[node.parentId].filter((child) => child !== id)
+  for (const item of Object.values(nodes)) {
+    if (item.kind === 'text' && item.pathId && !nodes[item.pathId]) {
+      const { pathId: _pathId, ...rest } = item
+      nodes[item.id] = rest
+    }
+  }
   return { ...document, nodes, roots }
 }
 
@@ -286,18 +381,77 @@ export function redoEdit(history: EditHistory): EditHistory {
   return { past: [...history.past, history.present], present: next, future: history.future.slice(1) }
 }
 
-function nodeOf(id: string, kind: EditNode['kind'], parentId: string, bounds: Bounds): EditNode {
+function nodeOf(id: string, kind: EditNode['kind'], parentId: string, bounds: Bounds, input: CreateNodeInput): EditNode {
   if (kind === 'text') {
-    return { id, kind, name: 'Text', parentId, bounds, fill: '#000000', content: 'Text', fontSize: 16 }
+    return {
+      id,
+      kind,
+      name: 'Text',
+      parentId,
+      bounds,
+      fill: '#000000',
+      content: 'Text',
+      fontSize: 16,
+      ...(input.pathId ? { pathId: input.pathId } : {})
+    }
   }
-  return {
+  if (kind === 'image' || kind === 'video') {
+    return { id, kind, name: NAME[kind], parentId, childIds: [], bounds, fill: FILL[kind], src: input.src ?? '' }
+  }
+  const shape: EditShape = {
     id,
     kind,
-    name: kind === 'frame' ? 'Frame' : 'Rectangle',
+    name: NAME[kind],
     parentId,
     childIds: [],
     bounds,
     fill: FILL[kind]
+  }
+  if (kind === 'line' || kind === 'arrow') shape.flow = input.flow ?? 'se'
+  return shape
+}
+
+function scaleLocal(
+  nodes: Record<string, EditNode>,
+  id: string,
+  pivotX: number,
+  pivotY: number,
+  factor: number,
+  seen: Set<string>
+): void {
+  if (seen.has(id)) return
+  const node = nodes[id]
+  if (!node) return
+  seen.add(id)
+  const bounds = scaleBox(node.bounds, pivotX, pivotY, factor)
+  if (node.kind === 'text') {
+    nodes[id] = { ...node, bounds, fontSize: Math.max(1, node.fontSize * factor) }
+    if (node.pathId) scaleLocal(nodes, node.pathId, pivotX, pivotY, factor, seen)
+    return
+  }
+  nodes[id] = { ...node, bounds }
+  for (const child of node.childIds) scaleLocal(nodes, child, pivotX, pivotY, factor, seen)
+  for (const other of Object.values(nodes)) {
+    if (other.kind === 'text' && other.pathId === id) scaleLocal(nodes, other.id, pivotX, pivotY, factor, seen)
+  }
+}
+
+function scaleBox(bounds: Bounds, pivotX: number, pivotY: number, factor: number): Bounds {
+  const centerX = bounds.x + bounds.width / 2
+  const centerY = bounds.y + bounds.height / 2
+  const width = Math.max(1, bounds.width * factor)
+  const height = Math.max(1, bounds.height * factor)
+  const nextX = pivotX + (centerX - pivotX) * factor
+  const nextY = pivotY + (centerY - pivotY) * factor
+  return { x: nextX - width / 2, y: nextY - height / 2, width, height }
+}
+
+function syncTextPaths(nodes: Record<string, EditNode>): void {
+  for (const node of Object.values(nodes)) {
+    if (node.kind !== 'text' || !node.pathId) continue
+    const path = nodes[node.pathId]
+    if (!path || path.kind === 'text' || path.kind === 'image' || path.kind === 'video') continue
+    nodes[node.id] = { ...node, bounds: { ...path.bounds } }
   }
 }
 
@@ -313,13 +467,20 @@ function translate(document: EditDocument, id: string, dx: number, dy: number): 
   return { ...document, nodes }
 }
 
-function shift(nodes: Record<string, EditNode>, id: string, dx: number, dy: number): void {
+function shift(nodes: Record<string, EditNode>, id: string, dx: number, dy: number, seen = new Set<string>()): void {
+  if (seen.has(id)) return
   const node = nodes[id]
   if (!node) return
+  seen.add(id)
   const moved = { ...node, bounds: { ...node.bounds, x: node.bounds.x + dx, y: node.bounds.y + dy } }
   nodes[id] = moved
-  if (moved.kind === 'text') return
-  for (const child of moved.childIds) shift(nodes, child, dx, dy)
+  if (moved.kind !== 'text') {
+    for (const child of moved.childIds) shift(nodes, child, dx, dy, seen)
+  }
+  if (moved.kind === 'text' && moved.pathId) shift(nodes, moved.pathId, dx, dy, seen)
+  for (const other of Object.values(nodes)) {
+    if (other.kind === 'text' && other.pathId === id) shift(nodes, other.id, dx, dy, seen)
+  }
 }
 
 function removeTree(nodes: Record<string, EditNode>, id: string): void {
@@ -442,7 +603,7 @@ function readDocument(value: Record<string, unknown>, fileKey: string): EditDocu
     if (node.kind !== 'text') {
       if (!node.childIds.every((id) => nodes[id]?.parentId === node.id)) return null
     }
-    const listed = roots[node.parentId]?.includes(node.id) || nodes[node.parentId]?.kind === 'frame'
+    const listed = roots[node.parentId]?.includes(node.id) || isContainer(nodes[node.parentId]?.kind ?? 'text')
     if (!listed) return null
   }
   return { fileKey, overrides, names, content, fontSizes, fills, nodes, roots }
@@ -456,19 +617,49 @@ function readNode(id: string, value: unknown): EditNode | null {
   if (!bounds || typeof value.fill !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(value.fill)) return null
   if (value.kind === 'text') {
     if (typeof value.content !== 'string' || typeof value.fontSize !== 'number' || value.fontSize < 1) return null
-    return { id, kind: 'text', name: value.name, parentId: value.parentId, bounds, fill: value.fill, content: value.content, fontSize: value.fontSize }
+    if (value.pathId !== undefined && (typeof value.pathId !== 'string' || value.pathId.length === 0)) return null
+    return {
+      id,
+      kind: 'text',
+      name: value.name,
+      parentId: value.parentId,
+      bounds,
+      fill: value.fill,
+      content: value.content,
+      fontSize: value.fontSize,
+      ...(typeof value.pathId === 'string' ? { pathId: value.pathId } : {})
+    }
   }
-  if (value.kind !== 'frame' && value.kind !== 'rectangle') return null
+  if (value.kind === 'image' || value.kind === 'video') {
+    if (typeof value.src !== 'string' || !value.src.startsWith(value.kind === 'image' ? 'data:image/' : 'data:video/')) return null
+    if (!Array.isArray(value.childIds)) return null
+    return {
+      id,
+      kind: value.kind,
+      name: value.name,
+      parentId: value.parentId,
+      childIds: [],
+      bounds,
+      fill: value.fill,
+      src: value.src
+    }
+  }
+  if (!SHAPE_KINDS.has(value.kind as EditNode['kind'])) return null
   if (!Array.isArray(value.childIds) || !value.childIds.every((child) => typeof child === 'string')) return null
-  return {
+  const kind = value.kind as EditShape['kind']
+  const shape: EditShape = {
     id,
-    kind: value.kind,
+    kind,
     name: value.name,
     parentId: value.parentId,
     childIds: value.childIds,
     bounds,
     fill: value.fill
   }
+  if (kind === 'line' || kind === 'arrow') {
+    shape.flow = value.flow === 'sw' || value.flow === 'ne' || value.flow === 'nw' || value.flow === 'se' ? value.flow : 'se'
+  }
+  return shape
 }
 
 function readBounds(value: unknown): Bounds | null {

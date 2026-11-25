@@ -915,12 +915,28 @@ select {
 }
 
 #viewport.tool-frame,
-#viewport.tool-rectangle {
+#viewport.tool-section,
+#viewport.tool-slice,
+#viewport.tool-rectangle,
+#viewport.tool-line,
+#viewport.tool-arrow,
+#viewport.tool-ellipse,
+#viewport.tool-polygon,
+#viewport.tool-star {
   cursor: crosshair;
 }
 
-#viewport.tool-text {
+#viewport.tool-text,
+#viewport.tool-text-path {
   cursor: text;
+}
+
+#viewport.tool-hand {
+  cursor: grab;
+}
+
+#viewport.tool-scale {
+  cursor: nwse-resize;
 }
 
 #viewport.is-panning {
@@ -963,10 +979,14 @@ select {
   transform: translateX(-50%);
 }
 
+.tool-group {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
 #toolbar button {
   display: grid;
-  width: 32px;
-  height: 32px;
   place-items: center;
   padding: 0;
   border: 0;
@@ -976,12 +996,84 @@ select {
   cursor: pointer;
 }
 
+#toolbar .tool-main {
+  width: 32px;
+  height: 32px;
+}
+
+#toolbar .tool-chevron {
+  width: 14px;
+  height: 32px;
+  color: #c8c8c8;
+}
+
 #toolbar button:hover {
   background: #383838;
 }
 
-#toolbar button[aria-pressed='true'] {
+#toolbar .tool-main[aria-pressed='true'] {
   background: #0d99ff;
+  color: #fff;
+}
+
+.tool-menu {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(100% + 10px);
+  left: 0;
+  min-width: 232px;
+  padding: 6px;
+  border-radius: 13px;
+  background: #1e1e1e;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 36%);
+}
+
+.tool-menu[hidden] {
+  display: none;
+}
+
+#toolbar .tool-option {
+  display: grid;
+  grid-template-columns: 16px 18px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.tool-option-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-check {
+  display: grid;
+  width: 16px;
+  height: 16px;
+  place-items: center;
+  visibility: hidden;
+}
+
+.tool-option.is-selected .tool-check {
+  visibility: visible;
+}
+
+.tool-option-key {
+  color: #b3b3b3;
+  font-size: 12px;
+}
+
+#toolbar .tool-option.is-selected,
+#toolbar .tool-option.is-selected:hover {
+  background: #0d99ff;
+  color: #fff;
+}
+
+#toolbar .tool-option.is-selected .tool-option-key {
   color: #fff;
 }
 
@@ -1084,6 +1176,60 @@ select {
 
 .edit-frame {
   border: 1px solid rgb(0 0 0 / 12%);
+}
+
+.edit-section {
+  overflow: visible;
+  border: 1px solid rgb(0 0 0 / 25%);
+  background: transparent;
+}
+
+.section-label {
+  position: absolute;
+  left: 0;
+  color: #333;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.edit-slice {
+  border: 1px dashed #0d99ff;
+  background: transparent;
+}
+
+.edit-line,
+.edit-arrow,
+.edit-polygon,
+.edit-star,
+.edit-ellipse,
+.edit-image,
+.edit-video {
+  overflow: visible;
+  background: transparent;
+}
+
+.edit-line svg,
+.edit-arrow svg,
+.edit-polygon svg,
+.edit-star svg,
+.edit-text svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.edit-image img,
+.edit-video video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+}
+
+.edit-video video {
+  pointer-events: auto;
 }
 
 .draft {

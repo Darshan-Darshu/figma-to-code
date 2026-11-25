@@ -14,6 +14,7 @@ import {
   reconcileEdits,
   redoEdit,
   resizeBounds,
+  scaleNode,
   setEditProperty,
   setImportedBounds,
   setImportedName,
@@ -147,6 +148,70 @@ describe('edit model', () => {
     const parsed = parseEditDocument(document, 'FileKey')
     assert.equal(parsed.corrupt, false)
     assert.deepEqual(parsed.document, document)
+  })
+
+  it('puts a new shape inside a section and reloads that section', () => {
+    let document = createNode(emptyEditDocument('FileKey'), {
+      pageId,
+      kind: 'section',
+      bounds: { x: 0, y: 0, width: 200, height: 120 }
+    })
+    const sectionId = document.roots[pageId]![0]!
+    document = createNode(document, {
+      pageId,
+      kind: 'rectangle',
+      bounds: { x: 12, y: 16, width: 30, height: 20 }
+    })
+    const section = document.nodes[sectionId]
+    const childId = section?.kind === 'section' ? section.childIds[0]! : ''
+    assert.equal(document.nodes[childId]?.parentId, sectionId)
+    const parsed = parseEditDocument(document, 'FileKey')
+    assert.equal(parsed.corrupt, false)
+    assert.equal(parsed.document.nodes[sectionId]?.kind, 'section')
+    assert.equal(parsed.document.nodes[childId]?.parentId, sectionId)
+  })
+
+  it('keeps a line direction and an image source after reload', () => {
+    let document = createNode(emptyEditDocument('FileKey'), {
+      pageId,
+      kind: 'line',
+      bounds: { x: 4, y: 8, width: 40, height: 12 },
+      flow: 'sw'
+    })
+    const lineId = document.roots[pageId]![0]!
+    document = createNode(document, {
+      pageId,
+      kind: 'image',
+      bounds: { x: 0, y: 80, width: 20, height: 10 },
+      src: 'data:image/png;base64,aaaa'
+    })
+    const parsed = parseEditDocument(document, 'FileKey')
+    assert.equal(parsed.corrupt, false)
+    const line = parsed.document.nodes[lineId]
+    const image = Object.values(parsed.document.nodes).find((node) => node.kind === 'image')
+    assert.equal(line?.kind, 'line')
+    if (line?.kind === 'line') assert.equal(line.flow, 'sw')
+    assert.equal(image?.kind, 'image')
+    if (image?.kind === 'image') assert.equal(image.src, 'data:image/png;base64,aaaa')
+  })
+
+  it('scales a frame and its child around the frame center', () => {
+    let document = createNode(emptyEditDocument('FileKey'), {
+      pageId,
+      kind: 'frame',
+      bounds: { x: 0, y: 0, width: 100, height: 80 }
+    })
+    const frameId = document.roots[pageId]![0]!
+    document = createNode(document, {
+      pageId,
+      kind: 'rectangle',
+      bounds: { x: 10, y: 10, width: 40, height: 20 }
+    })
+    const frame = document.nodes[frameId]
+    const childId = frame?.kind === 'frame' ? frame.childIds[0]! : ''
+    document = scaleNode(document, frameId, 2)
+    assert.deepEqual(document.nodes[frameId]?.bounds, { x: -50, y: -40, width: 200, height: 160 })
+    assert.deepEqual(document.nodes[childId]?.bounds, { x: -30, y: -20, width: 80, height: 40 })
   })
 
   it('updates fill and text, and reverts nothing for a property the node does not have', () => {

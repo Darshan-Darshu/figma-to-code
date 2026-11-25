@@ -1,4 +1,5 @@
 import type { Bounds, DesignFile, ImportProgress } from '../shared/design.js'
+import type { EditNode, LineFlow } from '../shared/edit.js'
 import type { EditDocument, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecSaveResult } from '../shared/spec.js'
 import { mountAnnotations, type Annotations } from './annotations.js'
@@ -11,11 +12,15 @@ import {
   emptyEditDocument,
   historyOf,
   hitTestScene,
+  isPathKind,
+  lineEndpoints,
+  lineFlow,
   moveWithDescendants,
   reconcileEdits,
   redoEdit,
   resizeEdit,
   resizeImported,
+  scaleNode,
   setEditProperty,
   setImportedBounds,
   setImportedContent,
@@ -28,6 +33,7 @@ import {
 } from './edit-model.js'
 import { mountInspector, type InspectorProperty } from './inspector.js'
 import { markSelected, renderLayerTree, resetLayerState } from './layers.js'
+import { mountToolbar, toolFromShortcut, type ToolName } from './toolbar.js'
 import { applyWheel, openingView, unionBounds, worldPoint, type ViewState } from './view.js'
 
 export interface ViewerElements {
@@ -65,7 +71,7 @@ export interface Viewer {
   applyProgress(progress: ImportProgress): void
 }
 
-type ToolName = 'move' | 'frame' | 'rectangle' | 'text'
+type DrawTool = 'frame' | 'section' | 'slice' | 'rectangle' | 'line' | 'arrow' | 'ellipse' | 'polygon' | 'star'
 
 interface GestureBase {
   pointerId: number
@@ -104,17 +110,29 @@ interface ResizeGesture extends GestureBase {
 
 interface CreateGesture extends GestureBase {
   kind: 'create'
-  shape: 'frame' | 'rectangle'
+  shape: DrawTool
   startWorldX: number
   startWorldY: number
 }
 
-type Gesture = PanGesture | MoveGesture | ResizeGesture | CreateGesture
+interface ScaleGesture extends GestureBase {
+  kind: 'scale'
+  id: string
+  centerX: number
+  centerY: number
+  startDist: number
+  imported?: Bounds
+}
+
+type Gesture = PanGesture | MoveGesture | ResizeGesture | CreateGesture | ScaleGesture
 
 const HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
 
 export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer {
   const { pageSelect, pageList, pageSearch, fileName, layers, toolbar, inspector: inspectorRoot, viewport, world } = elements
+  const tools = mountToolbar(toolbar, (next) => {
+    setTool(next)
+  })
   const selection = document.createElement('div')
   selection.className = 'selection'
   selection.hidden = true
@@ -207,18 +225,57 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     const element = document.createElement('div')
     element.className = `edit-node edit-${node.kind}`
     element.dataset.nodeId = id
-    place(element, node.bounds)
+    const path = node.kind === 'text' && node.pathId ? history.present.nodes[node.pathId] : null
+    place(element, path && path.kind !== 'text' ? path.bounds : node.bounds)
     if (node.kind === 'text') {
-      element.textContent = node.content
-      element.style.color = node.fill
-      element.style.fontSize = `${node.fontSize}px`
-    } else {
+      if (path && isPathKind(path.kind)) {
+        element.append(textPathSvg(node.content, node.fill, node.fontSize, path))
+      } else {
+        element.textContent = node.content
+        element.style.color = node.fill
+        element.style.fontSize = `${node.fontSize}px`
+      }
+      world.append(element)
+      return
+    }
+    if (node.kind === 'image' || node.kind === 'video') {
+      const media = document.createElement(node.kind === 'image' ? 'img' : 'video')
+      media.src = node.src
+      if (media instanceof HTMLVideoElement) media.controls = true
+      element.append(media)
+      world.append(element)
+      return
+    }
+    if (node.kind === 'line' || node.kind === 'arrow') {
+      element.append(strokeSvg(node.bounds.width, node.bounds.height, node.flow ?? 'se', node.fill, node.kind === 'arrow', 2 / view.zoom))
+      world.append(element)
+      return
+    }
+    if (node.kind === 'ellipse') {
       element.style.background = node.fill
+      element.style.borderRadius = '50%'
+      world.append(element)
+      return
+    }
+    if (node.kind === 'polygon' || node.kind === 'star') {
+      element.append(filledShapeSvg(node.kind, node.bounds.width, node.bounds.height, node.fill))
+      world.append(element)
+      return
+    }
+    if (node.kind === 'section') {
+      const label = document.createElement('span')
+      label.className = 'section-label'
+      label.textContent = node.name
+      label.style.fontSize = `${12 / view.zoom}px`
+      label.style.top = `${-16 / view.zoom}px`
+      element.append(label)
       world.append(element)
       for (const child of node.childIds) paintEdit(child)
       return
     }
+    if (node.kind !== 'slice') element.style.background = node.fill
     world.append(element)
+    for (const child of node.childIds) paintEdit(child)
   }
 
   const placeSelection = (): void => {
@@ -324,11 +381,26 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
 
   const setTool = (next: ToolName): void => {
     tool = next
-    for (const button of toolbar.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
-      button.setAttribute('aria-pressed', String(button.dataset.tool === tool))
-    }
-    viewport.classList.remove('tool-move', 'tool-frame', 'tool-rectangle', 'tool-text')
+    tools.setActive(next)
+    viewport.classList.remove(
+      'tool-move',
+      'tool-hand',
+      'tool-scale',
+      'tool-frame',
+      'tool-section',
+      'tool-slice',
+      'tool-rectangle',
+      'tool-line',
+      'tool-arrow',
+      'tool-ellipse',
+      'tool-polygon',
+      'tool-star',
+      'tool-image',
+      'tool-text',
+      'tool-text-path'
+    )
     viewport.classList.add(`tool-${tool}`)
+    if (next === 'image') chooseMedia()
   }
 
   pageSearch.addEventListener('input', () => {
@@ -345,12 +417,6 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   layers.addEventListener('mouseleave', () => {
     setHover(null)
   })
-  for (const button of toolbar.querySelectorAll<HTMLButtonElement>('[data-tool]')) {
-    button.addEventListener('click', () => {
-      const next = button.dataset.tool
-      if (next === 'move' || next === 'frame' || next === 'rectangle' || next === 'text') setTool(next)
-    })
-  }
   setTool('move')
 
   viewport.addEventListener(
@@ -377,12 +443,17 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   )
 
   viewport.addEventListener('pointerdown', (event) => {
-    if (event.button === 1 || (event.button === 0 && space)) {
+    if (event.button === 1 || (event.button === 0 && (space || tool === 'hand'))) {
       beginPan(event)
       return
     }
     if (event.button !== 0 || !file || !pageId) return
     const target = event.target
+    if (target instanceof HTMLVideoElement) {
+      const hostNode = target.closest<HTMLElement>('.edit-node')
+      if (hostNode?.dataset.nodeId) select(hostNode.dataset.nodeId)
+      return
+    }
     if (target instanceof Element && target.closest('.text-editor')) return
     closeTextEditor(true)
     const handle = target instanceof Element ? target.closest<HTMLElement>('[data-handle]') : null
@@ -391,6 +462,14 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       return
     }
     const point = pointerWorld(event)
+    if (tool === 'scale') {
+      if (!selectedId || !boundsFor(selectedId)) {
+        host.setStatus('Select a layer to scale')
+        return
+      }
+      beginScale(event, selectedId)
+      return
+    }
     if (tool === 'move') {
       const hit = hitAt(point)
       if (event.detail === 2 && hit && (history.present.nodes[hit]?.kind === 'text' || file.nodes[hit]?.type === 'TEXT')) {
@@ -406,7 +485,11 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       placeText(point)
       return
     }
-    beginCreate(event, point, tool)
+    if (tool === 'text-path') {
+      placeTextOnPath(point)
+      return
+    }
+    if (isDrawTool(tool)) beginCreate(event, point, tool)
   })
 
   viewport.addEventListener('pointermove', (event) => {
@@ -417,6 +500,12 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       return
     }
     const point = pointerWorld(event)
+    if (gesture.kind === 'scale') {
+      const dist = Math.hypot(event.clientX - gesture.centerX, event.clientY - gesture.centerY)
+      const factor = gesture.startDist < 12 ? 1 + (gesture.startY - event.clientY) / 160 : dist / gesture.startDist
+      preview(scaleNode(gesture.origin, gesture.id, Math.max(0.05, factor), gesture.imported))
+      return
+    }
     const dx = point.x - gesture.startWorldX
     const dy = point.y - gesture.startWorldY
     if (gesture.kind === 'move') {
@@ -599,11 +688,12 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
 
   function beginResize(event: PointerEvent, handle: ResizeHandle): void {
     if (!selectedId) return
+    const id = resizeTarget(selectedId)
     const point = pointerWorld(event)
     gesture = {
       kind: 'resize',
       pointerId: event.pointerId,
-      id: selectedId,
+      id,
       handle,
       startX: event.clientX,
       startY: event.clientY,
@@ -611,12 +701,35 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       startWorldY: point.y,
       origin: history.present,
       past: history.past,
-      imported: importedBounds(selectedId)
+      imported: importedBounds(id)
     }
     viewport.setPointerCapture(event.pointerId)
   }
 
-  function beginCreate(event: PointerEvent, point: { x: number; y: number }, shape: 'frame' | 'rectangle'): void {
+  function beginScale(event: PointerEvent, id: string): void {
+    const target = resizeTarget(id)
+    const bounds = target === id ? boundsFor(id) : boundsFor(target)
+    if (!bounds) return
+    const rect = viewport.getBoundingClientRect()
+    const centerX = rect.left + view.panX + (bounds.x + bounds.width / 2) * view.zoom
+    const centerY = rect.top + view.panY + (bounds.y + bounds.height / 2) * view.zoom
+    gesture = {
+      kind: 'scale',
+      pointerId: event.pointerId,
+      id: target,
+      centerX,
+      centerY,
+      startDist: Math.hypot(event.clientX - centerX, event.clientY - centerY),
+      startX: event.clientX,
+      startY: event.clientY,
+      origin: history.present,
+      past: history.past,
+      imported: importedBounds(target)
+    }
+    viewport.setPointerCapture(event.pointerId)
+  }
+
+  function beginCreate(event: PointerEvent, point: { x: number; y: number }, shape: DrawTool): void {
     gesture = {
       kind: 'create',
       pointerId: event.pointerId,
@@ -653,7 +766,10 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       }
       const point = pointerWorld(event)
       const bounds = boundsFromDrag(current.startWorldX, current.startWorldY, point.x, point.y)
-      const next = createNode(current.origin, { pageId, kind: current.shape, bounds })
+      const flow = current.shape === 'line' || current.shape === 'arrow'
+        ? lineFlow(current.startWorldX, current.startWorldY, point.x, point.y)
+        : undefined
+      const next = createNode(current.origin, { pageId, kind: current.shape, bounds, flow })
       const created = Object.keys(next.nodes).find((id) => !current.origin.nodes[id]) ?? null
       commitFrom(current, next)
       if (created) select(created)
@@ -700,6 +816,99 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     if (created) select(created)
   }
 
+  function placeTextOnPath(point: { x: number; y: number }): void {
+    if (!pageId) return
+    const hit = hitAt(point)
+    const hitNode = hit ? history.present.nodes[hit] : null
+    let document = history.present
+    let pathId = hitNode && isPathKind(hitNode.kind) ? hitNode.id : null
+    if (!pathId) {
+      document = createNode(document, {
+        pageId,
+        kind: 'line',
+        bounds: { x: point.x, y: point.y - 12, width: 180, height: 24 },
+        flow: 'se'
+      })
+      pathId = Object.keys(document.nodes).find((id) => !history.present.nodes[id]) ?? null
+    }
+    const path = pathId ? document.nodes[pathId] : null
+    if (!pathId || !path) return
+    const next = createNode(document, { pageId, kind: 'text', bounds: path.bounds, pathId })
+    const created = Object.keys(next.nodes).find((id) => !document.nodes[id] && next.nodes[id]?.kind === 'text') ?? null
+    commitDocument(next)
+    if (created) {
+      select(created)
+      openTextEditor()
+    }
+  }
+
+  function chooseMedia(): void {
+    if (!pageId) {
+      host.setStatus('Open a file before placing media')
+      return
+    }
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = 'image/*,video/*'
+    input.addEventListener('change', () => {
+      const picked = input.files?.[0]
+      if (!picked) return
+      const reader = new FileReader()
+      reader.addEventListener('load', () => {
+        const src = typeof reader.result === 'string' ? reader.result : ''
+        const kind = picked.type.startsWith('video/') ? 'video' : 'image'
+        const prefix = kind === 'video' ? 'data:video/' : 'data:image/'
+        if (!src.startsWith(prefix)) {
+          host.setStatus('Choose an image or video file')
+          return
+        }
+        placeMedia(kind, src)
+      })
+      reader.readAsDataURL(picked)
+    })
+    input.click()
+  }
+
+  function placeMedia(kind: 'image' | 'video', src: string): void {
+    const finish = (width: number, height: number): void => {
+      if (!pageId || width < 1 || height < 1) return
+      const rect = viewport.getBoundingClientRect()
+      const maxWidth = Math.max((rect.width / view.zoom) * 0.6, 1)
+      const maxHeight = Math.max((rect.height / view.zoom) * 0.6, 1)
+      const fit = Math.min(1, maxWidth / width, maxHeight / height)
+      const fittedWidth = Math.max(1, width * fit)
+      const fittedHeight = Math.max(1, height * fit)
+      const center = worldPoint(view, rect.width / 2, rect.height / 2)
+      const next = createNode(history.present, {
+        pageId,
+        kind,
+        src,
+        bounds: {
+          x: center.x - fittedWidth / 2,
+          y: center.y - fittedHeight / 2,
+          width: fittedWidth,
+          height: fittedHeight
+        }
+      })
+      const created = Object.keys(next.nodes).find((id) => !history.present.nodes[id]) ?? null
+      commitDocument(next)
+      if (created) select(created)
+    }
+    if (kind === 'image') {
+      const image = new Image()
+      image.addEventListener('load', () => {
+        finish(image.naturalWidth, image.naturalHeight)
+      })
+      image.src = src
+      return
+    }
+    const video = document.createElement('video')
+    video.addEventListener('loadedmetadata', () => {
+      finish(video.videoWidth, video.videoHeight)
+    })
+    video.src = src
+  }
+
   function hitAt(point: { x: number; y: number }): string | null {
     if (!file || !pageId) return null
     const page = file.pages.find((item) => item.id === pageId)
@@ -735,10 +944,20 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
 
   function boundsFor(id: string): Bounds | null {
     const edit = history.present.nodes[id]
+    if (edit?.kind === 'text' && edit.pathId) {
+      const path = history.present.nodes[edit.pathId]
+      if (path && path.kind !== 'text') return path.bounds
+    }
     if (edit) return edit.bounds
     const node = file?.nodes[id]
     if (!node) return null
     return effectiveBounds(node.bounds, history.present.overrides[id])
+  }
+
+  function resizeTarget(id: string): string {
+    const node = history.present.nodes[id]
+    if (node?.kind === 'text' && node.pathId && history.present.nodes[node.pathId]) return node.pathId
+    return id
   }
 
   function selectionBounds(): Bounds | null {
@@ -887,14 +1106,32 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       void persist()
       return
     }
-    if (event.metaKey || event.ctrlKey || event.altKey) return
-    const nextTool = toolKey(event.key)
-    if (nextTool) {
-      setTool(nextTool)
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      const mediaTool = toolFromShortcut({
+        key: event.key,
+        shiftKey: event.shiftKey,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey
+      })
+      if (mediaTool) {
+        event.preventDefault()
+        setTool(mediaTool)
+      }
       return
     }
     if (event.key === 'Escape') {
+      if (tools.isOpen()) {
+        tools.close()
+        return
+      }
       setTool('move')
+      return
+    }
+    const nextTool = toolFromShortcut({ key: event.key, shiftKey: event.shiftKey })
+    if (nextTool) {
+      event.preventDefault()
+      setTool(nextTool)
       return
     }
     if ((event.key === 'Backspace' || event.key === 'Delete') && selectedId) {
@@ -945,18 +1182,142 @@ function isTyping(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, .text-editor') !== null)
 }
 
-function toolKey(key: string): ToolName | null {
-  if (key === 'v' || key === 'V') return 'move'
-  if (key === 'f' || key === 'F') return 'frame'
-  if (key === 'r' || key === 'R') return 'rectangle'
-  if (key === 't' || key === 'T') return 'text'
-  return null
-}
-
 function nudge(key: string): [number, number] | null {
   if (key === 'ArrowLeft') return [-1, 0]
   if (key === 'ArrowRight') return [1, 0]
   if (key === 'ArrowUp') return [0, -1]
   if (key === 'ArrowDown') return [0, 1]
   return null
+}
+
+function isDrawTool(tool: ToolName): tool is DrawTool {
+  return (
+    tool === 'frame' ||
+    tool === 'section' ||
+    tool === 'slice' ||
+    tool === 'rectangle' ||
+    tool === 'line' ||
+    tool === 'arrow' ||
+    tool === 'ellipse' ||
+    tool === 'polygon' ||
+    tool === 'star'
+  )
+}
+
+function textPathSvg(content: string, fill: string, fontSize: number, node: EditNode): SVGSVGElement {
+  const svg = svgNode(node.bounds.width, node.bounds.height)
+  const data = shapePath(node)
+  const id = `path-${node.id.replace(/[^A-Za-z0-9_-]/g, '')}`
+  const defs = svgPart('defs')
+  const outline = svgPart('path')
+  outline.setAttribute('id', id)
+  outline.setAttribute('d', data)
+  defs.append(outline)
+  const text = svgPart('text')
+  text.setAttribute('fill', fill)
+  text.setAttribute('font-size', String(fontSize))
+  const along = svgPart('textPath')
+  along.setAttribute('href', `#${id}`)
+  along.textContent = content
+  text.append(along)
+  svg.append(defs, text)
+  return svg
+}
+
+function strokeSvg(width: number, height: number, flow: LineFlow, color: string, arrow: boolean, stroke: number): SVGSVGElement {
+  const svg = svgNode(width, height)
+  const ends = lineEndpoints(width, height, flow)
+  const line = svgPart('line')
+  line.setAttribute('x1', String(ends.x1))
+  line.setAttribute('y1', String(ends.y1))
+  line.setAttribute('x2', String(ends.x2))
+  line.setAttribute('y2', String(ends.y2))
+  line.setAttribute('stroke', color)
+  line.setAttribute('stroke-width', String(stroke))
+  line.setAttribute('stroke-linecap', 'round')
+  if (arrow) {
+    const id = `arrow-${Math.random().toString(36).slice(2)}`
+    const marker = svgPart('marker')
+    marker.setAttribute('id', id)
+    marker.setAttribute('markerWidth', String(Math.max(stroke * 4, 8)))
+    marker.setAttribute('markerHeight', String(Math.max(stroke * 4, 8)))
+    marker.setAttribute('refX', '6')
+    marker.setAttribute('refY', '3')
+    marker.setAttribute('orient', 'auto')
+    const head = svgPart('path')
+    head.setAttribute('d', 'M0 0 L6 3 L0 6 Z')
+    head.setAttribute('fill', color)
+    marker.append(head)
+    const defs = svgPart('defs')
+    defs.append(marker)
+    svg.append(defs)
+    line.setAttribute('marker-end', `url(#${id})`)
+  }
+  svg.append(line)
+  return svg
+}
+
+function filledShapeSvg(kind: 'polygon' | 'star', width: number, height: number, fill: string): SVGSVGElement {
+  const svg = svgNode(width, height)
+  const polygon = svgPart('polygon')
+  const points = kind === 'star' ? starPoints(width, height) : polygonPoints(width, height)
+  polygon.setAttribute('points', points.map((point) => `${point.x},${point.y}`).join(' '))
+  polygon.setAttribute('fill', fill)
+  svg.append(polygon)
+  return svg
+}
+
+function shapePath(node: EditNode): string {
+  const width = node.bounds.width
+  const height = node.bounds.height
+  if (node.kind === 'line' || node.kind === 'arrow') {
+    const ends = lineEndpoints(width, height, node.flow ?? 'se')
+    return `M ${ends.x1} ${ends.y1} L ${ends.x2} ${ends.y2}`
+  }
+  if (node.kind === 'ellipse') {
+    const radiusX = Math.max(width / 2 - 1, 1)
+    const radiusY = Math.max(height / 2 - 1, 1)
+    const center = width / 2
+    const top = height / 2 - radiusY
+    const bottom = height / 2 + radiusY
+    return `M ${center} ${top} A ${radiusX} ${radiusY} 0 1 1 ${center} ${bottom} A ${radiusX} ${radiusY} 0 1 1 ${center} ${top}`
+  }
+  const points = node.kind === 'star' ? starPoints(width, height) : polygonPoints(width, height)
+  return `M ${points.map((point) => `${point.x} ${point.y}`).join(' L ')} Z`
+}
+
+function polygonPoints(width: number, height: number): { x: number; y: number }[] {
+  return [
+    { x: width / 2, y: 1 },
+    { x: Math.max(width - 1, 1), y: Math.max(height - 1, 1) },
+    { x: 1, y: Math.max(height - 1, 1) }
+  ]
+}
+
+function starPoints(width: number, height: number): { x: number; y: number }[] {
+  const points: { x: number; y: number }[] = []
+  const radiusX = Math.max(width / 2 - 1, 1)
+  const radiusY = Math.max(height / 2 - 1, 1)
+  for (let index = 0; index < 10; index += 1) {
+    const ring = index % 2 === 0 ? 1 : 0.42
+    const angle = -Math.PI / 2 + index * (Math.PI / 5)
+    points.push({
+      x: width / 2 + Math.cos(angle) * radiusX * ring,
+      y: height / 2 + Math.sin(angle) * radiusY * ring
+    })
+  }
+  return points
+}
+
+function svgNode(width: number, height: number): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('viewBox', `0 0 ${Math.max(width, 1)} ${Math.max(height, 1)}`)
+  svg.setAttribute('width', '100%')
+  svg.setAttribute('height', '100%')
+  svg.setAttribute('aria-hidden', 'true')
+  return svg
+}
+
+function svgPart(name: 'defs' | 'path' | 'text' | 'textPath' | 'line' | 'marker' | 'polygon'): SVGElement {
+  return document.createElementNS('http://www.w3.org/2000/svg', name)
 }

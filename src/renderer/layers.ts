@@ -170,8 +170,15 @@ function renderRow(
 }
 
 function editType(node: EditNode): string {
-  if (node.kind === 'text') return 'TEXT'
+  if (node.kind === 'text') return node.pathId ? 'TEXT_PATH' : 'TEXT'
   if (node.kind === 'rectangle') return 'RECTANGLE'
+  if (node.kind === 'ellipse') return 'ELLIPSE'
+  if (node.kind === 'line' || node.kind === 'arrow') return 'LINE'
+  if (node.kind === 'star') return 'STAR'
+  if (node.kind === 'polygon') return 'REGULAR_POLYGON'
+  if (node.kind === 'slice') return 'SLICE'
+  if (node.kind === 'section') return 'SECTION'
+  if (node.kind === 'image' || node.kind === 'video') return 'IMAGE'
   return 'FRAME'
 }
 
@@ -225,12 +232,23 @@ function typeIcon(type: string): SVGSVGElement {
   shape.setAttribute('stroke-linecap', 'round')
   shape.setAttribute('stroke-linejoin', 'round')
 
-  if (type === 'TEXT') {
+  if (type === 'TEXT' || type === 'TEXT_PATH') {
     shape.setAttribute('d', 'M4 4.2h8 M8 4.2v7.6')
   } else if (type === 'ELLIPSE') {
     shape.setAttribute('d', 'M8 3.6a4.4 4.4 0 1 0 0.01 0z')
-  } else if (type === 'LINE' || type === 'VECTOR' || type === 'STAR' || type === 'REGULAR_POLYGON') {
+  } else if (type === 'STAR') {
+    shape.setAttribute('d', 'M8 2.4 L9.2 6.1 L13 6.3 L10.2 8.6 L11.2 12.2 L8 10.3 L4.8 12.2 L5.8 8.6 L3 6.3 L6.8 6.1 Z')
+  } else if (type === 'REGULAR_POLYGON') {
+    shape.setAttribute('d', 'M8 2.8 L13.2 12.4 H2.8 Z')
+  } else if (type === 'LINE' || type === 'VECTOR') {
     shape.setAttribute('d', 'M3.2 12.4 L12.8 3.6')
+  } else if (type === 'SLICE') {
+    shape.setAttribute('stroke-dasharray', '1.8 1.4')
+    shape.setAttribute('d', 'M3.6 3.6h8.8v8.8H3.6z')
+  } else if (type === 'SECTION') {
+    shape.setAttribute('d', 'M3.2 6.2h9.6V13H3.2z M3.2 6.2V3.6h4.2')
+  } else if (type === 'IMAGE') {
+    shape.setAttribute('d', 'M3.4 3.6h9.2v8.8H3.4z M3.4 10.2l2.4-2 1.6 1.2 1.8-2.2 2 2.6')
   } else if (type === 'GROUP' || type === 'BOOLEAN_OPERATION') {
     shape.setAttribute('stroke-dasharray', '1.8 1.4')
     shape.setAttribute('d', 'M3.6 3.6h8.8v8.8H3.6z')
