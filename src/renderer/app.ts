@@ -49,11 +49,12 @@ const viewer = mountViewer(
     designPane: required('#design-pane'),
     stylesPane: required('#styles-pane'),
     styleList: required('#style-list'),
-    inspectBlock: required('#inspect-block'),
-    inspectBody: required('#inspect-body'),
     behaviorBlock: required('#behavior-block'),
     behaviorForm: required('#behavior-form'),
-    apiPane: required('#api-pane')
+    apiPane: required('#api-pane'),
+    apiEmpty: required('#api-empty'),
+    annotationEmpty: required('#annotation-empty'),
+    inspectHost: required('#inspect-view')
   },
   {
     saveEdits(document) {
@@ -65,6 +66,9 @@ const viewer = mountViewer(
     exportNode(input) {
       return window.api.exportNode(input)
     },
+    renderNodes(input) {
+      return window.api.renderNodes(input)
+    },
     setStatus(message) {
       status.textContent = message
     }
@@ -75,6 +79,28 @@ pageSearchButton.addEventListener('click', () => {
   pageSearch.classList.toggle('is-open')
   if (pageSearch.classList.contains('is-open')) pageSearch.focus()
 })
+
+bindTabs(
+  [required('#sidebar-tab-design'), required('#sidebar-tab-api')],
+  [required('#sidebar-design'), required('#sidebar-api')]
+)
+bindTabs(
+  [required('#inspector-tab-design'), required('#inspector-tab-inspect'), required('#inspector-tab-annotation')],
+  [required('#inspector-design'), required('#inspector-inspect'), required('#inspector-annotation')]
+)
+
+function bindTabs(tabs: HTMLButtonElement[], panes: HTMLElement[]): void {
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => {
+      tabs.forEach((item, itemIndex) => {
+        const selected = itemIndex === index
+        item.classList.toggle('is-selected', selected)
+        item.setAttribute('aria-selected', selected ? 'true' : 'false')
+        panes[itemIndex].hidden = !selected
+      })
+    })
+  })
+}
 
 const queuedProgress: ImportProgress[] = []
 let importing = false

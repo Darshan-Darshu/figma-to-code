@@ -1,5 +1,5 @@
 import path from 'node:path'
-import type { DesignFile, ImportProgress } from '../../shared/design.js'
+import type { DesignFile, ImageUpdate, ImportProgress } from '../../shared/design.js'
 import { downloadSvg, fileExists } from './cache.js'
 import { FigmaApiError, fetchFigmaFile, fetchNodeDocuments, isImportStop, renderNodeImages } from './client.js'
 import { designAssetPath, designAssetUrl } from './design-url.js'
@@ -91,6 +91,72 @@ async function storePng(
     design.warnings.push(message)
     return null
   }
+}
+
+export async function renderCachedPngs(
+  design: DesignFile,
+  nodeIds: string[],
+  options: { token: string; cacheDir: string; fetchImpl?: typeof fetch }
+): Promise<ImageUpdate[]> {
+  const fetchImpl = options.fetchImpl ?? fetch
+  const updates: ImageUpdate[] = []
+  const missingByScale = new Map<number, string[]>()
+  for (const id of nodeIds) {
+    const node = design.nodes[id]
+    if (!node) {
+      updates.push({ nodeId: id, imageUrl: null, warning: `No render for ${id}.` })
+      continue
+    }
+    if (node.imageUrl) {
+      updates.push({ nodeId: id, imageUrl: node.imageUrl })
+      continue
+    }
+    const imageUrl = designAssetUrl(design.fileKey, design.version, id, 'png')
+    const filePath = designAssetPath(options.cacheDir, imageUrl)
+    if (filePath && (await fileExists(filePath))) {
+      node.imageUrl = imageUrl
+      updates.push({ nodeId: id, imageUrl })
+      continue
+    }
+    const scale = renderScale(node)
+    const group = missingByScale.get(scale) ?? []
+    group.push(id)
+    missingByScale.set(scale, group)
+  }
+
+  for (const [scale, ids] of missingByScale) {
+    let rendered: Map<string, string | null>
+    try {
+      rendered = await renderNodeImages(design.fileKey, ids, options.token, fetchImpl, 'png', scale)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'A render failed.'
+      design.warnings.push(message)
+      for (const id of ids) updates.push({ nodeId: id, imageUrl: null, warning: message })
+      continue
+    }
+    for (const id of ids) {
+      const node = design.nodes[id]
+      const remote = rendered.get(id)
+      const imageUrl = designAssetUrl(design.fileKey, design.version, id, 'png')
+      const filePath = designAssetPath(options.cacheDir, imageUrl)
+      if (!remote || !filePath || !node) {
+        const warning = `No render for ${node?.name || id}.`
+        design.warnings.push(warning)
+        updates.push({ nodeId: id, imageUrl: null, warning })
+        continue
+      }
+      try {
+        await downloadSvg(remote, filePath, fetchImpl)
+        node.imageUrl = imageUrl
+        updates.push({ nodeId: id, imageUrl })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : `No render for ${id}.`
+        design.warnings.push(message)
+        updates.push({ nodeId: id, imageUrl: null, warning: message })
+      }
+    }
+  }
+  return updates
 }
 
 async function storeSvg(

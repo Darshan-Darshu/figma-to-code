@@ -16,7 +16,7 @@ import type {
   SpecSaveResult,
   ValidationPreset
 } from '../shared/spec.js'
-import { renderInspect, renderStyleLibrary } from './dev-context.js'
+import { renderStyleLibrary } from './dev-context.js'
 import {
   annotationFor,
   annotationIsEmpty,
@@ -38,11 +38,11 @@ export interface AnnotationElements {
   designPane: HTMLElement
   stylesPane: HTMLElement
   styleList: HTMLElement
-  inspectBlock: HTMLElement
-  inspectBody: HTMLElement
   behaviorBlock: HTMLElement
   behaviorForm: HTMLFormElement
   apiPane: HTMLFormElement
+  apiEmpty: HTMLElement
+  annotationEmpty: HTMLElement
 }
 
 export interface AnnotationHost {
@@ -69,7 +69,6 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   let spec: AppSpec = { fileKey: '', apis: [], annotations: [] }
   let nodeId: string | null = null
   let apiId: string | null = null
-  let mode: 'styles' | 'node' | 'api' = 'styles'
   let applying = false
   let ticket = 0
 
@@ -77,9 +76,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const id = nextApiId(spec)
     spec = upsertApi(spec, { id, name: 'API', method: 'GET', url: '', requestFields: [], responseFields: [] })
     apiId = id
-    mode = 'api'
     paint()
-    void persistSpec()
+    void persistSpec(elements.apiPane)
   })
   elements.behaviorForm.addEventListener('submit', (event) => event.preventDefault())
   elements.apiPane.addEventListener('submit', (event) => event.preventDefault())
@@ -108,8 +106,6 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
 
   function focusNode(id: string | null): void {
     nodeId = id
-    apiId = null
-    mode = id ? 'node' : 'styles'
     paint()
   }
 
@@ -119,18 +115,17 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   }
 
   function paint(): void {
-    elements.designPane.hidden = mode !== 'node'
-    elements.stylesPane.hidden = mode !== 'styles'
-    elements.apiPane.hidden = mode !== 'api'
-    elements.behaviorBlock.hidden = mode !== 'node'
+    const showingNode = nodeId !== null
+    elements.designPane.hidden = !showingNode
+    elements.stylesPane.hidden = showingNode
+    elements.apiPane.hidden = apiId === null
+    elements.apiEmpty.hidden = apiId !== null
+    elements.behaviorBlock.hidden = !showingNode
+    elements.annotationEmpty.hidden = showingNode
     renderSidebar()
-    if (mode === 'styles') renderStyleLibrary(elements.styleList, host.file()?.styles)
-    if (mode === 'node') {
-      renderInspect(elements.inspectBody, nodeId ? host.file()?.nodes[nodeId] ?? null : null)
-      elements.inspectBlock.hidden = elements.inspectBody.childElementCount === 0
-      fillBehavior()
-    }
-    if (mode === 'api') fillApi()
+    if (!showingNode) renderStyleLibrary(elements.styleList, host.file()?.styles)
+    if (showingNode) fillBehavior()
+    if (apiId) fillApi()
   }
 
   function renderSidebar(): void {
@@ -150,7 +145,6 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       button.append(method, name)
       button.addEventListener('click', () => {
         apiId = api.id
-        mode = 'api'
         paint()
       })
       elements.apiList.append(button)
@@ -188,9 +182,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (target.dataset.action === 'delete-api' && apiId) {
       spec = removeApi(spec, apiId)
       apiId = null
-      mode = nodeId ? 'node' : 'styles'
       paint()
-      void persistSpec()
+      void persistSpec(elements.apiPane)
       return
     }
     if (target.dataset.action) void commitApi()
@@ -259,7 +252,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
     if (current !== ticket) return
     spec = upsertAnnotation(spec, annotation)
-    await persistSpec(current)
+    await persistSpec(elements.behaviorForm, current)
   }
 
   async function commitApi(): Promise<void> {
@@ -273,15 +266,15 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const current = ++ticket
     spec = upsertApi(spec, api)
     renderSidebar()
-    await persistSpec(current)
+    await persistSpec(elements.apiPane, current)
   }
 
-  async function persistSpec(current = ++ticket): Promise<void> {
+  async function persistSpec(form: HTMLFormElement, current = ++ticket): Promise<void> {
     const saved = await host.saveSpec(spec)
     if (current !== ticket) return
     if (!saved.ok) {
       host.setStatus(saved.message)
-      setStatus(mode === 'api' ? elements.apiPane : elements.behaviorForm, saved.message)
+      setStatus(form, saved.message)
       return
     }
     host.onChange()

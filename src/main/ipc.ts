@@ -1,12 +1,12 @@
 import { ipcMain } from 'electron/main'
-import type { ImportInput, ImportResult, OpenRecentResult, RecentProject } from '../shared/design.js'
+import type { ImportInput, ImportResult, OpenRecentResult, RecentProject, RenderNodesResult } from '../shared/design.js'
 import type { EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
 import { annotationProblems, emptySpec, parseSpec } from '../renderer/spec-model.js'
 import { FigmaApiError, RATE_LIMIT_MESSAGE, withFigmaRequestContext } from './figma/client.js'
 import { readEditsFile, readSpecFile, writeEditsFile, writeSpecFile } from './figma/edits.js'
-import { attachCachedImages, cacheDirectory, exportNodeAssets, importDesign, loadFileStyles, pageNeedsPaint, paintMissingPages } from './figma/import-file.js'
+import { attachCachedImages, cacheDirectory, exportNodeAssets, importDesign, loadFileStyles, pageNeedsPaint, paintMissingPages, renderCachedPngs } from './figma/import-file.js'
 import { listRecents, openRecent, readStoredDesign, rememberProject, saveDesignFile } from './figma/recents.js'
 import { FigmaUrlError, parseFigmaFileUrl } from './figma/parse-url.js'
 import { loadFigmaToken, saveFigmaToken } from './figma/token-store.js'
@@ -182,6 +182,24 @@ export function registerFigmaIpc(userData: string): void {
     }
   })
 
+  ipcMain.handle('figma:render-nodes', async (_event, input: unknown): Promise<RenderNodesResult> => {
+    if (!isRenderNodesInput(input)) return { ok: false, message: 'These layers could not be rendered.' }
+    const nodeIds = [...new Set(input.nodeIds)]
+    if (nodeIds.length === 0) return { ok: true, updates: [] }
+    const design = await readStoredDesign(cacheDir, input.fileKey)
+    if (!design) return { ok: false, message: 'Import the file again before editing this layer.' }
+    const token = await loadFigmaToken()
+    if (!token) return { ok: false, message: 'Import the file again to save a token for image export.' }
+    try {
+      const updates = await renderCachedPngs(design, nodeIds, { token, cacheDir })
+      await saveDesignFile(cacheDir, design).catch(() => undefined)
+      return { ok: true, updates }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'These layers could not be rendered.'
+      return { ok: false, message }
+    }
+  })
+
   ipcMain.handle('figma:export-node', async (_event, input: unknown): Promise<ExportNodeResult> => {
     if (!isRecord(input) || typeof input.fileKey !== 'string' || typeof input.nodeId !== 'string' || !input.nodeId) {
       return { ok: false, message: 'This layer could not be exported.' }
@@ -233,6 +251,11 @@ function failureFrom(error: unknown): ImportResult {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
+}
+
+function isRenderNodesInput(value: unknown): value is { fileKey: string; nodeIds: string[] } {
+  if (!isRecord(value) || typeof value.fileKey !== 'string' || !value.fileKey || !Array.isArray(value.nodeIds)) return false
+  return value.nodeIds.every((id) => typeof id === 'string' && id.length > 0)
 }
 
 function isImportInput(value: unknown): value is ImportInput {

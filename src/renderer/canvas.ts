@@ -1,8 +1,9 @@
-import type { Bounds, DesignFile, ImportProgress } from '../shared/design.js'
+import type { Bounds, DesignEffect, DesignFile, DesignNode, ImportProgress, RenderNodesInput, RenderNodesResult } from '../shared/design.js'
 import type { EditNode, LineFlow } from '../shared/edit.js'
 import type { EditDocument, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecSaveResult } from '../shared/spec.js'
 import { mountAnnotations, type Annotations } from './annotations.js'
+import { renderInspectView } from './dev-context.js'
 import {
   boundsFromDrag,
   commitEdit,
@@ -15,7 +16,9 @@ import {
   isPathKind,
   lineEndpoints,
   lineFlow,
+  alignedPosition,
   moveWithDescendants,
+  shiftedBounds,
   reconcileEdits,
   redoEdit,
   resizeEdit,
@@ -28,11 +31,13 @@ import {
   setImportedFontSize,
   setImportedName,
   undoEdit,
+  type AlignEdge,
   type EditHistory,
   type ResizeHandle
 } from './edit-model.js'
-import { mountInspector, type InspectorProperty } from './inspector.js'
+import { mountInspector, type InspectorPaint, type InspectorProperty, type InspectorTarget } from './inspector.js'
 import { markSelected, renderLayerTree, resetLayerState } from './layers.js'
+import { detachedTextIds, plateLayerIds, textIsDetached } from './plate.js'
 import { mountToolbar, toolFromShortcut, type ToolName } from './toolbar.js'
 import { applyWheel, openingView, unionBounds, worldPoint, type ViewState } from './view.js'
 
@@ -52,17 +57,19 @@ export interface ViewerElements {
   designPane: HTMLElement
   stylesPane: HTMLElement
   styleList: HTMLElement
-  inspectBlock: HTMLElement
-  inspectBody: HTMLElement
   behaviorBlock: HTMLElement
   behaviorForm: HTMLFormElement
   apiPane: HTMLFormElement
+  apiEmpty: HTMLElement
+  annotationEmpty: HTMLElement
+  inspectHost: HTMLElement
 }
 
 export interface ViewerHost {
   saveEdits(document: EditDocument): Promise<EditSaveResult>
   saveSpec(spec: AppSpec): Promise<SpecSaveResult>
   exportNode(input: ExportNodeInput): Promise<ExportNodeResult>
+  renderNodes(input: RenderNodesInput): Promise<RenderNodesResult>
   setStatus(message: string): void
 }
 
@@ -129,7 +136,7 @@ type Gesture = PanGesture | MoveGesture | ResizeGesture | CreateGesture | ScaleG
 const HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
 
 export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer {
-  const { pageSelect, pageList, pageSearch, fileName, layers, toolbar, inspector: inspectorRoot, viewport, world } = elements
+  const { pageSelect, pageList, pageSearch, fileName, layers, toolbar, inspector: inspectorRoot, viewport, world, inspectHost } = elements
   const tools = mountToolbar(toolbar, (next) => {
     setTool(next)
   })
@@ -162,9 +169,17 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   hover.hidden = true
   world.append(draft, hover, selection, textEditor)
 
-  const inspector = mountInspector(inspectorRoot, (property, value) => {
-    applyInspector(property, value)
-  })
+  renderInspectView(inspectHost, null)
+
+  const inspector = mountInspector(
+    inspectorRoot,
+    (property, value) => {
+      applyInspector(property, value)
+    },
+    (edge) => {
+      alignSelection(edge)
+    }
+  )
 
   let file: DesignFile | null = null
   let pageId: string | null = null
@@ -177,6 +192,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   let space = false
   let gesture: Gesture | null = null
   let stickToFit = true
+  const plateInflight = new Set<string>()
 
   const applyTransform = (): void => {
     world.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`
@@ -203,20 +219,135 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     if (!file) return
     const node = file.nodes[id]
     if (!node || node.visible === false) return
-    const bounds = node.renderBounds ?? node.bounds
-    if (node.imageUrl && bounds) {
+    if (node.type === 'TEXT' && textIsDetached(file, history.present.overrides, id)) {
+      paintImportedText(node, parent)
+      return
+    }
+    const bounds = node.bounds ? shiftedBounds(node.renderBounds ?? node.bounds, node.bounds, history.present.overrides[id]) : node.renderBounds
+    if (node.imageUrl && bounds && !plateReady(id)) {
       const element = document.createElement('div')
       element.className = 'figma-node'
       element.dataset.nodeId = id
+      const holes: Bounds[] = []
+      const parts: HTMLElement[] = []
+      liftMovedNodes(id, parent, parts, holes)
+      if (holes.length > 0) element.style.clipPath = holeClip(bounds.width, bounds.height, holes)
       place(element, bounds)
       const image = document.createElement('img')
       image.alt = ''
       image.src = node.imageUrl
       element.append(image)
-      parent.append(element)
+      parent.append(element, ...parts)
+      for (const textId of detachedTextIds(file, history.present.overrides, id)) {
+        const text = file.nodes[textId]
+        if (text) paintImportedText(text, parent)
+      }
       return
     }
     for (const child of node.childIds) paintFigmaNode(child, parent)
+  }
+
+  const plateReady = (hostId: string): boolean => {
+    const design = file
+    if (!design) return false
+    const texts = detachedTextIds(design, history.present.overrides, hostId)
+    if (texts.length === 0) return false
+    return texts.every((textId) => plateLayerIds(design, textId).every((layerId) => Boolean(design.nodes[layerId]?.imageUrl)))
+  }
+
+  const liftMovedNodes = (hostId: string, parent: ParentNode, parts: HTMLElement[], holes: Bounds[]): void => {
+    if (!file) return
+    const host = file.nodes[hostId]
+    if (!host) return
+    const visit = (id: string): void => {
+      const node = file?.nodes[id]
+      if (!node || node.visible === false || !file) return
+      if (node.type === 'TEXT') {
+        if (node.imageUrl && !textIsDetached(file, history.present.overrides, id)) paintFigmaNode(id, parent)
+        return
+      }
+      if (node.imageUrl) {
+        paintFigmaNode(id, parent)
+        return
+      }
+      if (movedApart(node)) {
+        const hole = localRect(host, node)
+        if (hole) holes.push(hole)
+        const part = paintPart(host, node)
+        if (part) parts.push(part)
+        return
+      }
+      for (const child of node.childIds) visit(child)
+    }
+    for (const child of host.childIds) visit(child)
+  }
+
+  const movedApart = (node: DesignNode): boolean => {
+    const own = moveDelta(node)
+    if (!own || !file) return false
+    const parent = node.parentId ? file.nodes[node.parentId] : null
+    const parentDelta = parent ? moveDelta(parent) : null
+    return own.resized || Math.abs(own.x - (parentDelta?.x ?? 0)) > 0.01 || Math.abs(own.y - (parentDelta?.y ?? 0)) > 0.01
+  }
+
+  const moveDelta = (node: DesignNode): { x: number; y: number; resized: boolean } | null => {
+    const override = history.present.overrides[node.id]
+    if (!override || !node.bounds) return null
+    return {
+      x: override.x - node.bounds.x,
+      y: override.y - node.bounds.y,
+      resized: override.width !== node.bounds.width || override.height !== node.bounds.height
+    }
+  }
+
+  const paintPart = (host: DesignNode, node: DesignNode): HTMLElement | null => {
+    const hostVisual = host.renderBounds ?? host.bounds
+    const nodeVisual = node.renderBounds ?? node.bounds
+    const current = node.bounds ? shiftedBounds(nodeVisual ?? node.bounds, node.bounds, history.present.overrides[node.id]) : null
+    if (!host.imageUrl || !hostVisual || !nodeVisual || !current || !node.bounds) return null
+    const scaleX = node.bounds.width === 0 ? 1 : current.width / node.bounds.width
+    const scaleY = node.bounds.height === 0 ? 1 : current.height / node.bounds.height
+    const part = document.createElement('div')
+    part.className = 'figma-node'
+    part.dataset.nodeId = node.id
+    part.style.backgroundImage = `url("${host.imageUrl}")`
+    part.style.backgroundRepeat = 'no-repeat'
+    part.style.backgroundSize = `${hostVisual.width * scaleX}px ${hostVisual.height * scaleY}px`
+    part.style.backgroundPosition = `${-(nodeVisual.x - hostVisual.x) * scaleX}px ${-(nodeVisual.y - hostVisual.y) * scaleY}px`
+    place(part, current)
+    return part
+  }
+
+  const localRect = (host: DesignNode, node: DesignNode): Bounds | null => {
+    const hostVisual = host.renderBounds ?? host.bounds
+    const nodeVisual = node.renderBounds ?? node.bounds
+    if (!hostVisual || !nodeVisual) return null
+    return {
+      x: nodeVisual.x - hostVisual.x,
+      y: nodeVisual.y - hostVisual.y,
+      width: nodeVisual.width,
+      height: nodeVisual.height
+    }
+  }
+
+  const paintImportedText = (node: DesignNode, parent: ParentNode): void => {
+    const bounds = effectiveBounds(node.bounds, history.present.overrides[node.id])
+    if (!bounds) return
+    const element = document.createElement('div')
+    element.className = 'figma-node imported-text'
+    element.dataset.nodeId = node.id
+    element.textContent = history.present.content[node.id] ?? node.text ?? ''
+    element.style.color = history.present.fills[node.id] || node.fill || '#000000'
+    element.style.fontSize = `${history.present.fontSizes[node.id] ?? node.fontSize ?? 16}px`
+    if (node.fontWeight) element.style.fontWeight = String(node.fontWeight)
+    if (node.inspect?.fontFamily) element.style.fontFamily = node.inspect.fontFamily
+    if (node.inspect?.lineHeight) element.style.lineHeight = `${node.inspect.lineHeight}px`
+    if (node.inspect?.letterSpacing) element.style.letterSpacing = `${node.inspect.letterSpacing}px`
+    const align = cssTextAlign(node.inspect?.textAlign)
+    if (align) element.style.textAlign = align
+    if (node.opacity < 1) element.style.opacity = String(node.opacity)
+    place(element, bounds)
+    parent.append(element)
   }
 
   const paintEdit = (id: string): void => {
@@ -321,15 +452,16 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   const renderLayers = (): void => {
     if (!file || !pageId) return
     renderLayerTree(layers, file, pageId, selectedId, select, history.present, annotations.annotatedIds())
-    inspector.show(currentInspection())
+    refreshInspector()
   }
 
   const select = (id: string | null): void => {
     selectedId = id
     markSelected(layers, id)
     placeSelection()
-    inspector.show(currentInspection())
+    refreshInspector()
     annotations.focusNode(id)
+    if (id && file?.nodes[id]?.type === 'TEXT') ensurePlate(id)
   }
 
   const showPage = (nextPageId: string, refit: boolean): void => {
@@ -551,11 +683,11 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       designPane: elements.designPane,
       stylesPane: elements.stylesPane,
       styleList: elements.styleList,
-      inspectBlock: elements.inspectBlock,
-      inspectBody: elements.inspectBody,
       behaviorBlock: elements.behaviorBlock,
       behaviorForm: elements.behaviorForm,
-      apiPane: elements.apiPane
+      apiPane: elements.apiPane,
+      apiEmpty: elements.apiEmpty,
+      annotationEmpty: elements.annotationEmpty
     },
     {
       saveSpec: host.saveSpec,
@@ -577,6 +709,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   return {
     setFile(next, edits, spec) {
       file = next
+      plateInflight.clear()
       resetLayerState()
       const incoming = edits.fileKey === next.fileKey ? edits : emptyEditDocument(next.fileKey)
       const reconciled = reconcileEdits(incoming, new Set(Object.keys(next.nodes)))
@@ -602,7 +735,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
         layers.replaceChildren()
         renderPages()
         paint()
-        inspector.show(null)
+        refreshInspector()
         annotations.focusNode(null)
         return
       }
@@ -652,7 +785,9 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     const painted = (page?.childIds ?? []).flatMap((nodeId) => {
       const node = file?.nodes[nodeId]
       if (!node?.visible) return []
-      const box = effectiveBounds(node.renderBounds ?? node.bounds, history.present.overrides[nodeId])
+      const box = node.bounds
+        ? shiftedBounds(node.renderBounds ?? node.bounds, node.bounds, history.present.overrides[nodeId])
+        : node.renderBounds
       return box ? [box] : []
     })
     const created = (history.present.roots[id] ?? []).flatMap((nodeId) => {
@@ -667,6 +802,41 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     gesture = { kind: 'pan', pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, panX: view.panX, panY: view.panY }
     viewport.classList.add('is-panning')
     viewport.setPointerCapture(event.pointerId)
+  }
+
+  function ensurePlate(textId: string): void {
+    if (!file || file.nodes[textId]?.type !== 'TEXT') return
+    const missing = plateLayerIds(file, textId).filter((id) => {
+      const node = file?.nodes[id]
+      return Boolean(node && !node.imageUrl && !plateInflight.has(id))
+    })
+    if (missing.length === 0) return
+    for (const id of missing) plateInflight.add(id)
+    const fileKey = file.fileKey
+    void host
+      .renderNodes({ fileKey, nodeIds: missing })
+      .then((result) => {
+        for (const id of missing) plateInflight.delete(id)
+        if (!file || file.fileKey !== fileKey) return
+        if (!result.ok) {
+          host.setStatus(result.message)
+          return
+        }
+        let warning: string | null = null
+        let changed = false
+        for (const update of result.updates) {
+          if (update.warning) warning = update.warning
+          const node = update.nodeId ? file.nodes[update.nodeId] : undefined
+          if (!node || !update.imageUrl) continue
+          node.imageUrl = update.imageUrl
+          changed = true
+        }
+        if (changed) paint()
+        if (warning) host.setStatus(warning)
+      })
+      .catch(() => {
+        for (const id of missing) plateInflight.delete(id)
+      })
   }
 
   function beginMove(event: PointerEvent, id: string, point: { x: number; y: number }): void {
@@ -684,6 +854,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       moved: false
     }
     viewport.setPointerCapture(event.pointerId)
+    if (file?.nodes[id]?.type === 'TEXT') ensurePlate(id)
   }
 
   function beginResize(event: PointerEvent, handle: ResizeHandle): void {
@@ -795,7 +966,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   function commitDocument(next: EditDocument): void {
     const updated = commitEdit(history, next)
     if (updated === history) {
-      inspector.show(currentInspection())
+      refreshInspector()
       return
     }
     history = updated
@@ -965,7 +1136,51 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     return boundsFor(selectedId)
   }
 
-  function currentInspection() {
+  function refreshInspector(): void {
+    inspector.show(currentInspection())
+    renderInspectView(inspectHost, inspectNode())
+  }
+
+  function inspectNode(): DesignNode | null {
+    if (!selectedId) return null
+    const edit = history.present.nodes[selectedId]
+    if (edit) return nodeFromEdit(edit)
+    const node = file?.nodes[selectedId]
+    if (!node) return null
+    const bounds = effectiveBounds(node.bounds, history.present.overrides[selectedId])
+    const name = history.present.names[selectedId] || node.name
+    const fillOverride = history.present.fills[selectedId]
+    const fill = fillOverride || node.fill
+    const text = node.type === 'TEXT' ? history.present.content[selectedId] ?? node.text : node.text
+    const fontSize = node.type === 'TEXT' ? history.present.fontSizes[selectedId] ?? node.fontSize : node.fontSize
+    if (bounds === node.bounds && !fillOverride && name === node.name && text === node.text && fontSize === node.fontSize) return node
+    const inspect = node.inspect && fillOverride ? { ...node.inspect, fills: [{ type: 'solid' as const, color: fillOverride }] } : node.inspect
+    return { ...node, bounds, name, fill, text, fontSize, inspect }
+  }
+
+  function nodeFromEdit(edit: EditNode): DesignNode {
+    const text = edit.kind === 'text'
+    return {
+      id: edit.id,
+      name: edit.name,
+      type: text ? 'TEXT' : edit.kind.toUpperCase(),
+      parentId: edit.parentId,
+      childIds: text ? [] : edit.childIds,
+      bounds: edit.bounds,
+      renderBounds: null,
+      visible: true,
+      imageUrl: edit.kind === 'image' || edit.kind === 'video' ? edit.src : null,
+      imageRef: null,
+      text: text ? edit.content : null,
+      fontSize: text ? edit.fontSize : null,
+      fontWeight: null,
+      fill: edit.fill || null,
+      cornerRadius: null,
+      opacity: 1
+    }
+  }
+
+  function currentInspection(): InspectorTarget | null {
     if (!selectedId) return null
     const edit = history.present.nodes[selectedId]
     if (edit) {
@@ -976,8 +1191,15 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
         width: edit.bounds.width,
         height: edit.bounds.height,
         fill: edit.fill,
+        paints: edit.fill ? [{ label: edit.fill.toUpperCase(), color: edit.fill }] : [],
         content: edit.kind === 'text' ? edit.content : null,
-        fontSize: edit.kind === 'text' ? edit.fontSize : null
+        fontSize: edit.kind === 'text' ? edit.fontSize : null,
+        opacity: '100%',
+        cornerRadius: '0',
+        layout: null,
+        stroke: null,
+        effects: [],
+        canAlign: alignParent(selectedId) !== null
       }
     }
     const node = file?.nodes[selectedId]
@@ -985,16 +1207,62 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     if (!node || !bounds) return null
     const text = node.type === 'TEXT'
     const fill = history.present.fills[selectedId] || node.fill
+    const editableFill = text ? fill || '#000000' : fill
     return {
       name: history.present.names[selectedId] || node.name,
       x: bounds.x,
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
-      fill: text ? fill || '#000000' : fill,
+      fill: editableFill,
+      paints: paintsFor(node, editableFill),
       content: text ? history.present.content[selectedId] ?? node.text ?? '' : null,
-      fontSize: text ? history.present.fontSizes[selectedId] ?? node.fontSize ?? 16 : null
+      fontSize: text ? history.present.fontSizes[selectedId] ?? node.fontSize ?? 16 : null,
+      opacity: `${Math.round(node.opacity * 100)}%`,
+      cornerRadius: radiusLabel(node),
+      layout: layoutLabel(node),
+      stroke: node.inspect?.stroke ?? null,
+      effects: (node.inspect?.effects ?? []).map(effectLabel),
+      canAlign: alignParent(selectedId) !== null
     }
+  }
+
+  function alignSelection(edge: AlignEdge): void {
+    if (!selectedId) return
+    const bounds = boundsFor(selectedId)
+    const parent = alignParent(selectedId)
+    if (!bounds || !parent) return
+    const next = alignedPosition(bounds, parent, edge)
+    commitDocument(shiftSelection(history.present, selectedId, next.x - bounds.x, next.y - bounds.y))
+  }
+
+  function alignParent(id: string): Bounds | null {
+    const edit = history.present.nodes[id]
+    if (edit) {
+      const parentEdit = history.present.nodes[edit.parentId]
+      if (parentEdit && (parentEdit.kind === 'frame' || parentEdit.kind === 'section')) return parentEdit.bounds
+      return importedParentBounds(edit.parentId) ?? viewBounds()
+    }
+    const node = file?.nodes[id]
+    if (!node) return null
+    return (node.parentId ? importedParentBounds(node.parentId) : null) ?? viewBounds()
+  }
+
+  function viewBounds(): Bounds | null {
+    const rect = viewport.getBoundingClientRect()
+    if (rect.width < 1 || rect.height < 1 || view.zoom === 0) return null
+    return {
+      x: -view.panX / view.zoom,
+      y: -view.panY / view.zoom,
+      width: rect.width / view.zoom,
+      height: rect.height / view.zoom
+    }
+  }
+
+  function importedParentBounds(id: string): Bounds | null {
+    const parent = file?.nodes[id]
+    if (!parent || parent.type === 'CANVAS' || parent.type === 'DOCUMENT') return null
+    return effectiveBounds(parent.bounds, history.present.overrides[id])
   }
 
   function applyInspector(property: InspectorProperty, raw: string): void {
@@ -1007,7 +1275,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       }
       const number = Number(raw)
       if (!Number.isFinite(number)) {
-        inspector.show(currentInspection())
+        refreshInspector()
         return
       }
       commitDocument(setEditProperty(present, selectedId, property, number))
@@ -1030,7 +1298,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     }
     const number = Number(raw)
     if (!Number.isFinite(number)) {
-      inspector.show(currentInspection())
+      refreshInspector()
       return
     }
     if (property === 'fontSize') {
@@ -1038,7 +1306,13 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       return
     }
     if (property !== 'x' && property !== 'y' && property !== 'width' && property !== 'height') {
-      inspector.show(currentInspection())
+      refreshInspector()
+      return
+    }
+    if (property === 'x' || property === 'y') {
+      commitDocument(
+        shiftSelection(present, selectedId, property === 'x' ? number - bounds.x : 0, property === 'y' ? number - bounds.y : 0)
+      )
       return
     }
     commitDocument(setImportedBounds(present, selectedId, bounds, { [property]: number }))
@@ -1309,6 +1583,22 @@ function starPoints(width: number, height: number): { x: number; y: number }[] {
   return points
 }
 
+function cssTextAlign(value: string | null | undefined): string | null {
+  if (!value) return null
+  const align = value.toLowerCase()
+  if (align === 'justified') return 'justify'
+  if (align === 'left' || align === 'center' || align === 'right' || align === 'justify') return align
+  return null
+}
+
+function holeClip(width: number, height: number, holes: Bounds[]): string {
+  const outer = `0 0, ${width}px 0, ${width}px ${height}px, 0 ${height}px, 0 0`
+  const inner = holes
+    .map((hole) => `${hole.x}px ${hole.y}px, ${hole.x + hole.width}px ${hole.y}px, ${hole.x + hole.width}px ${hole.y + hole.height}px, ${hole.x}px ${hole.y + hole.height}px`)
+    .join(', ')
+  return `polygon(evenodd, ${outer}, ${inner})`
+}
+
 function svgNode(width: number, height: number): SVGSVGElement {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
   svg.setAttribute('viewBox', `0 0 ${Math.max(width, 1)} ${Math.max(height, 1)}`)
@@ -1320,4 +1610,34 @@ function svgNode(width: number, height: number): SVGSVGElement {
 
 function svgPart(name: 'defs' | 'path' | 'text' | 'textPath' | 'line' | 'marker' | 'polygon'): SVGElement {
   return document.createElementNS('http://www.w3.org/2000/svg', name)
+}
+
+function paintsFor(node: DesignNode, fill: string | null): InspectorPaint[] {
+  const paints = node.inspect?.fills ?? []
+  if (paints.length === 0) return fill ? [{ label: fill.toUpperCase(), color: fill }] : []
+  return paints.map((paint, index) => {
+    if (paint.type === 'solid') {
+      const color = index === 0 && fill ? fill : paint.color
+      return { label: color.toUpperCase(), color }
+    }
+    if (paint.type === 'image') return { label: 'Image', color: null }
+    return { label: paint.stops.map((stop) => stop.color).join(' → '), color: null }
+  })
+}
+
+function radiusLabel(node: DesignNode): string {
+  const corners = node.inspect?.corners
+  if (corners) return corners.every((value) => value === corners[0]) ? String(corners[0]) : 'Mixed'
+  return node.cornerRadius === null ? '0' : String(node.cornerRadius)
+}
+
+function layoutLabel(node: DesignNode): string | null {
+  const layout = node.inspect?.layout
+  if (!layout) return null
+  return `Horizontal ${layout.horizontal ?? 'fixed'} · Vertical ${layout.vertical ?? 'fixed'}`
+}
+
+function effectLabel(effect: DesignEffect): string {
+  if (effect.type === 'blur') return `Blur ${effect.blur}`
+  return `Shadow ${effect.offsetX}, ${effect.offsetY} blur ${effect.blur}`
 }

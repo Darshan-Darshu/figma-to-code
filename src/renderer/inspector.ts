@@ -1,4 +1,11 @@
+import type { AlignEdge } from './edit-model.js'
+
 export type InspectorProperty = 'name' | 'x' | 'y' | 'width' | 'height' | 'fill' | 'content' | 'fontSize'
+
+export interface InspectorPaint {
+  label: string
+  color: string | null
+}
 
 export interface InspectorTarget {
   name: string
@@ -7,8 +14,15 @@ export interface InspectorTarget {
   width: number
   height: number
   fill: string | null
+  paints: InspectorPaint[]
   content: string | null
   fontSize: number | null
+  opacity: string
+  cornerRadius: string
+  layout: string | null
+  stroke: { color: string | null; weight: number | null } | null
+  effects: string[]
+  canAlign: boolean
 }
 
 export interface Inspector {
@@ -17,7 +31,8 @@ export interface Inspector {
 
 export function mountInspector(
   root: HTMLElement,
-  onChange: (property: InspectorProperty, value: string) => void
+  onChange: (property: InspectorProperty, value: string) => void,
+  onAlign: (edge: AlignEdge) => void
 ): Inspector {
   const empty = root.querySelector<HTMLElement>('#inspector-empty')
   const form = root.querySelector<HTMLFormElement>('#inspector-form')
@@ -27,12 +42,21 @@ export function mountInspector(
   const width = field(root, '#prop-w')
   const height = field(root, '#prop-h')
   const fill = field(root, '#prop-fill')
+  const fillHex = required(root, '#prop-fill-hex')
+  const fillRow = required(root, '#prop-fill-row')
+  const fillNote = required(root, '#prop-fill-note')
   const content = field(root, '#prop-content')
   const fontSize = field(root, '#prop-size')
-  const fillRow = root.querySelector<HTMLElement>('#prop-fill-row')
-  const contentRow = root.querySelector<HTMLElement>('#prop-content-row')
-  const sizeRow = root.querySelector<HTMLElement>('#prop-size-row')
-  if (!empty || !form || !fillRow || !contentRow || !sizeRow) {
+  const typeRow = required(root, '#prop-type')
+  const opacity = required(root, '#prop-opacity')
+  const radius = required(root, '#prop-radius')
+  const layout = required(root, '#prop-layout')
+  const stroke = required(root, '#prop-stroke')
+  const strokeEmpty = required(root, '#prop-stroke-empty')
+  const effects = required(root, '#prop-effects')
+  const effectsEmpty = required(root, '#prop-effects-empty')
+  const alignButtons = [...root.querySelectorAll<HTMLButtonElement>('.align-button')]
+  if (!empty || !form || alignButtons.length !== 6) {
     throw new Error('The inspector is missing a required element.')
   }
 
@@ -52,8 +76,17 @@ export function mountInspector(
   wire(content, 'content', commit)
   wire(fontSize, 'fontSize', commit)
   fill.addEventListener('input', () => {
+    fillHex.textContent = fill.value.toUpperCase()
     commit('fill', fill)
   })
+  for (const button of alignButtons) {
+    button.addEventListener('click', () => {
+      const edge = button.dataset.align
+      if (edge === 'left' || edge === 'center' || edge === 'right' || edge === 'top' || edge === 'middle' || edge === 'bottom') {
+        onAlign(edge)
+      }
+    })
+  }
 
   return {
     show(target) {
@@ -70,14 +103,50 @@ export function mountInspector(
       y.value = format(target.y)
       width.value = format(target.width)
       height.value = format(target.height)
-      fillRow.hidden = target.fill === null
-      contentRow.hidden = target.content === null
-      sizeRow.hidden = target.fontSize === null
-      if (target.fill) fill.value = target.fill
+      opacity.textContent = target.opacity
+      radius.textContent = target.cornerRadius
+      layout.hidden = target.layout === null
+      layout.textContent = target.layout ?? ''
+      for (const button of alignButtons) button.disabled = !target.canAlign
+      const editableFill = target.fill !== null
+      fillRow.hidden = !editableFill
+      if (target.fill) {
+        fill.value = target.fill
+        fillHex.textContent = target.fill.toUpperCase()
+      }
+      const extra = target.paints.filter((paint) => paint.color?.toLowerCase() !== target.fill?.toLowerCase())
+      fillNote.hidden = extra.length === 0 && editableFill
+      fillNote.textContent = extra.length > 0 ? extra.map((paint) => paint.label).join(', ') : 'None'
+      typeRow.hidden = target.content === null && target.fontSize === null
       if (target.content !== null) content.value = target.content
       if (target.fontSize !== null) fontSize.value = format(target.fontSize)
+      paintRows(stroke, strokeEmpty, strokeLines(target.stroke))
+      paintRows(effects, effectsEmpty, target.effects.map((effect) => ({ label: effect, color: null })))
       applying = false
     }
+  }
+}
+
+function strokeLines(stroke: InspectorTarget['stroke']): InspectorPaint[] {
+  if (!stroke || (stroke.color === null && stroke.weight === null)) return []
+  const label = [stroke.color, stroke.weight !== null ? `${stroke.weight}px` : null].filter(Boolean).join(' · ')
+  return [{ label, color: stroke.color }]
+}
+
+function paintRows(host: HTMLElement, empty: HTMLElement, rows: InspectorPaint[]): void {
+  host.replaceChildren()
+  empty.hidden = rows.length > 0
+  for (const row of rows) {
+    const line = document.createElement('div')
+    line.className = 'paint-line'
+    if (row.color) {
+      const swatch = document.createElement('span')
+      swatch.className = 'color-swatch'
+      swatch.style.background = row.color
+      line.append(swatch)
+    }
+    line.append(document.createTextNode(row.label))
+    host.append(line)
   }
 }
 
@@ -95,6 +164,12 @@ function field(root: HTMLElement, selector: string): HTMLInputElement {
   const input = root.querySelector<HTMLInputElement>(selector)
   if (!input) throw new Error('The inspector is missing a required element.')
   return input
+}
+
+function required(root: HTMLElement, selector: string): HTMLElement {
+  const element = root.querySelector<HTMLElement>(selector)
+  if (!element) throw new Error('The inspector is missing a required element.')
+  return element
 }
 
 function format(value: number): string {

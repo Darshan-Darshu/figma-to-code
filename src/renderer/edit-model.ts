@@ -94,6 +94,27 @@ export function effectiveBounds(bounds: Bounds | null, override: Bounds | undefi
   return override ?? bounds
 }
 
+export type AlignEdge = 'left' | 'center' | 'right' | 'top' | 'middle' | 'bottom'
+
+export function shiftedBounds(visual: Bounds, layout: Bounds | null, override: Bounds | undefined): Bounds {
+  if (!override || !layout) return visual
+  return {
+    x: visual.x + override.x - layout.x,
+    y: visual.y + override.y - layout.y,
+    width: visual.width + override.width - layout.width,
+    height: visual.height + override.height - layout.height
+  }
+}
+
+export function alignedPosition(bounds: Bounds, parent: Bounds, edge: AlignEdge): Pick<Bounds, 'x' | 'y'> {
+  if (edge === 'left') return { x: parent.x, y: bounds.y }
+  if (edge === 'center') return { x: parent.x + (parent.width - bounds.width) / 2, y: bounds.y }
+  if (edge === 'right') return { x: parent.x + parent.width - bounds.width, y: bounds.y }
+  if (edge === 'top') return { x: bounds.x, y: parent.y }
+  if (edge === 'middle') return { x: bounds.x, y: parent.y + (parent.height - bounds.height) / 2 }
+  return { x: bounds.x, y: parent.y + parent.height - bounds.height }
+}
+
 export interface CreateNodeInput {
   pageId: string
   kind: EditNode['kind']
@@ -254,7 +275,10 @@ export function hitTestScene(
   if (editHit) return editHit
   const nodes: ImportedScene['nodes'] = {}
   for (const [id, node] of Object.entries(imported.nodes)) {
-    nodes[id] = { childIds: node.childIds, bounds: effectiveBounds(node.bounds, document.overrides[id]) }
+    nodes[id] = {
+      childIds: node.childIds,
+      bounds: node.bounds ? shiftedBounds(node.bounds, node.bounds, document.overrides[id]) : null
+    }
   }
   return hitImported(nodes, imported.rootChildIds, x, y)
 }

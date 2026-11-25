@@ -62,42 +62,54 @@
             <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3 3.5h10M3 8h10M3 12.5h10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
           </button>
         </div>
+        <div class="panel-tabs" role="tablist" aria-label="Sidebar">
+          <button id="sidebar-tab-design" class="panel-tab is-selected" type="button" role="tab" aria-selected="true" aria-controls="sidebar-design">Design</button>
+          <button id="sidebar-tab-api" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="sidebar-api">API</button>
+        </div>
         <p id="status" role="status"></p>
-        <section class="panel-section pages-section">
-          <header class="section-heading">
-            <h2>Pages</h2>
-            <span class="section-tools">
-              <button id="page-search-button" class="icon-button" type="button" aria-label="Search pages">
-                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.2 10.2 L13 13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        <div id="sidebar-design" class="sidebar-pane" role="tabpanel">
+          <section class="panel-section pages-section">
+            <header class="section-heading">
+              <h2>Pages</h2>
+              <span class="section-tools">
+                <button id="page-search-button" class="icon-button" type="button" aria-label="Search pages">
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.2 10.2 L13 13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                </button>
+                <button class="icon-button" type="button" aria-label="Add page" disabled>
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                </button>
+              </span>
+            </header>
+            <input id="page-search" class="page-search" type="search" placeholder="Search pages" autocomplete="off">
+            <div id="page-list"></div>
+            <select id="page-select" hidden disabled></select>
+          </section>
+          <section class="panel-section layers-section">
+            <header class="section-heading">
+              <h2>Layers</h2>
+              <button class="icon-button" type="button" aria-label="Layer options" tabindex="-1">
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 4.5h10M3 8h10M3 11.5h10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
               </button>
-              <button class="icon-button" type="button" aria-label="Add page" disabled>
+            </header>
+            <div id="layers" aria-label="Layers"></div>
+          </section>
+        </div>
+        <div id="sidebar-api" class="sidebar-pane" role="tabpanel" hidden>
+          <section class="panel-section apis-section">
+            <header class="section-heading">
+              <h2>APIs</h2>
+              <button id="add-api" class="icon-button" type="button" aria-label="Add API">
                 <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
               </button>
-            </span>
-          </header>
-          <input id="page-search" class="page-search" type="search" placeholder="Search pages" autocomplete="off">
-          <div id="page-list"></div>
-          <select id="page-select" hidden disabled></select>
-        </section>
-        <section class="panel-section layers-section">
-          <header class="section-heading">
-            <h2>Layers</h2>
-            <button class="icon-button" type="button" aria-label="Layer options" tabindex="-1">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 4.5h10M3 8h10M3 11.5h10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
-            </button>
-          </header>
-          <div id="layers" aria-label="Layers"></div>
-        </section>
-        <section class="panel-section apis-section">
-          <header class="section-heading">
-            <h2>APIs</h2>
-            <button id="add-api" class="icon-button" type="button" aria-label="Add API">
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
-            </button>
-          </header>
-          <div id="api-list"></div>
-          <div id="detached-list"></div>
-        </section>
+            </header>
+            <div id="api-list"></div>
+            <div id="detached-list"></div>
+          </section>
+          <div class="api-editor">
+            <p id="api-empty">Select an API or add one.</p>
+            <form id="api-pane" hidden></form>
+          </div>
+        </div>
       </aside>
       <div class="stage">
         <div id="toolbar" role="toolbar" aria-label="Tools"></div>
@@ -106,41 +118,96 @@
         </div>
       </div>
       <aside id="inspector">
-        <div id="design-pane" hidden>
-          <header class="section-heading">
-            <h2>Design</h2>
-          </header>
-          <p id="inspector-empty">Select a layer to edit or annotate it.</p>
-          <form id="inspector-form" hidden>
-            <label>Name <input id="prop-name" type="text" autocomplete="off"></label>
-            <div class="prop-grid">
-              <label>X <input id="prop-x" inputmode="decimal" autocomplete="off"></label>
-              <label>Y <input id="prop-y" inputmode="decimal" autocomplete="off"></label>
-              <label>W <input id="prop-w" inputmode="decimal" autocomplete="off"></label>
-              <label>H <input id="prop-h" inputmode="decimal" autocomplete="off"></label>
-            </div>
-            <label id="prop-fill-row">Fill <input id="prop-fill" type="color"></label>
-            <label id="prop-content-row">Text <input id="prop-content" type="text" autocomplete="off"></label>
-            <label id="prop-size-row">Size <input id="prop-size" inputmode="decimal" autocomplete="off"></label>
-          </form>
-          <section id="inspect-block" hidden>
-            <header class="section-heading">
-              <h2>Inspect</h2>
-            </header>
-            <div id="inspect-body"></div>
-          </section>
+        <div class="panel-tabs" role="tablist" aria-label="Inspector">
+          <button id="inspector-tab-design" class="panel-tab is-selected" type="button" role="tab" aria-selected="true" aria-controls="inspector-design">Design</button>
+          <button id="inspector-tab-inspect" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-inspect">Inspect</button>
+          <button id="inspector-tab-annotation" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-annotation">Annotation</button>
+        </div>
+        <div id="inspector-design" class="inspector-pane" role="tabpanel">
+          <div id="design-pane" hidden>
+            <p id="inspector-empty">Select a layer to edit or annotate it.</p>
+            <form id="inspector-form" hidden>
+              <div class="figma-title">
+                <input id="prop-name" type="text" aria-label="Name" autocomplete="off">
+              </div>
+              <section class="figma-section">
+                <h3>Position</h3>
+                <p class="figma-caption">Alignment</p>
+                <div class="align-bar" role="group" aria-label="Alignment">
+                  <button class="align-button" type="button" data-align="left" aria-label="Align left"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M3 2.5v11M6 5h7M6 8h5M6 11h7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+                  <button class="align-button" type="button" data-align="center" aria-label="Align horizontal center"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 2.5v11M4 5h8M5 8h6M4 11h8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+                  <button class="align-button" type="button" data-align="right" aria-label="Align right"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M13 2.5v11M3 5h7M5 8h5M3 11h7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+                  <button class="align-button" type="button" data-align="top" aria-label="Align top"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 3h11M5 6v7M8 6v5M11 6v7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+                  <button class="align-button" type="button" data-align="middle" aria-label="Align vertical center"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 8h11M5 4v8M8 5v6M11 4v8" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+                  <button class="align-button" type="button" data-align="bottom" aria-label="Align bottom"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 13h11M5 3v7M8 5v5M11 3v7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg></button>
+                </div>
+                <p class="figma-caption">Position</p>
+                <div class="figma-pair">
+                  <label class="figma-field">X <input id="prop-x" inputmode="decimal" autocomplete="off"></label>
+                  <label class="figma-field">Y <input id="prop-y" inputmode="decimal" autocomplete="off"></label>
+                </div>
+              </section>
+              <section class="figma-section">
+                <h3>Layout</h3>
+                <p class="figma-caption">Resizing</p>
+                <div class="figma-pair">
+                  <label class="figma-field">W <input id="prop-w" inputmode="decimal" autocomplete="off"></label>
+                  <label class="figma-field">H <input id="prop-h" inputmode="decimal" autocomplete="off"></label>
+                </div>
+                <p id="prop-layout" class="figma-note" hidden></p>
+              </section>
+              <section class="figma-section">
+                <h3>Appearance</h3>
+                <div class="figma-pair">
+                  <div>
+                    <p class="figma-caption">Opacity</p>
+                    <div class="figma-field"><span id="prop-opacity" class="figma-value"></span></div>
+                  </div>
+                  <div>
+                    <p class="figma-caption">Corner radius</p>
+                    <div class="figma-field"><span id="prop-radius" class="figma-value"></span></div>
+                  </div>
+                </div>
+              </section>
+              <section id="prop-type" class="figma-section" hidden>
+                <h3>Typography</h3>
+                <label class="figma-stack">Text <input id="prop-content" type="text" autocomplete="off"></label>
+                <label class="figma-field">Size <input id="prop-size" inputmode="decimal" autocomplete="off"></label>
+              </section>
+              <section class="figma-section">
+                <h3>Fill</h3>
+                <label id="prop-fill-row" class="fill-editor">
+                  <input id="prop-fill" type="color" aria-label="Fill">
+                  <span id="prop-fill-hex"></span>
+                </label>
+                <p id="prop-fill-note" class="figma-note" hidden></p>
+              </section>
+              <section class="figma-section">
+                <h3>Stroke</h3>
+                <div id="prop-stroke"></div>
+                <p id="prop-stroke-empty" class="figma-note">None</p>
+              </section>
+              <section class="figma-section">
+                <h3>Effects</h3>
+                <div id="prop-effects"></div>
+                <p id="prop-effects-empty" class="figma-note">None</p>
+              </section>
+            </form>
+          </div>
+          <div id="styles-pane">
+            <p id="styles-hint">Select a layer to edit or annotate it.</p>
+            <div id="style-list"></div>
+          </div>
+        </div>
+        <div id="inspector-inspect" class="inspector-pane" role="tabpanel" hidden>
+          <div id="inspect-view"></div>
+        </div>
+        <div id="inspector-annotation" class="inspector-pane" role="tabpanel" hidden>
+          <p id="annotation-empty">Select a layer to annotate it.</p>
           <section id="behavior-block" hidden>
-            <header class="section-heading">
-              <h2>Behavior</h2>
-            </header>
             <form id="behavior-form"></form>
           </section>
         </div>
-        <div id="styles-pane">
-          <p id="styles-hint">Select a layer to edit or annotate it.</p>
-          <div id="style-list"></div>
-        </div>
-        <form id="api-pane" hidden></form>
       </aside>
     </div>
     <script type="module" src="./app.js"></script>

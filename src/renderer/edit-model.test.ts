@@ -4,6 +4,7 @@ import {
   commitEdit,
   createNode,
   deleteEdit,
+  alignedPosition,
   effectiveBounds,
   emptyEditDocument,
   hitTestScene,
@@ -18,6 +19,7 @@ import {
   setEditProperty,
   setImportedBounds,
   setImportedName,
+  shiftedBounds,
   undoEdit
 } from './edit-model.ts'
 
@@ -30,6 +32,49 @@ describe('edit model', () => {
     assert.deepEqual(effectiveBounds(original, override), override)
     assert.deepEqual(effectiveBounds(original, undefined), original)
     assert.equal(effectiveBounds(null, undefined), null)
+  })
+
+  it('aligns a layer to each edge of its parent', () => {
+    const bounds = { x: 10, y: 20, width: 40, height: 10 }
+    const parent = { x: 0, y: 0, width: 100, height: 50 }
+    assert.deepEqual(alignedPosition(bounds, parent, 'left'), { x: 0, y: 20 })
+    assert.deepEqual(alignedPosition(bounds, parent, 'center'), { x: 30, y: 20 })
+    assert.deepEqual(alignedPosition(bounds, parent, 'right'), { x: 60, y: 20 })
+    assert.deepEqual(alignedPosition(bounds, parent, 'top'), { x: 10, y: 0 })
+    assert.deepEqual(alignedPosition(bounds, parent, 'middle'), { x: 10, y: 20 })
+    assert.deepEqual(alignedPosition(bounds, parent, 'bottom'), { x: 10, y: 40 })
+  })
+
+  it('moves a rendered image by the same amount as its layout override', () => {
+    const visual = { x: 5, y: 6, width: 100, height: 40 }
+    const layout = { x: 0, y: 0, width: 100, height: 40 }
+    assert.deepEqual(shiftedBounds(visual, layout, { x: 20, y: -10, width: 80, height: 40 }), {
+      x: 25,
+      y: -4,
+      width: 80,
+      height: 40
+    })
+    assert.deepEqual(shiftedBounds(visual, layout, undefined), visual)
+  })
+
+  it('selects the nested node inside a rendered frame', () => {
+    const document = emptyEditDocument('FileKey')
+    const imported = {
+      nodes: {
+        frame: {
+          childIds: ['child'],
+          bounds: { x: 0, y: 0, width: 100, height: 80 },
+          renderBounds: { x: 0, y: 0, width: 100, height: 80 },
+          imageUrl: 'design://frame.png'
+        },
+        child: { childIds: [], bounds: { x: 10, y: 10, width: 20, height: 20 }, imageUrl: null }
+      },
+      rootChildIds: ['frame']
+    }
+    assert.equal(hitTestScene(document, pageId, imported, 15, 15), 'child')
+    const moved = { ...document, overrides: { child: { x: 50, y: 10, width: 20, height: 20 } } }
+    assert.equal(hitTestScene(moved, pageId, imported, 15, 15), 'frame')
+    assert.equal(hitTestScene(moved, pageId, imported, 55, 15), 'child')
   })
 
   it('adds a rectangle to the page and a shape drawn inside a frame to that frame', () => {

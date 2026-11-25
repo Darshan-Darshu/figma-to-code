@@ -65,6 +65,12 @@ export function paintTargetIds(file: DesignFile, pageId: string): string[] {
   return ids
 }
 
+export function renderableIds(file: DesignFile, id: string): string[] {
+  const ids: string[] = []
+  collectRenderable(file, id, ids)
+  return ids
+}
+
 export function fallbackPaintTargetIds(file: DesignFile, failedIds: string[]): { targets: string[]; expandedIds: string[] } {
   const targets: string[] = []
   const expandedIds: string[] = []

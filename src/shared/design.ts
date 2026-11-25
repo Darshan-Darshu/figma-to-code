@@ -116,6 +116,13 @@ export interface ImageUpdate {
   warning?: string
 }
 
+export interface RenderNodesInput {
+  fileKey: string
+  nodeIds: string[]
+}
+
+export type RenderNodesResult = { ok: true; updates: ImageUpdate[] } | { ok: false; message: string }
+
 export interface ImportProgress {
   fileKey: string
   pageId: string

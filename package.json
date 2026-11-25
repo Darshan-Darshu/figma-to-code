@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && mkdir -p dist/renderer/fonts && cp src/renderer/index.html src/renderer/styles.css dist/renderer/ && cp src/renderer/fonts/InterVariable.woff2 dist/renderer/fonts/",
     "start": "npm run build && electron .",
-    "test": "node --experimental-strip-types --test src/main/figma/*.test.ts src/renderer/*.test.ts"
+    "test": "node --experimental-strip-types --import ./test-register.mjs --test src/main/figma/*.test.ts src/renderer/*.test.ts"
   },
   "license": "MIT",
   "devDependencies": {
