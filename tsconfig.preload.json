@@ -4,7 +4,7 @@
     "module": "CommonJS",
     "moduleResolution": "Bundler",
     "lib": ["ES2022"],
-    "outDir": "dist",
+    "outDir": "dist-preload",
     "rootDir": "src",
     "strict": true,
     "skipLibCheck": true,

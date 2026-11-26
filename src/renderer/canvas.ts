@@ -1,6 +1,7 @@
 import type { Bounds, DesignEffect, DesignFile, DesignNode, ImportProgress, RenderNodesInput, RenderNodesResult } from '../shared/design.js'
 import type { EditNode, LineFlow } from '../shared/edit.js'
 import type { EditDocument, EditSaveResult } from '../shared/edit.js'
+import { emptyProject } from '../shared/annotation/index.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecSaveResult } from '../shared/spec.js'
 import { mountAnnotations, type Annotations } from './annotations.js'
 import { renderInspectView } from './dev-context.js'
@@ -61,6 +62,10 @@ export interface ViewerElements {
   behaviorForm: HTMLFormElement
   apiPane: HTMLFormElement
   apiEmpty: HTMLElement
+  ruleList: HTMLElement
+  addRule: HTMLButtonElement
+  rulePane: HTMLFormElement
+  ruleEmpty: HTMLElement
   annotationEmpty: HTMLElement
   inspectHost: HTMLElement
 }
@@ -464,6 +469,33 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     if (id && file?.nodes[id]?.type === 'TEXT') ensurePlate(id)
   }
 
+  const highlightNode = (id: string): void => {
+    selectedId = id
+    markSelected(layers, id)
+    revealNode(id)
+    placeSelection()
+    refreshInspector()
+  }
+
+  const revealNode = (id: string): void => {
+    const bounds = boundsFor(id)
+    if (!bounds) return
+    const rect = viewport.getBoundingClientRect()
+    const left = view.panX + bounds.x * view.zoom
+    const top = view.panY + bounds.y * view.zoom
+    const right = left + bounds.width * view.zoom
+    const bottom = top + bounds.height * view.zoom
+    const margin = 24
+    if (left >= margin && top >= margin && right <= rect.width - margin && bottom <= rect.height - margin) return
+    view = {
+      ...view,
+      panX: rect.width / 2 - (bounds.x + bounds.width / 2) * view.zoom,
+      panY: rect.height / 2 - (bounds.y + bounds.height / 2) * view.zoom
+    }
+    stickToFit = false
+    applyTransform()
+  }
+
   const showPage = (nextPageId: string, refit: boolean): void => {
     if (!file) return
     pageId = nextPageId
@@ -687,18 +719,25 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       behaviorForm: elements.behaviorForm,
       apiPane: elements.apiPane,
       apiEmpty: elements.apiEmpty,
+      ruleList: elements.ruleList,
+      addRule: elements.addRule,
+      rulePane: elements.rulePane,
+      ruleEmpty: elements.ruleEmpty,
       annotationEmpty: elements.annotationEmpty
     },
     {
       saveSpec: host.saveSpec,
       exportNode: host.exportNode,
       setStatus: host.setStatus,
+      onSelectNode: select,
+      highlightNode,
       knownIds() {
         const ids = new Set<string>(file ? Object.keys(file.nodes) : [])
         for (const id of Object.keys(history.present.nodes)) ids.add(id)
         return ids
       },
       file: () => file,
+      edits: () => history.present,
       onChange() {
         renderLayers()
         placeSelection()
@@ -719,7 +758,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       hover.hidden = true
       closeTextEditor(false)
       annotations.focusNode(null)
-      annotations.setSpec(spec.fileKey === next.fileKey ? spec : { fileKey: next.fileKey, apis: [], annotations: [] })
+      annotations.setSpec(spec.fileKey === next.fileKey ? spec : emptyProject(next.fileKey))
       fileName.textContent = next.name || 'Untitled'
       fileName.title = next.name
       pageSelect.replaceChildren()

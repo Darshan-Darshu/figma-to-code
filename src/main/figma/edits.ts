@@ -59,7 +59,9 @@ export async function writeSpecFile(cacheDir: string, fileKey: string, value: un
   const filePath = specPath(cacheDir, fileKey)
   if (!filePath) throw new Error('Annotations could not be saved.')
   await fs.mkdir(path.dirname(filePath), { recursive: true })
-  await fs.writeFile(filePath, JSON.stringify(value))
+  const temporary = `${filePath}.${process.pid}.tmp`
+  await fs.writeFile(temporary, JSON.stringify(value))
+  await fs.rename(temporary, filePath)
 }
 
 function isMissing(error: unknown): boolean {

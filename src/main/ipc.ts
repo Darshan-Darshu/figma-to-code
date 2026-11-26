@@ -3,9 +3,10 @@ import type { ImportInput, ImportResult, OpenRecentResult, RecentProject, Render
 import type { EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
-import { annotationProblems, emptySpec, parseSpec } from '../renderer/spec-model.js'
+import { emptyProject, loadProject } from '../shared/annotation/index.js'
 import { FigmaApiError, RATE_LIMIT_MESSAGE, withFigmaRequestContext } from './figma/client.js'
-import { readEditsFile, readSpecFile, writeEditsFile, writeSpecFile } from './figma/edits.js'
+import { readEditsFile, readSpecFile, writeEditsFile } from './figma/edits.js'
+import { saveAnnotationProject } from './figma/spec-store.js'
 import { attachCachedImages, cacheDirectory, exportNodeAssets, importDesign, loadFileStyles, pageNeedsPaint, paintMissingPages, renderCachedPngs } from './figma/import-file.js'
 import { listRecents, openRecent, readStoredDesign, rememberProject, saveDesignFile } from './figma/recents.js'
 import { FigmaUrlError, parseFigmaFileUrl } from './figma/parse-url.js'
@@ -154,28 +155,20 @@ export function registerFigmaIpc(userData: string): void {
 
   ipcMain.handle('figma:load-spec', async (_event, fileKey: unknown): Promise<SpecLoad> => {
     if (typeof fileKey !== 'string' || !fileKey) {
-      return { spec: emptySpec(''), warning: SPEC_WARNING }
+      return { spec: emptyProject(''), warning: SPEC_WARNING }
     }
     const read = await readSpecFile(cacheDir, fileKey)
-    if (read.status === 'missing') return { spec: emptySpec(fileKey), warning: null }
-    if (read.status === 'corrupt') return { spec: emptySpec(fileKey), warning: SPEC_WARNING }
-    const parsed = parseSpec(read.value, fileKey)
-    return { spec: parsed.spec, warning: parsed.corrupt ? SPEC_WARNING : null }
+    if (read.status === 'missing') return { spec: emptyProject(fileKey), warning: null }
+    if (read.status === 'corrupt') return { spec: emptyProject(fileKey), warning: SPEC_WARNING }
+    const parsed = loadProject(read.value, fileKey)
+    if (parsed.corrupt) return { spec: emptyProject(fileKey), warning: SPEC_WARNING }
+    const warning = parsed.warnings.length > 0 ? parsed.warnings.join(' ') : null
+    return { spec: parsed.project, warning }
   })
 
   ipcMain.handle('figma:save-spec', async (_event, value: unknown): Promise<SpecSaveResult> => {
-    if (!isRecord(value) || typeof value.fileKey !== 'string') {
-      return { ok: false, message: 'Annotations could not be saved.' }
-    }
-    const parsed = parseSpec(value, value.fileKey)
-    if (parsed.corrupt) return { ok: false, message: 'Annotations could not be saved.' }
-    for (const annotation of parsed.spec.annotations) {
-      const problem = annotationProblems(parsed.spec, annotation)
-      if (problem) return { ok: false, message: problem }
-    }
     try {
-      await writeSpecFile(cacheDir, parsed.spec.fileKey, parsed.spec)
-      return { ok: true }
+      return await saveAnnotationProject(cacheDir, value)
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Annotations could not be saved.'
       return { ok: false, message }

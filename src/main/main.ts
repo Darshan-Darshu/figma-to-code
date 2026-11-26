@@ -13,7 +13,7 @@ const createWindow = (): void => {
     width: 1200,
     height: 800,
     webPreferences: {
-      // Sandboxed preloads cannot load ES module imports, so this file is compiled to CommonJS.
+      // Sandboxed preloads cannot load ES module imports, so this file is compiled to CommonJS in a separate output folder.
       preload: path.join(__dirname, '../preload/preload.js'),
       contextIsolation: true,
       nodeIntegration: false,

@@ -65,6 +65,7 @@
         <div class="panel-tabs" role="tablist" aria-label="Sidebar">
           <button id="sidebar-tab-design" class="panel-tab is-selected" type="button" role="tab" aria-selected="true" aria-controls="sidebar-design">Design</button>
           <button id="sidebar-tab-api" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="sidebar-api">API</button>
+          <button id="sidebar-tab-rules" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="sidebar-rules">Rules</button>
         </div>
         <p id="status" role="status"></p>
         <div id="sidebar-design" class="sidebar-pane" role="tabpanel">
@@ -98,9 +99,13 @@
           <section class="panel-section apis-section">
             <header class="section-heading">
               <h2>APIs</h2>
+              <span class="section-tools">
+              <button id="import-openapi" class="text-button" type="button">OpenAPI</button>
+              <button id="import-postman" class="text-button" type="button">Postman</button>
               <button id="add-api" class="icon-button" type="button" aria-label="Add API">
                 <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
               </button>
+              </span>
             </header>
             <div id="api-list"></div>
             <div id="detached-list"></div>
@@ -108,6 +113,22 @@
           <div class="api-editor">
             <p id="api-empty">Select an API or add one.</p>
             <form id="api-pane" hidden></form>
+          </div>
+        </div>
+        <div id="sidebar-rules" class="sidebar-pane" role="tabpanel" hidden>
+          <section class="panel-section rules-section">
+            <header class="section-heading">
+              <h2>Rules</h2>
+              <button id="add-rule" class="icon-button" type="button" aria-label="Add rule">
+                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+              </button>
+            </header>
+            <p class="pane-hint">Write a requirement once. Choose it on a layer in Annotation.</p>
+            <div id="rule-list"></div>
+          </section>
+          <div class="rule-editor">
+            <p id="rule-empty">Select a rule or add one.</p>
+            <form id="rule-pane" hidden></form>
           </div>
         </div>
       </aside>
@@ -203,7 +224,7 @@
           <div id="inspect-view"></div>
         </div>
         <div id="inspector-annotation" class="inspector-pane" role="tabpanel" hidden>
-          <p id="annotation-empty">Select a layer to annotate it.</p>
+          <p id="annotation-empty">Select a layer. Create shared rules in the left Rules tab, then choose them here.</p>
           <section id="behavior-block" hidden>
             <form id="behavior-form"></form>
           </section>
