@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer } from 'electron/renderer'
 import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, RecentProject, RenderNodesInput, RenderNodesResult } from '../shared/design.js'
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
+import type { IntentInput, IntentResult } from '../shared/agent.js'
 
 contextBridge.exposeInMainWorld('api', {
   importFigmaFile: (input: ImportInput): Promise<ImportResult> => ipcRenderer.invoke('figma:import', input),
@@ -13,6 +14,7 @@ contextBridge.exposeInMainWorld('api', {
   saveSpec: (spec: AppSpec): Promise<SpecSaveResult> => ipcRenderer.invoke('figma:save-spec', spec),
   exportNode: (input: ExportNodeInput): Promise<ExportNodeResult> => ipcRenderer.invoke('figma:export-node', input),
   renderNodes: (input: RenderNodesInput): Promise<RenderNodesResult> => ipcRenderer.invoke('figma:render-nodes', input),
+  parseAnnotationIntent: (input: IntentInput): Promise<IntentResult> => ipcRenderer.invoke('agent:intent', input),
   cancelImport: (): Promise<void> => ipcRenderer.invoke('figma:cancel-import'),
   onImportProgress: (callback: (progress: ImportProgress) => void): void => {
     ipcRenderer.on('figma:progress', (_event, progress: ImportProgress) => {

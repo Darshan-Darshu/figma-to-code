@@ -53,6 +53,7 @@ export interface AnnotationElements {
   rulePane: HTMLFormElement
   ruleEmpty: HTMLElement
   annotationEmpty: HTMLElement
+  agentLayer: HTMLButtonElement
 }
 
 export interface AnnotationHost {
@@ -65,12 +66,15 @@ export interface AnnotationHost {
   onChange(): void
   onSelectNode?(id: string): void
   highlightNode?(id: string): void
+  openAgentAnnotation(): void
 }
 
 export interface Annotations {
   setSpec(spec: AnnotationProject): void
   focusNode(id: string | null): void
   annotatedIds(): Set<string>
+  project(): AnnotationProject
+  setAgentBusy(busy: boolean): void
 }
 
 type Panel = 'binding' | 'pages' | 'stores' | 'readiness'
@@ -96,6 +100,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   const pending = new Map<string, Set<Piece>>()
   let applying = false
   let ticket = 0
+  let agentBusy = false
   const openApiInput = fileInput('openapi-file')
   const postmanInput = fileInput('postman-file')
 
@@ -175,7 +180,21 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (origin === 'outcome') paint()
   })
 
-  return { setSpec, focusNode, annotatedIds }
+  elements.agentLayer.addEventListener('click', () => {
+    if (!nodeId || agentBusy) return
+    host.openAgentAnnotation()
+  })
+
+  return { setSpec, focusNode, annotatedIds, project, setAgentBusy }
+
+  function project(): AnnotationProject {
+    return spec
+  }
+
+  function setAgentBusy(busy: boolean): void {
+    agentBusy = busy
+    elements.agentLayer.disabled = busy
+  }
 
   function setSpec(next: AnnotationProject): void {
     spec = next.schemaVersion === 2 ? next : emptyProject(next.fileKey)
@@ -220,6 +239,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     elements.ruleEmpty.hidden = ruleId !== null
     elements.behaviorBlock.hidden = !open
     elements.annotationEmpty.hidden = open
+    elements.agentLayer.hidden = !showingNode
+    elements.agentLayer.disabled = agentBusy
     renderOperations()
     renderRules()
     if (!showingNode) renderStyleLibrary(elements.styleList, host.file()?.styles)

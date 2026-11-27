@@ -4,6 +4,8 @@ import type { EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
 import { emptyProject, loadProject } from '../shared/annotation/index.js'
+import { isIntentInput, type IntentResult } from '../shared/agent.js'
+import { parseAnnotationIntent } from './agent/ollama.js'
 import { FigmaApiError, RATE_LIMIT_MESSAGE, withFigmaRequestContext } from './figma/client.js'
 import { readEditsFile, readSpecFile, writeEditsFile } from './figma/edits.js'
 import { saveAnnotationProject } from './figma/spec-store.js'
@@ -191,6 +193,11 @@ export function registerFigmaIpc(userData: string): void {
       const message = error instanceof Error ? error.message : 'These layers could not be rendered.'
       return { ok: false, message }
     }
+  })
+
+  ipcMain.handle('agent:intent', async (_event, input: unknown): Promise<IntentResult> => {
+    if (!isIntentInput(input)) return { ok: false, message: 'Enter a screen name, a brief, and the APIs to use.' }
+    return parseAnnotationIntent(input)
   })
 
   ipcMain.handle('figma:export-node', async (_event, input: unknown): Promise<ExportNodeResult> => {

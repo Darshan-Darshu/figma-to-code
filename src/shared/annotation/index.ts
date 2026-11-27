@@ -1,3 +1,4 @@
+export { parseIntent, type Intent, type Mention, type ParsedIntent } from './agent/intent.js'
 export { compileGenerationIr, type CompileInput } from './compile.js'
 export { applyMarkup, canonicalMarkup, defaultMarkup, formPath, markupOptions, parseFormField, parseServerPath, serverPath, NODE_EVENTS } from './markup.js'
 export { importOpenApi } from './openapi.js'

@@ -3,6 +3,7 @@ import type { EditNode, LineFlow } from '../shared/edit.js'
 import type { EditDocument, EditSaveResult } from '../shared/edit.js'
 import { emptyProject } from '../shared/annotation/index.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecSaveResult } from '../shared/spec.js'
+import { mountAgentModal } from './agent-modal.js'
 import { mountAnnotations, type Annotations } from './annotations.js'
 import { renderInspectView } from './dev-context.js'
 import {
@@ -67,6 +68,8 @@ export interface ViewerElements {
   rulePane: HTMLFormElement
   ruleEmpty: HTMLElement
   annotationEmpty: HTMLElement
+  agentLayer: HTMLButtonElement
+  agentModal: HTMLElement
   inspectHost: HTMLElement
 }
 
@@ -189,6 +192,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   let file: DesignFile | null = null
   let pageId: string | null = null
   let selectedId: string | null = null
+  let agentBusy = false
   let hoveredId: string | null = null
   let annotations: Annotations
   let history: EditHistory = historyOf(emptyEditDocument(''))
@@ -531,15 +535,31 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     const query = pageSearch.value.trim().toLowerCase()
     for (const page of file.pages) {
       if (query && !page.name.toLowerCase().includes(query)) continue
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.className = 'page-row'
-      button.classList.toggle('is-selected', page.id === pageId)
-      button.textContent = page.name
-      button.addEventListener('click', () => {
+      const row = document.createElement('div')
+      row.className = 'page-row'
+      row.classList.toggle('is-selected', page.id === pageId)
+      const name = document.createElement('button')
+      name.type = 'button'
+      name.className = 'page-name'
+      name.textContent = page.name
+      name.addEventListener('click', () => {
         showPage(page.id, true)
       })
-      pageList.append(button)
+      row.append(name)
+      if (page.id === pageId) {
+        const ai = document.createElement('button')
+        ai.type = 'button'
+        ai.className = 'page-ai'
+        ai.textContent = 'AI'
+        ai.setAttribute('aria-label', 'AI annotation')
+        ai.disabled = agentBusy
+        ai.addEventListener('click', () => {
+          if (!pageId) return
+          agent.open({ mode: 'page', pageId, nodeId: null })
+        })
+        row.append(ai)
+      }
+      pageList.append(row)
     }
   }
 
@@ -707,6 +727,16 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     space = false
   })
 
+  const agent = mountAgentModal(elements.agentModal, {
+    file: () => file,
+    project: () => annotations.project(),
+    onBusy(busy) {
+      agentBusy = busy
+      renderPages()
+      annotations.setAgentBusy(busy)
+    }
+  })
+
   annotations = mountAnnotations(
     {
       apiList: elements.apiList,
@@ -723,7 +753,8 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       addRule: elements.addRule,
       rulePane: elements.rulePane,
       ruleEmpty: elements.ruleEmpty,
-      annotationEmpty: elements.annotationEmpty
+      annotationEmpty: elements.annotationEmpty,
+      agentLayer: elements.agentLayer
     },
     {
       saveSpec: host.saveSpec,
@@ -741,6 +772,10 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       onChange() {
         renderLayers()
         placeSelection()
+      },
+      openAgentAnnotation() {
+        if (!pageId || !selectedId) return
+        agent.open({ mode: 'selection', pageId, nodeId: selectedId })
       }
     }
   )

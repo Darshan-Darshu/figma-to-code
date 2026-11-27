@@ -282,7 +282,8 @@ select {
   color: #ffb4a8;
 }
 
-#import-modal {
+#import-modal,
+#agent-modal {
   position: fixed;
   z-index: 5;
   display: grid;
@@ -311,6 +312,12 @@ select {
   box-shadow: 0 16px 48px rgb(0 0 0 / 40%);
 }
 
+.agent-dialog {
+  width: min(480px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  overflow: auto;
+}
+
 .modal-dialog h2 {
   margin: 0 0 4px;
   font-size: 14px;
@@ -325,12 +332,106 @@ select {
 }
 
 .modal-dialog input,
-#cancel-import {
+.modal-dialog select,
+.modal-dialog textarea,
+#cancel-import,
+#agent-cancel,
+#agent-confirm {
   height: 32px;
   padding: 0 8px;
   border: 1px solid #444;
   border-radius: 6px;
   background: #383838;
+}
+
+.modal-dialog textarea {
+  height: auto;
+  padding: 8px;
+  resize: vertical;
+  color: inherit;
+  font: inherit;
+}
+
+.modal-dialog select {
+  color: inherit;
+}
+
+#agent-apis {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid #444;
+  border-radius: 6px;
+}
+
+#agent-apis legend,
+.agent-caption {
+  padding: 0 4px;
+  color: #ccc;
+  font-size: 12px;
+}
+
+.agent-api,
+.agent-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  color: #ccc;
+  font-size: 12px;
+  list-style: none;
+}
+
+.agent-api label {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-note,
+#agent-status {
+  margin: 0;
+  color: #b3b3b3;
+  font-size: 12px;
+}
+
+#agent-status.is-error {
+  color: #ffb4a8;
+}
+
+#agent-preview:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  color: #ccc;
+  font-size: 12px;
+  list-style: none;
+}
+
+#agent-run {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid #0c8ce9;
+  border-radius: 6px;
+  background: #0c8ce9;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+#agent-cancel {
+  cursor: pointer;
+}
+
+#agent-confirm:disabled,
+#agent-run:disabled,
+.page-ai:disabled,
+.agent-entry:disabled {
+  cursor: default;
+  opacity: 0.55;
 }
 
 #import-status {
@@ -432,13 +533,66 @@ select {
 }
 
 .page-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 4px 0 0;
+  border-radius: 5px;
+}
+
+.page-name {
+  flex: 1;
+  min-width: 0;
   height: 32px;
   padding: 0 8px;
   border: 0;
   border-radius: 5px;
   background: transparent;
+  color: inherit;
   text-align: left;
   cursor: pointer;
+}
+
+.page-ai {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 22%);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.page-ai:hover:not(:disabled) {
+  background: rgb(255 255 255 / 34%);
+}
+
+.agent-entry {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  align-self: flex-start;
+  gap: 6px;
+  height: 32px;
+  margin: 12px 12px 4px;
+  padding: 0 12px;
+  border: 1px solid rgb(13 153 255 / 45%);
+  border-radius: 8px;
+  background: rgb(13 153 255 / 16%);
+  color: #d6ebff;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.agent-entry:hover:not(:disabled) {
+  border-color: #0d99ff;
+  background: rgb(13 153 255 / 28%);
+  color: #fff;
 }
 
 .page-row:hover {

@@ -58,6 +58,8 @@ const viewer = mountViewer(
     rulePane: required('#rule-pane'),
     ruleEmpty: required('#rule-empty'),
     annotationEmpty: required('#annotation-empty'),
+    agentLayer: required('#agent-layer'),
+    agentModal: required('#agent-modal'),
     inspectHost: required('#inspect-view')
   },
   {

@@ -1,6 +1,7 @@
 import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, RecentProject, RenderNodesInput, RenderNodesResult } from '../shared/design.js'
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
+import type { IntentInput, IntentResult } from '../shared/agent.js'
 
 declare global {
   interface Window {
@@ -14,6 +15,7 @@ declare global {
       saveSpec(spec: AppSpec): Promise<SpecSaveResult>
       exportNode(input: ExportNodeInput): Promise<ExportNodeResult>
       renderNodes(input: RenderNodesInput): Promise<RenderNodesResult>
+      parseAnnotationIntent(input: IntentInput): Promise<IntentResult>
       cancelImport(): Promise<void>
       onImportProgress(callback: (progress: ImportProgress) => void): void
       onRateLimit(callback: (message: string) => void): void
