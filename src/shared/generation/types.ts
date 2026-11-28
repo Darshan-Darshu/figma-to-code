@@ -1,0 +1,455 @@
+import type { CompileInput } from '../annotation/compile.js'
+import type { PlanAssumption, PlanCriterion, PlanLink } from '../annotation/types.js'
+
+export type { CompileInput, PlanAssumption, PlanCriterion, PlanLink }
+
+export interface SpecBounds {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface SpecFrame {
+  nodeId: string
+  role: string
+  featureName: string
+  name: string
+  text: string | null
+  bounds: SpecBounds | null
+  fontSize: number | null
+  fill: string | null
+}
+
+export interface SpecField {
+  nodeId: string
+  name: string
+  label: string
+  path: string
+  required: boolean
+  format: string | null
+}
+
+export interface SpecMap {
+  from: string
+  to: string
+}
+
+export interface SpecCall {
+  operationId: string
+  method: string
+  path: string
+  requestMap: SpecMap[]
+}
+
+export interface SpecAction {
+  id: string
+  name: string
+  event: string | null
+  call: SpecCall | null
+  onSuccess: string[]
+  onFailure: string[]
+}
+
+export interface SpecQuery {
+  id: string
+  name: string
+  operationId: string
+  method: string
+  path: string
+  requestMap: SpecMap[]
+}
+
+export interface SpecScreen {
+  id: string
+  name: string
+  route: string | null
+  frames: SpecFrame[]
+  fields: SpecField[]
+  queries: SpecQuery[]
+  actions: SpecAction[]
+}
+
+export interface SpecOperation {
+  id: string
+  name: string
+  method: string
+  path: string
+  parameters: { name: string; in: string; required: boolean }[]
+  requestFields: string[]
+  successStatuses: string[]
+  errorStatuses: string[]
+}
+
+export interface SpecGap {
+  screenId: string
+  name: string
+  message: string
+}
+
+export interface ProjectSpec {
+  schemaVersion: 1
+  fileKey: string
+  revision: number
+  screens: SpecScreen[]
+  operations: SpecOperation[]
+  gaps: SpecGap[]
+}
+
+export interface ShellCommand {
+  command: string
+  args: string[]
+}
+
+export interface ConfigFile {
+  path: string
+  contents: string
+}
+
+export interface GenerationConfig {
+  schemaVersion: 1
+  specRevision: number
+  framework: string
+  language: 'typescript'
+  styling: string
+  data: 'fetch'
+  status: 'draft' | 'approved'
+  create: ShellCommand
+  install: ShellCommand
+  packages: string[]
+  directories: string[]
+  configFiles: ConfigFile[]
+  verify: ShellCommand
+}
+
+export type TaskKind = 'scaffold' | 'ui' | 'integration' | 'verify'
+export type TaskPhase = 'foundation' | 'screen' | 'verification'
+
+export interface GenerationTask {
+  id: string
+  title: string
+  kind: TaskKind
+  phase: TaskPhase
+  dependsOn: string[]
+  screenId: string | null
+  operationIds: string[]
+  files: string[]
+  checks: string[]
+  requirementIds: string[]
+  acceptanceCriteria: string[]
+}
+
+export interface TaskGraph {
+  schemaVersion: 1
+  specRevision: number
+  tasks: GenerationTask[]
+}
+
+export interface GenerationRequest {
+  action: 'write' | 'approve' | 'open'
+  project: unknown
+  design: unknown
+  edits: unknown
+  knownIds: string[]
+}
+
+export type GenerationResponse =
+  | { ok: true; message: string; blueprintDir: string; targetDir: string }
+  | { ok: false; message: string }
+
+export interface CommandResult {
+  code: number
+  stdout: string
+  stderr: string
+}
+
+export type RunCommand = (command: string, args: string[], cwd: string) => Promise<CommandResult>
+
+export interface ToolCall {
+  name: 'search_spec' | 'read_frame' | 'read_operation' | 'read_file' | 'edit_file' | 'shell'
+  input: Record<string, string>
+}
+
+export interface ModelTurn {
+  message?: string
+  tool?: ToolCall
+}
+
+export type CompleteTurn = (messages: { role: 'system' | 'user' | 'assistant'; content: string }[]) => Promise<ModelTurn>
+
+export interface CheckResult {
+  id: string
+  passed: boolean
+  detail: string
+}
+
+export interface DesignToken {
+  nodeId: string
+  property: 'fill' | 'fontSize' | 'fontWeight' | 'cornerRadius'
+  value: string
+}
+
+export interface DesignMappingNode {
+  nodeId: string
+  name: string
+  type: string
+  parentId?: string
+  bounds?: SpecBounds
+  text?: string
+  fontSize?: number
+  fontWeight?: number
+  fill?: string
+  cornerRadius?: number
+  opacity?: number
+  imageRef?: string
+}
+
+export interface DesignMapping {
+  schemaVersion: 1
+  fileKey: string
+  nodes: DesignMappingNode[]
+}
+
+export interface ApiContract {
+  id: string
+  name: string
+  method: string
+  path: string
+  parameters: { name: string; in: string; required: boolean }[]
+  requestFields: string[]
+  successStatuses: string[]
+  errorStatuses: string[]
+  authProfileId?: string
+}
+
+export interface ApiContractFile {
+  schemaVersion: 1
+  operations: ApiContract[]
+}
+
+export interface RegistryComponent {
+  id: string
+  name: string
+  figmaName?: string
+  props: { name: string; type: string }[]
+  events: string[]
+  screenIds: string[]
+}
+
+export interface ComponentRegistry {
+  schemaVersion: 1
+  components: RegistryComponent[]
+}
+
+export interface RequirementSource {
+  type: 'figma_node' | 'annotation' | 'document' | 'operation' | 'rule' | 'decision'
+  id: string
+}
+
+export interface Requirement {
+  id: string
+  title: string
+  description: string
+  sources: RequirementSource[]
+  acceptanceCriteria: string[]
+  screenId: string | null
+}
+
+export interface DecisionRecord {
+  schemaVersion: 1
+  framework: string | null
+  adapterId: string | null
+  assumptions: PlanAssumption[]
+  extraCriteria: PlanCriterion[]
+  links: PlanLink[]
+}
+
+export interface PlanUnknown {
+  id: string
+  kind: 'route' | 'source' | 'schema' | 'auth'
+  message: string
+  fix?: string
+  screenId?: string
+}
+
+export interface PlanRule {
+  id: string
+  title: string
+  description: string
+  effect: string
+}
+
+export interface PlanModel {
+  spec: ProjectSpec
+  mapping: DesignMapping
+  apis: ApiContractFile
+  components: ComponentRegistry
+  requirements: Requirement[]
+  decisions: DecisionRecord
+  unknowns: PlanUnknown[]
+  tokens: DesignToken[]
+  rules: PlanRule[]
+  graph: TaskGraph
+  config: GenerationConfig | null
+  gaps?: ProjectGap[]
+  knowledge?: KnowledgeEntry[]
+  enrichment?: PlanEnrichment | null
+  codebaseSummary?: string | null
+}
+
+export type PlanningStatus =
+  | 'initializing'
+  | 'analyzing_sources'
+  | 'building_project_model'
+  | 'analyzing_gaps'
+  | 'awaiting_clarification'
+  | 'updating_knowledge'
+  | 'planning_architecture'
+  | 'generating_specifications'
+  | 'generating_documents'
+  | 'generating_tasks'
+  | 'validating'
+  | 'needs_revision'
+  | 'awaiting_approval'
+  | 'approved'
+  | 'failed'
+  | 'stale'
+
+export type GapSeverity = 'critical' | 'high' | 'medium' | 'low'
+export type KnowledgeCategory = 'fact' | 'assumption' | 'decision' | 'unknown'
+export type QuestionType = 'single' | 'multiple' | 'text' | 'yesno' | 'confirm'
+
+export interface ProjectGap {
+  id: string
+  description: string
+  category: KnowledgeCategory
+  severity: GapSeverity
+  evidence: string[]
+  requirementIds: string[]
+  screenIds: string[]
+  operationIds: string[]
+  impact: string
+  resolution: string
+  needsUser: boolean
+  unknownKind?: PlanUnknown['kind']
+  accepted: boolean
+}
+
+export interface KnowledgeEntry {
+  id: string
+  category: KnowledgeCategory
+  topic: string
+  value: string
+  source: string
+  approved: boolean
+  evidence: string[]
+  gapId?: string
+}
+
+export interface KnowledgeFile {
+  schemaVersion: 1
+  entries: KnowledgeEntry[]
+}
+
+export interface QuestionOption {
+  id: string
+  label: string
+  recommended?: boolean
+}
+
+export interface ClarificationQuestion {
+  id: string
+  title: string
+  description: string
+  why: string
+  gapIds: string[]
+  type: QuestionType
+  options: QuestionOption[]
+  recommendation?: string
+  mandatory: boolean
+  requirementIds: string[]
+  screenIds: string[]
+  severity: GapSeverity
+}
+
+export interface ClarificationAnswer {
+  questionId: string
+  gapIds: string[]
+  value: string
+  notDecided: boolean
+}
+
+export interface FailedStage {
+  stage: string
+  message: string
+  attempts: number
+}
+
+export interface PlanningSession {
+  schemaVersion: 1
+  id: string
+  fileKey: string
+  specRevision: number
+  status: PlanningStatus
+  completedStages: string[]
+  failedStage?: FailedStage
+  projectModelVersion: number
+  artifactVersion: number
+  pendingQuestions: ClarificationQuestion[]
+  answers: ClarificationAnswer[]
+  approval: 'pending' | 'approved'
+  stale: boolean
+  reviewNotes: string[]
+  codebaseSummary: string | null
+  enrichment: PlanEnrichment | null
+  usage: { prompt: number; completion: number }
+}
+
+export interface SourcedStatement {
+  text: string
+  kind: 'fact' | 'assumption' | 'decision'
+  sources: string[]
+}
+
+export interface ArchitectureChoice {
+  id: string
+  topic: string
+  choice: string
+  reasoning: string
+  alternatives: string[]
+  tradeoffs: string
+  needsApproval: boolean
+  status: 'proposed' | 'accepted'
+  sources: string[]
+}
+
+export interface PlanEnrichment {
+  schemaVersion: 1
+  summary: SourcedStatement[]
+  objectives: SourcedStatement[]
+  journeys: SourcedStatement[]
+  nonFunctional: SourcedStatement[]
+  stateManagement: SourcedStatement | null
+  environment: SourcedStatement | null
+  decisions: ArchitectureChoice[]
+  reviewNotes: string[]
+}
+
+export interface TaskContext {
+  projectRules: string[]
+  task: GenerationTask
+  requirements: Requirement[]
+  screenSpecifications: SpecScreen[]
+  designReferences: string[]
+  apiContracts: ApiContract[]
+  relevantComponents: RegistryComponent[]
+  existingFiles: string[]
+  dependencyOutputs: string[]
+  acceptanceCriteria: string[]
+  adapterRules: string[]
+}
+
+export interface PlanValidation {
+  ok: boolean
+  message: string
+}

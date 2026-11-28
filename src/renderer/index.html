@@ -199,6 +199,7 @@
           <button id="inspector-tab-design" class="panel-tab is-selected" type="button" role="tab" aria-selected="true" aria-controls="inspector-design">Design</button>
           <button id="inspector-tab-inspect" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-inspect">Inspect</button>
           <button id="inspector-tab-annotation" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-annotation">Annotation</button>
+          <button id="inspector-tab-plan" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-plan">Plan</button>
         </div>
         <div id="inspector-design" class="inspector-pane" role="tabpanel">
           <div id="design-pane" hidden>
@@ -288,6 +289,14 @@
           <section id="behavior-block" hidden>
             <form id="behavior-form"></form>
           </section>
+        </div>
+        <div id="inspector-plan" class="inspector-pane" role="tabpanel" hidden>
+          <div class="plan-toolbar">
+            <button id="select-project" class="anno-button" type="button">Select project folder</button>
+            <button id="open-editor" class="anno-button" type="button">Open in editor</button>
+          </div>
+          <p id="project-folder" class="plan-folder">No project folder selected.</p>
+          <p class="plan-note">The editor opens this folder. Planning continues there.</p>
         </div>
       </aside>
     </div>

@@ -1,0 +1,453 @@
+import { spawn } from 'node:child_process'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { completeGenerationTurn, completeJson } from '../agent/ollama.js'
+import { runGenerationTask, type AgentWorkspace } from '../../shared/generation/agent-loop.js'
+import { contextDocuments } from '../../shared/generation/plan-draft.js'
+import { runScaffold } from '../../shared/generation/scaffold.js'
+import { linkProjectFolder, publishPlanDocs } from '../../shared/generation/publish.js'
+import { applyPlanUpdate, planFiles, readSnapshot, type PlanUpdate } from '../../shared/generation/snapshot.js'
+import { acceptArchitectureDecision, applyPlanningAnswer, runPlanning, type CompleteJson } from '../../shared/generation/orchestrator.js'
+import { emptyKnowledge, knowledgeText, readKnowledge } from '../../shared/generation/knowledge.js'
+import { readSession, sessionText } from '../../shared/generation/session.js'
+import { buildPlanStatus } from '../../shared/generation/panel.js'
+import type { CodebaseSnapshot } from '../../shared/generation/codebase.js'
+import type { CompileInput, CompleteTurn, GenerationConfig, KnowledgeFile, PlanningSession, ProjectSpec, RunCommand, TaskContext, TaskGraph } from '../../shared/generation/types.js'
+
+interface CliDeps {
+  run?: RunCommand
+  complete?: CompleteTurn
+  completePlan?: CompleteJson
+}
+
+export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
+  const [command, ...rest] = argv
+  const flags = readFlags(rest)
+  const blueprint = flags.blueprint
+  const target = flags.target
+  if (!blueprint || ((command === 'scaffold' || command === 'task' || command === 'publish' || command === 'link' || command === 'context' || command === 'plan') && !target)) {
+    process.stderr.write('Pass --blueprint and --target.\n')
+    return 1
+  }
+  if (command === 'link' || command === 'publish') {
+    try {
+      if (command === 'link') await linkProjectFolder(blueprint, target)
+      else await publishPlanDocs(blueprint, target)
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : 'The plan could not be copied.'}\n`)
+      return 1
+    }
+    return 0
+  }
+  if (command === 'context') return writeContext(blueprint, target)
+  if (command === 'plan') return runPlanCommand(blueprint, target, flags, deps.completePlan ?? completeJson)
+  if (command === 'answer') return answerCommand(blueprint, flags)
+  if (command === 'accept-decision') return decisionCommand(blueprint, flags)
+  if (command === 'status' || command === 'update' || command === 'approve') return planCommand(command, blueprint, flags)
+  const stored = await readStored(blueprint)
+  if (!stored) {
+    process.stderr.write('The generation plan could not be read.\n')
+    return 1
+  }
+  const run = deps.run ?? spawnCommand
+  if (command === 'scaffold') {
+    const result = await runScaffold({ spec: stored.spec, config: stored.config, targetDir: target, run })
+    process.stderr.write(`${result.message}\n`)
+    if (!result.ok) return 1
+    await writeFile(path.join(target, '.figma-blueprint.json'), `${JSON.stringify({ blueprintDir: path.resolve(blueprint) }, null, 2)}\n`)
+    return 0
+  }
+  if (command === 'task') {
+    const state = await readState(target)
+    if (!state.emptyBuild) {
+      process.stderr.write('Create the project and pass the empty check before generation.\n')
+      return 1
+    }
+    const taskId = flags.id || nextTask(stored.graph, new Set(state.verified))
+    if (!taskId) {
+      process.stdout.write('Every generation task is verified.\n')
+      return 0
+    }
+    const result = await runGenerationTask({
+      spec: stored.spec,
+      config: stored.config,
+      graph: stored.graph,
+      taskId,
+      complete: deps.complete ?? completeGenerationTurn,
+      workspace: diskWorkspace(target, run),
+      emptyBuildPassed: true,
+      verified: new Set(state.verified),
+      context: await readContext(blueprint, taskId)
+    })
+    process.stderr.write(`${result.message}\n`)
+    if (result.status !== 'verified') return 1
+    await writeFile(path.join(target, 'generation-state.json'), `${JSON.stringify({ emptyBuild: true, verified: [...new Set([...state.verified, taskId])] }, null, 2)}\n`)
+    process.stdout.write(`${taskId}\n`)
+    return 0
+  }
+  process.stderr.write('Use status, update, approve, answer, link, context, plan, publish, scaffold, or task.\n')
+  return 1
+}
+
+async function planCommand(command: string, blueprint: string, flags: Record<string, string>): Promise<number> {
+  const snapshot = await readCompileInput(blueprint)
+  if (!snapshot) {
+    process.stderr.write('The generation plan could not be read.\n')
+    return 1
+  }
+  let input = snapshot
+  if (command === 'update') {
+    const update = readUpdate(flags)
+    if (!update) {
+      process.stderr.write('Pass the plan answer to update.\n')
+      return 1
+    }
+    const applied = applyPlanUpdate(input.project, update)
+    if ('error' in applied) {
+      process.stderr.write(`${applied.error}\n`)
+      return 1
+    }
+    input = { ...input, project: applied.project }
+    await writePlan(blueprint, planFiles(input, 'draft').files)
+  }
+  if (command === 'approve') {
+    const compiled = planFiles(input, 'approved')
+    if (!compiled.bundle.validation.ok) {
+      process.stderr.write(`${compiled.bundle.validation.message}\n`)
+      return 1
+    }
+    const session = await readSessionFile(blueprint)
+    if (session?.pendingQuestions.some((question) => question.mandatory && !session.answers.some((answer) => answer.questionId === question.id))) {
+      process.stderr.write('Answer the open questions before approving the plan.\n')
+      return 1
+    }
+    await writePlan(blueprint, compiled.files)
+    if (session && session.status === 'awaiting_approval') {
+      await writePlan(blueprint, { 'planning/session.json': sessionText({ ...session, status: 'approved', approval: 'approved' }) })
+    }
+    process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, true))}\n`)
+    return 0
+  }
+  const compiled = planFiles(input, await storedStatus(blueprint, input.project.revision))
+  process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, compiled.bundle.config?.status === 'approved'))}\n`)
+  return 0
+}
+
+async function writeContext(blueprint: string, target: string): Promise<number> {
+  const input = await readCompileInput(blueprint)
+  if (!input) {
+    process.stderr.write('The generation plan could not be read.\n')
+    return 1
+  }
+  try {
+    await linkProjectFolder(blueprint, target)
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : 'The context could not be written.'}\n`)
+    return 1
+  }
+  const root = path.resolve(target, 'context') + path.sep
+  for (const [name, contents] of Object.entries(contextDocuments(input))) {
+    const file = path.resolve(target, 'context', name)
+    if (name.split(/[\\/]/).includes('..') || !file.startsWith(root)) {
+      process.stderr.write('The context could not be written.\n')
+      return 1
+    }
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, contents)
+  }
+  return 0
+}
+
+async function runPlanCommand(blueprint: string, target: string, flags: Record<string, string>, complete: CompleteJson): Promise<number> {
+  const input = await readCompileInput(blueprint)
+  if (!input) {
+    process.stderr.write('The generation plan could not be read.\n')
+    return 1
+  }
+  const action = flags.replan === 'true' ? 'replan' : flags.retry === 'true' ? 'retry' : flags.continue === 'true' ? 'continue' : 'start'
+  const result = await runPlanning({
+    input,
+    session: await readSessionFile(blueprint),
+    knowledge: await readKnowledgeFile(blueprint),
+    action,
+    codebase: await readCodebase(target),
+    complete,
+    onEvent(event) {
+      if (event.event === 'done') return
+      process.stdout.write(`${JSON.stringify(event)}\n`)
+    }
+  })
+  if (result.publish && result.documents) {
+    try {
+      await linkProjectFolder(blueprint, target)
+    } catch (error) {
+      process.stderr.write(`${error instanceof Error ? error.message : 'The plan could not be written.'}\n`)
+      return 1
+    }
+    const files = planFiles(result.input, 'draft').files
+    for (const [name, contents] of Object.entries(result.documents)) files[name] = contents
+    await writePlan(blueprint, files)
+    if (!await writeDocs(target, result.documents)) return 1
+    await writeFile(path.join(target, '.figma-plan.json'), `${JSON.stringify({ written: true }, null, 2)}\n`)
+  }
+  await writePlan(blueprint, {
+    'planning/session.json': sessionText(result.session),
+    'planning/knowledge.json': knowledgeText(result.knowledge)
+  })
+  if (result.code !== 0) {
+    process.stderr.write(`${result.message}\n`)
+    return 1
+  }
+  process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, result.input, false))}\n`)
+  return 0
+}
+
+async function answerCommand(blueprint: string, flags: Record<string, string>): Promise<number> {
+  const input = await readCompileInput(blueprint)
+  const session = await readSessionFile(blueprint)
+  if (!input || !session) {
+    process.stderr.write('The generation plan could not be read.\n')
+    return 1
+  }
+  const applied = applyPlanningAnswer(input, session, await readKnowledgeFile(blueprint), {
+    questionId: flags.question ?? '',
+    value: flags.value ?? '',
+    notDecided: flags['not-decided'] === 'true'
+  })
+  if ('error' in applied) {
+    process.stderr.write(`${applied.error}\n`)
+    return 1
+  }
+  await writePlan(blueprint, planFiles(applied.input, 'draft').files)
+  await writePlan(blueprint, {
+    'planning/session.json': sessionText(applied.session),
+    'planning/knowledge.json': knowledgeText(applied.knowledge)
+  })
+  process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, applied.input, false))}\n`)
+  return 0
+}
+
+async function decisionCommand(blueprint: string, flags: Record<string, string>): Promise<number> {
+  const input = await readCompileInput(blueprint)
+  if (!input || !flags.topic || !flags.value) {
+    process.stderr.write('Pass the decision topic and value.\n')
+    return 1
+  }
+  const knowledge = acceptArchitectureDecision(await readKnowledgeFile(blueprint), {
+    topic: flags.topic,
+    choice: flags.value,
+    sources: (flags.sources ?? '').split(',').map((item) => item.trim()).filter(Boolean)
+  })
+  await writePlan(blueprint, { 'planning/knowledge.json': knowledgeText(knowledge) })
+  process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, await storedStatus(blueprint, input.project.revision) === 'approved'))}\n`)
+  return 0
+}
+
+async function panelStatus(blueprint: string, input: CompileInput, approved: boolean) {
+  const compiled = planFiles(input, await storedStatus(blueprint, input.project.revision))
+  const session = await readSessionFile(blueprint)
+  const knowledge = await readKnowledgeFile(blueprint)
+  const docFiles = Object.keys(compiled.files).filter((file) => file.endsWith('.md'))
+  return buildPlanStatus(input, compiled.bundle.model, compiled.bundle.validation, session, knowledge.entries, docFiles, approved && compiled.bundle.validation.ok)
+}
+
+async function readSessionFile(blueprint: string): Promise<PlanningSession | null> {
+  try {
+    return readSession(JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')))
+  } catch {
+    return null
+  }
+}
+
+async function readKnowledgeFile(blueprint: string): Promise<KnowledgeFile> {
+  try {
+    return readKnowledge(JSON.parse(await readFile(path.join(blueprint, 'planning', 'knowledge.json'), 'utf8'))) ?? emptyKnowledge()
+  } catch {
+    return emptyKnowledge()
+  }
+}
+
+async function readCodebase(target: string): Promise<CodebaseSnapshot> {
+  let packageJson: string | undefined
+  try {
+    packageJson = await readFile(path.join(target, 'package.json'), 'utf8')
+  } catch {
+    packageJson = undefined
+  }
+  const entries: string[] = []
+  await collectEntries(target, '', 0, entries)
+  return { packageJson, entries }
+}
+
+async function collectEntries(root: string, relative: string, depth: number, entries: string[]): Promise<void> {
+  if (depth > 2 || entries.length >= 40) return
+  let names: { name: string; isDirectory: () => boolean }[] = []
+  try {
+    names = await readdir(path.join(root, relative), { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of names) {
+    if (!entry.isDirectory() || entry.name === 'node_modules' || entry.name === '.git' || entry.name.startsWith('.')) continue
+    const next = relative ? `${relative}/${entry.name}` : entry.name
+    entries.push(next)
+    if (entries.length >= 40) return
+    await collectEntries(root, next, depth + 1, entries)
+  }
+}
+
+async function writeDocs(target: string, documents: Record<string, string>): Promise<boolean> {
+  const root = path.resolve(target, 'docs') + path.sep
+  for (const [name, contents] of Object.entries(documents)) {
+    if (name.split(/[\\/]/).includes('..')) {
+      process.stderr.write('The plan could not be written.\n')
+      return false
+    }
+    const file = path.resolve(target, 'docs', name)
+    if (!file.startsWith(root)) {
+      process.stderr.write('The plan could not be written.\n')
+      return false
+    }
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, contents)
+  }
+  return true
+}
+
+function readUpdate(flags: Record<string, string>): PlanUpdate | null {
+  if (flags.kind === 'framework') return { kind: 'framework', value: flags.value ?? '' }
+  if (flags.kind === 'route') return { kind: 'route', screenId: flags.screen ?? '', value: flags.value ?? '' }
+  if (flags.kind === 'assumption') return { kind: 'assumption', value: flags.value ?? '' }
+  if (flags.kind === 'remove-assumption') return { kind: 'remove-assumption', value: flags.value ?? '' }
+  if (flags.kind === 'criterion') return { kind: 'criterion', requirementId: flags.requirement ?? '', value: flags.value ?? '' }
+  if (flags.kind === 'link') return { kind: 'link', requirementId: flags.requirement ?? '', screenRequirementId: flags.screen ?? '' }
+  return null
+}
+
+async function storedStatus(blueprint: string, revision: number): Promise<GenerationConfig['status']> {
+  const stored = await readStored(blueprint)
+  return stored?.config.status === 'approved' && stored.spec.revision === revision ? 'approved' : 'draft'
+}
+
+async function readCompileInput(blueprint: string): Promise<CompileInput | null> {
+  try {
+    return readSnapshot(JSON.parse(await readFile(path.join(blueprint, 'source', 'compile-input.json'), 'utf8')))
+  } catch {
+    return null
+  }
+}
+
+async function writePlan(blueprint: string, files: Record<string, string>): Promise<void> {
+  for (const [name, contents] of Object.entries(files)) {
+    const file = path.resolve(blueprint, name)
+    if (!file.startsWith(path.resolve(blueprint) + path.sep)) throw new Error('The generation plan could not be written.')
+    await mkdir(path.dirname(file), { recursive: true })
+    await writeFile(file, contents)
+  }
+}
+
+function nextTask(graph: TaskGraph, verified: ReadonlySet<string>): string | null {
+  for (const task of graph.tasks) {
+    if (task.kind === 'scaffold' || verified.has(task.id)) continue
+    const ready = task.dependsOn.every((id) => id === 'empty-build' || verified.has(id))
+    if (ready) return task.id
+  }
+  return null
+}
+
+function diskWorkspace(target: string, run: RunCommand): AgentWorkspace {
+  return {
+    async read(file) {
+      const safe = safePath(target, file)
+      if (!safe) return null
+      try {
+        return await readFile(safe, 'utf8')
+      } catch {
+        return null
+      }
+    },
+    async write(file, contents) {
+      const safe = safePath(target, file)
+      if (!safe) throw new Error(`Rejected ${file}.`)
+      await mkdir(path.dirname(safe), { recursive: true })
+      await writeFile(safe, contents)
+    },
+    run: (command, args) => run(command, args, target)
+  }
+}
+
+async function readState(target: string): Promise<{ emptyBuild: boolean; verified: string[] }> {
+  try {
+    const value = JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8')) as { emptyBuild?: boolean; verified?: unknown }
+    const verified = Array.isArray(value.verified) ? value.verified.filter((item): item is string => typeof item === 'string') : []
+    return { emptyBuild: value.emptyBuild === true, verified }
+  } catch {
+    return { emptyBuild: false, verified: [] }
+  }
+}
+
+async function readStored(dir: string): Promise<{ spec: ProjectSpec; config: GenerationConfig; graph: TaskGraph } | null> {
+  try {
+    const spec = JSON.parse(await readFile(path.join(dir, 'contracts', 'project-spec.json'), 'utf8')) as ProjectSpec
+    const config = JSON.parse(await readFile(path.join(dir, 'generation', 'generation-config.json'), 'utf8')) as GenerationConfig
+    const graph = JSON.parse(await readFile(path.join(dir, 'planning', 'task-graph.json'), 'utf8')) as TaskGraph
+    if (spec.schemaVersion !== 1 || config.schemaVersion !== 1 || graph.schemaVersion !== 1) return null
+    return { spec, config, graph }
+  } catch {
+    return null
+  }
+}
+
+async function readContext(dir: string, taskId: string): Promise<TaskContext | undefined> {
+  try {
+    return JSON.parse(await readFile(path.join(dir, 'planning', 'contexts', `${taskId}.json`), 'utf8')) as TaskContext
+  } catch {
+    return undefined
+  }
+}
+
+function readFlags(argv: string[]): Record<string, string> {
+  const flags: Record<string, string> = {}
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]
+    if (!token?.startsWith('--')) continue
+    const next = argv[index + 1]
+    if (!next || next.startsWith('--')) flags[token.slice(2)] = 'true'
+    else {
+      flags[token.slice(2)] = next
+      index += 1
+    }
+  }
+  return flags
+}
+
+function safePath(root: string, relative: string): string | null {
+  if (!relative || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return null
+  const full = path.resolve(root, relative)
+  const base = path.resolve(root) + path.sep
+  return full.startsWith(base) ? full : null
+}
+
+function spawnCommand(command: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd })
+    let stdout = ''
+    let stderr = ''
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString()
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString()
+    })
+    child.on('error', (error) => resolve({ code: 1, stdout, stderr: error.message }))
+    child.on('close', (code) => resolve({ code: code ?? 1, stdout, stderr }))
+  })
+}
+
+const entry = process.argv[1] ? path.resolve(process.argv[1]) : ''
+if (entry === fileURLToPath(import.meta.url)) {
+  runCli(process.argv.slice(2)).then((code) => {
+    process.exitCode = code
+  })
+}

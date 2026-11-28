@@ -6,11 +6,16 @@ import type {
   CodeScreen,
   ComponentContract,
   NodeBinding,
+  PlanRecord,
   ProjectDocument,
   ProjectStore,
   ScreenState,
   SemanticTag
 } from './types.js'
+
+export function emptyPlan(): PlanRecord {
+  return { framework: null, assumptions: [], extraCriteria: [], links: [] }
+}
 
 export function emptyScreenState(): ScreenState {
   return { form: [], server: [], ui: [], computed: [], storeRefs: [] }
@@ -31,7 +36,8 @@ export function emptyProject(fileKey: string): AnnotationProject {
     screens: [],
     bindings: [],
     components: [],
-    migrationWarnings: []
+    migrationWarnings: [],
+    plan: emptyPlan()
   }
 }
 

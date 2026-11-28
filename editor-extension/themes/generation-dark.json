@@ -1,0 +1,24 @@
+{
+  "name": "Generation Dark",
+  "type": "dark",
+  "colors": {
+    "activityBar.background": "#141414",
+    "activityBar.foreground": "#f3f3f3",
+    "activityBar.inactiveForeground": "#8a8a8a",
+    "badge.background": "#3d7eff",
+    "editor.background": "#1e1e1e",
+    "editor.foreground": "#e6e6e6",
+    "sideBar.background": "#181818",
+    "sideBar.foreground": "#cccccc",
+    "sideBarTitle.foreground": "#f3f3f3",
+    "statusBar.background": "#141414",
+    "statusBar.foreground": "#cccccc",
+    "tab.activeBackground": "#1e1e1e",
+    "tab.inactiveBackground": "#181818",
+    "titleBar.activeBackground": "#141414",
+    "titleBar.activeForeground": "#f3f3f3",
+    "focusBorder": "#3d7eff",
+    "button.background": "#3d7eff",
+    "button.foreground": "#ffffff"
+  }
+}

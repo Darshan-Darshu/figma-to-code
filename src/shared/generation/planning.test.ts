@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { createSession, moveSession, readSession, sessionText } from './session.ts'
+import { compatibleKnowledge, emptyKnowledge, remember } from './knowledge.ts'
+import { analyzeGaps } from './gaps.ts'
+import { questionsFor } from './questions.ts'
+import { parseArchitecture, parseEnrichment } from './enrichment.ts'
+import { architectureMessages } from './prompts/architecture.ts'
+import { compilePlanModel } from './model.ts'
+import { loginGenerationInput } from './login-fixture.ts'
+import { planFacts, sourceIds } from './plan-draft.ts'
+import { runPlanning } from './orchestrator.ts'
+import { panelMode } from './panel.ts'
+import { summarizeCodebase } from './codebase.ts'
+
+describe('planning session', () => {
+  it('allows the documented transitions and rejects a skip to approved', () => {
+    let session = createSession('file', 1)
+    const started = moveSession(session, 'analyzing_sources')
+    assert.ok(!('error' in started))
+    session = started.session
+    assert.ok('error' in moveSession(session, 'approved'))
+    const text = readSession(JSON.parse(sessionText(session)))
+    assert.equal(text?.status, 'analyzing_sources')
+    assert.equal(text?.specRevision, 1)
+  })
+})
+
+describe('planning gaps', () => {
+  it('asks about the missing login response and does not treat it as critical', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const model = compilePlanModel(input)
+    const gaps = analyzeGaps(input, model, emptyKnowledge())
+    assert.equal(gaps.some((gap) => gap.severity === 'critical'), false)
+    assert.equal(gaps.some((gap) => gap.id === 'response-op-login' && gap.severity === 'high'), true)
+    const questions = questionsFor(gaps, input, model)
+    assert.equal(questions.some((question) => question.title.includes('POST /api/auth/login')), true)
+    assert.equal(questions.every((question) => question.mandatory === false), true)
+  })
+
+  it('asks for a route and keeps that question mandatory', () => {
+    const input = loginGenerationInput()
+    const screen = input.project.screens.find((item) => item.id === 'screen-login')
+    assert.ok(screen)
+    screen.route = null
+    const model = compilePlanModel(input)
+    const questions = questionsFor(analyzeGaps(input, model, emptyKnowledge()), input, model)
+    const route = questions.find((question) => question.mandatory)
+    assert.equal(route?.type, 'text')
+    assert.match(route?.title ?? '', /Login/)
+  })
+})
+
+describe('plan enrichment', () => {
+  it('rejects a summary that names an unrecorded framework', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const model = compilePlanModel(input)
+    const parsed = parseEnrichment({
+      summary: [{ text: 'Use Vue and src/pages.', kind: 'fact', sources: ['screen:screen-login'] }]
+    }, sourceIds(input), model)
+    assert.equal(parsed.ok, false)
+  })
+
+  it('accepts a grounded architecture decision', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const model = compilePlanModel(input)
+    const parsed = parseArchitecture({
+      decisions: [{
+        topic: 'routing',
+        choice: 'One route per screen.',
+        reasoning: 'Login uses /login.',
+        alternatives: [],
+        sources: ['screen:screen-login']
+      }]
+    }, sourceIds(input), model)
+    assert.equal(parsed.ok, true)
+  })
+
+  it('names the invented source instead of accepting the prompt placeholder', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const model = compilePlanModel(input)
+    const parsed = parseArchitecture({
+      decisions: [{
+        topic: 'routing',
+        choice: 'One route per screen.',
+        reasoning: 'Login uses /login.',
+        alternatives: [],
+        sources: ['screen:id']
+      }]
+    }, sourceIds(input), model)
+    assert.equal(parsed.ok, false)
+    if (!parsed.ok) assert.match(parsed.message, /screen:id/)
+    const messages = architectureMessages('facts', ['screen:screen-01', 'answer:framework'])
+    assert.equal(messages[0].content.includes('annotation screen'), true)
+    assert.equal(messages[0].content.includes('screen:screen-01'), true)
+    assert.equal(messages[0].content.includes('screen:id'), false)
+  })
+
+  it('accepts the annotation screen name as the screen to generate', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    input.project.screens[0].name = 'screen-01'
+    const model = compilePlanModel(input)
+    const allowed = sourceIds(input)
+    assert.equal(allowed.has('screen:screen-01'), true)
+    assert.equal(allowed.has('screen:screen-login'), true)
+    assert.match(planFacts(input, model), /"source":"screen:screen-01"/)
+    const parsed = parseArchitecture({
+      decisions: [{
+        topic: 'routing',
+        choice: 'One route for screen-01.',
+        reasoning: 'screen-01 uses /login.',
+        alternatives: [],
+        sources: ['screen:screen-01']
+      }]
+    }, allowed, model)
+    assert.equal(parsed.ok, true)
+  })
+})
+
+describe('planning run', () => {
+  it('pauses before the model call and then writes one document set', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    let calls = 0
+    const paused = await runPlanning({ input, session: null, action: 'start', complete: async () => {
+      calls += 1
+      return { ok: false, message: 'not yet' }
+    } })
+    assert.equal(calls, 0)
+    assert.equal(paused.session.status, 'awaiting_clarification')
+    assert.equal(paused.publish, false)
+    const planned = await runPlanning({
+      input,
+      session: paused.session,
+      knowledge: paused.knowledge,
+      action: 'continue',
+      complete: async () => ({
+        ok: true,
+        body: {
+          summary: [{ text: 'Login collects an email and a password.', kind: 'fact', sources: ['screen:screen-login'] }],
+          decisions: [{
+            topic: 'routing',
+            choice: 'One route per screen.',
+            reasoning: 'Login uses /login.',
+            alternatives: [],
+            sources: ['screen:screen-login']
+          }]
+        }
+      })
+    })
+    assert.equal(planned.code, 0, planned.message)
+    assert.equal(planned.session.status, 'awaiting_approval')
+    assert.match(planned.documents?.['PROJECT_SPEC.md'] ?? '', /Framework: React/)
+    assert.match(planned.documents?.['PROJECT_SPEC.md'] ?? '', /2:2/)
+    assert.equal(planned.events.some((event) => event.stage === 'validation'), true)
+  })
+
+  it('returns the open question instead of calling the model again', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const paused = await runPlanning({ input, session: null, action: 'start' })
+    let calls = 0
+    const again = await runPlanning({
+      input,
+      session: paused.session,
+      knowledge: paused.knowledge,
+      action: 'start',
+      complete: async () => {
+        calls += 1
+        return { ok: false, message: 'The model should stay idle.' }
+      }
+    })
+    assert.equal(calls, 0)
+    assert.equal(again.session.status, 'awaiting_clarification')
+    assert.equal(again.session.pendingQuestions.length > 0, true)
+  })
+
+  it('keeps planning when the clarification batch is already answered', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const model = compilePlanModel(input, 'draft')
+    let knowledge = emptyKnowledge()
+    for (const gap of analyzeGaps(input, model, knowledge)) {
+      knowledge = remember(knowledge, {
+        category: 'assumption',
+        topic: gap.id,
+        value: 'Recorded by the user.',
+        source: 'user_clarification',
+        approved: true,
+        evidence: [],
+        gapId: gap.id
+      })
+    }
+    let calls = 0
+    const planned = await runPlanning({
+      input,
+      session: { ...createSession(input.project.fileKey, input.project.revision), status: 'awaiting_clarification', pendingQuestions: [] },
+      knowledge,
+      action: 'start',
+      complete: async () => {
+        calls += 1
+        return {
+          ok: true,
+          body: {
+            summary: [{ text: 'Login collects an email and a password.', kind: 'fact', sources: ['screen:screen-login'] }],
+            decisions: [{
+              topic: 'routing',
+              choice: 'One route per screen.',
+              reasoning: 'Login uses /login.',
+              alternatives: [],
+              sources: ['screen:screen-login']
+            }]
+          }
+        }
+      }
+    })
+    assert.equal(calls > 0, true)
+    assert.equal(planned.code, 0, planned.message)
+    assert.equal(planned.session.status, 'awaiting_approval')
+  })
+
+  it('keeps a decision whose screen still exists when annotations change', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const knowledge = remember(emptyKnowledge(), {
+      category: 'decision',
+      topic: 'routing',
+      value: 'One route per screen.',
+      source: 'user_clarification',
+      approved: true,
+      evidence: ['screen:screen-login']
+    })
+    const dropped = remember(knowledge, {
+      category: 'decision',
+      topic: 'removed',
+      value: 'Gone',
+      source: 'user_clarification',
+      approved: true,
+      evidence: ['screen:missing']
+    })
+    input.project.revision = 4
+    const stale = await runPlanning({
+      input,
+      session: { ...createSession('file', 1), status: 'awaiting_approval' },
+      knowledge: dropped,
+      action: 'start'
+    })
+    assert.equal(stale.session.stale, true)
+    const replanned = await runPlanning({
+      input,
+      session: stale.session,
+      knowledge: dropped,
+      action: 'replan',
+      complete: async () => ({
+        ok: true,
+        body: {
+          summary: [{ text: 'Login collects an email and a password.', kind: 'fact', sources: ['screen:screen-login'] }],
+          decisions: [{ topic: 'routing', choice: 'One route per screen.', reasoning: 'Login uses /login.', alternatives: [], sources: ['screen:screen-login'] }]
+        }
+      })
+    })
+    assert.equal(replanned.knowledge.entries.some((entry) => entry.topic === 'routing'), true)
+    assert.equal(replanned.knowledge.entries.some((entry) => entry.topic === 'removed'), false)
+    assert.equal(replanned.session.specRevision, 4)
+  })
+})
+
+describe('plan panel', () => {
+  it('shows questions while clarification is open and review after validation', () => {
+    assert.equal(panelMode({ hasFolder: false, hasBlueprint: true, running: false, planned: false, status: null }), 'empty')
+    assert.equal(panelMode({
+      hasFolder: true,
+      hasBlueprint: true,
+      running: false,
+      planned: false,
+      status: { sessionStatus: 'awaiting_clarification', questions: [{}], stale: false, approved: false } as never
+    }), 'questions')
+    assert.equal(panelMode({
+      hasFolder: true,
+      hasBlueprint: true,
+      running: true,
+      planned: false,
+      status: { sessionStatus: 'analyzing_sources', questions: [], stale: false, approved: false } as never
+    }), 'running')
+  })
+})
+
+describe('codebase summary', () => {
+  it('reads the package name and detected framework without inventing folders', () => {
+    const summary = summarizeCodebase({
+      packageJson: JSON.stringify({ name: 'shop', dependencies: { react: '19.0.0' } }),
+      entries: ['src', 'src/components']
+    })
+    assert.match(summary, /shop/)
+    assert.match(summary, /React/)
+    assert.match(summary, /src\/components/)
+  })
+})

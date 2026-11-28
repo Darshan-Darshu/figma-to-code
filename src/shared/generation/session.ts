@@ -1,0 +1,124 @@
+import type { ClarificationAnswer, ClarificationQuestion, PlanningSession, PlanningStatus } from './types.js'
+
+const NEXT: Record<PlanningStatus, PlanningStatus[]> = {
+  initializing: ['analyzing_sources'],
+  analyzing_sources: ['building_project_model', 'failed'],
+  building_project_model: ['analyzing_gaps', 'failed'],
+  analyzing_gaps: ['awaiting_clarification', 'planning_architecture', 'failed'],
+  awaiting_clarification: ['updating_knowledge', 'failed'],
+  updating_knowledge: ['analyzing_gaps', 'failed'],
+  planning_architecture: ['generating_specifications', 'failed'],
+  generating_specifications: ['generating_documents', 'failed'],
+  generating_documents: ['generating_tasks', 'failed'],
+  generating_tasks: ['validating', 'failed'],
+  validating: ['needs_revision', 'awaiting_approval', 'failed'],
+  needs_revision: ['analyzing_gaps', 'failed'],
+  awaiting_approval: ['approved', 'needs_revision', 'analyzing_sources'],
+  approved: ['stale', 'analyzing_sources'],
+  failed: ['analyzing_sources', 'planning_architecture', 'generating_specifications'],
+  stale: ['analyzing_sources']
+}
+
+export function createSession(fileKey: string, specRevision: number): PlanningSession {
+  return {
+    schemaVersion: 1,
+    id: `session-${fileKey}`,
+    fileKey,
+    specRevision,
+    status: 'initializing',
+    completedStages: [],
+    projectModelVersion: 1,
+    artifactVersion: 0,
+    pendingQuestions: [],
+    answers: [],
+    approval: 'pending',
+    stale: false,
+    reviewNotes: [],
+    codebaseSummary: null,
+    enrichment: null,
+    usage: { prompt: 0, completion: 0 }
+  }
+}
+
+export function moveSession(session: PlanningSession, status: PlanningStatus): { session: PlanningSession } | { error: string } {
+  if (!NEXT[session.status].includes(status)) return { error: `Cannot move from ${session.status} to ${status}.` }
+  return { session: { ...session, status, failedStage: status === 'failed' ? session.failedStage : undefined } }
+}
+
+export function failSession(session: PlanningSession, stage: string, message: string): { session: PlanningSession } | { error: string } {
+  const moved = moveSession(session, 'failed')
+  if ('error' in moved) return moved
+  const attempts = (session.failedStage?.stage === stage ? session.failedStage.attempts : 0) + 1
+  return { session: { ...moved.session, failedStage: { stage, message, attempts } } }
+}
+
+export function rememberStage(session: PlanningSession, stage: string): PlanningSession {
+  if (session.completedStages.includes(stage)) return session
+  return { ...session, completedStages: [...session.completedStages, stage] }
+}
+
+export function recordAnswer(session: PlanningSession, answer: ClarificationAnswer): PlanningSession {
+  const answers = session.answers.filter((item) => item.questionId !== answer.questionId)
+  return { ...session, answers: [...answers, answer] }
+}
+
+export function replaceQuestions(session: PlanningSession, pendingQuestions: ClarificationQuestion[]): PlanningSession {
+  return { ...session, pendingQuestions }
+}
+
+export function sessionText(session: PlanningSession): string {
+  return `${JSON.stringify(session, null, 2)}\n`
+}
+
+export function readSession(value: unknown): PlanningSession | null {
+  if (!isRecord(value) || value.schemaVersion !== 1) return null
+  if (typeof value.id !== 'string' || typeof value.fileKey !== 'string' || typeof value.specRevision !== 'number') return null
+  if (!isStatus(value.status) || !Array.isArray(value.completedStages) || !Array.isArray(value.pendingQuestions) || !Array.isArray(value.answers)) return null
+  if (value.approval !== 'pending' && value.approval !== 'approved') return null
+  const created = createSession(value.fileKey, value.specRevision)
+  return {
+    ...created,
+    id: value.id,
+    status: value.status,
+    completedStages: value.completedStages.filter((item): item is string => typeof item === 'string'),
+    failedStage: readFailure(value.failedStage),
+    projectModelVersion: typeof value.projectModelVersion === 'number' ? value.projectModelVersion : 1,
+    artifactVersion: typeof value.artifactVersion === 'number' ? value.artifactVersion : 0,
+    pendingQuestions: value.pendingQuestions.filter(isQuestion),
+    answers: value.answers.filter(isAnswer),
+    approval: value.approval,
+    stale: value.stale === true,
+    reviewNotes: Array.isArray(value.reviewNotes) ? value.reviewNotes.filter((item): item is string => typeof item === 'string') : [],
+    codebaseSummary: typeof value.codebaseSummary === 'string' ? value.codebaseSummary : null,
+    enrichment: isRecord(value.enrichment) && value.enrichment.schemaVersion === 1 ? value.enrichment as unknown as PlanningSession['enrichment'] : null,
+    usage: readUsage(value.usage)
+  }
+}
+
+function readFailure(value: unknown): PlanningSession['failedStage'] {
+  if (!isRecord(value) || typeof value.stage !== 'string' || typeof value.message !== 'string' || typeof value.attempts !== 'number') return undefined
+  return { stage: value.stage, message: value.message, attempts: value.attempts }
+}
+
+function readUsage(value: unknown): PlanningSession['usage'] {
+  if (!isRecord(value) || typeof value.prompt !== 'number' || typeof value.completion !== 'number') return { prompt: 0, completion: 0 }
+  return { prompt: value.prompt, completion: value.completion }
+}
+
+function isQuestion(value: unknown): value is ClarificationQuestion {
+  if (!isRecord(value) || typeof value.id !== 'string' || typeof value.title !== 'string' || typeof value.why !== 'string') return false
+  if (value.type !== 'single' && value.type !== 'multiple' && value.type !== 'text' && value.type !== 'yesno' && value.type !== 'confirm') return false
+  return Array.isArray(value.gapIds) && Array.isArray(value.options)
+}
+
+function isAnswer(value: unknown): value is ClarificationAnswer {
+  return isRecord(value) && typeof value.questionId === 'string' && typeof value.value === 'string' && typeof value.notDecided === 'boolean' && Array.isArray(value.gapIds)
+}
+
+function isStatus(value: unknown): value is PlanningStatus {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(NEXT, value)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}

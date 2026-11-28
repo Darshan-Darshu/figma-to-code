@@ -262,6 +262,28 @@ export interface ProjectDocument {
   text: string
 }
 
+export interface PlanAssumption {
+  id: string
+  text: string
+}
+
+export interface PlanCriterion {
+  requirementId: string
+  criteria: string[]
+}
+
+export interface PlanLink {
+  requirementId: string
+  screenRequirementId: string
+}
+
+export interface PlanRecord {
+  framework: string | null
+  assumptions: PlanAssumption[]
+  extraCriteria: PlanCriterion[]
+  links: PlanLink[]
+}
+
 export interface AnnotationProject {
   schemaVersion: typeof ANNOTATION_SCHEMA_VERSION
   fileKey: string
@@ -277,6 +299,7 @@ export interface AnnotationProject {
   bindings: NodeBinding[]
   components: ComponentContract[]
   migrationWarnings: string[]
+  plan: PlanRecord
 }
 
 export interface Diagnostic {

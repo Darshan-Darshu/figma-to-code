@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { IntentInput, VisionInput } from '../../shared/agent.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { chooseVisionModel, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
+import { chooseVisionModel, completeGenerationTurn, matchAnnotationVision, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
 
 const brief =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -194,6 +194,22 @@ describe('notes and vision', () => {
       ''
     )
     assert.equal(chosen, 'qwen3-vl:8b-instruct')
+  })
+})
+
+describe('completeGenerationTurn', () => {
+  it('reads a tool call from the chat response and reports a down server', async () => {
+    const turn = await completeGenerationTurn([{ role: 'user', content: 'Generate the login form.' }], async (url) => {
+      assert.equal(String(url), 'http://127.0.0.1:11434/api/chat')
+      return jsonResponse({ message: { content: JSON.stringify({ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginForm.tsx', contents: 'form' } } }) } })
+    })
+    assert.equal(turn.tool?.name, 'edit_file')
+    assert.equal(turn.tool?.input.path, 'src/components/screens/LoginForm.tsx')
+    const down = await completeGenerationTurn([], async () => {
+      throw new Error('connect ECONNREFUSED')
+    })
+    assert.match(down.message ?? '', /not running/)
+    assert.equal(parseGenerationTurn({ message: 'verified' })?.tool, undefined)
   })
 })
 

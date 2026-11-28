@@ -2,6 +2,7 @@ import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, Recen
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
+import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
 
 declare global {
   interface Window {
@@ -18,6 +19,10 @@ declare global {
       parseAnnotationIntent(input: IntentInput): Promise<IntentResult>
       matchAnnotationVision(input: VisionInput): Promise<VisionResult>
       retrieveAnnotationDocuments(input: RetrieveInput): Promise<RetrieveResult>
+      prepareGeneration(input: GenerationRequest): Promise<GenerationResponse>
+      projectFolder(fileKey: string): Promise<{ projectDir: string | null }>
+      chooseProjectFolder(fileKey: string): Promise<{ ok: true; projectDir: string } | { ok: false; message: string }>
+      generationState(fileKey: string): Promise<{ emptyBuild: boolean; verified: string[] }>
       cancelImport(): Promise<void>
       onImportProgress(callback: (progress: ImportProgress) => void): void
       onRateLimit(callback: (message: string) => void): void

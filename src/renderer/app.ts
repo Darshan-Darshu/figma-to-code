@@ -64,6 +64,9 @@ const viewer = mountViewer(
     documentEmpty: required('#document-empty'),
     annotationEmpty: required('#annotation-empty'),
     agentLayer: required('#agent-layer'),
+    openEditor: required('#open-editor'),
+    selectProject: required('#select-project'),
+    projectFolder: required('#project-folder'),
     agentModal: required('#agent-modal'),
     inspectHost: required('#inspect-view')
   },
@@ -96,8 +99,8 @@ bindTabs(
   [required('#sidebar-design'), required('#sidebar-api'), required('#sidebar-rules'), required('#sidebar-documents')]
 )
 bindTabs(
-  [required('#inspector-tab-design'), required('#inspector-tab-inspect'), required('#inspector-tab-annotation')],
-  [required('#inspector-design'), required('#inspector-inspect'), required('#inspector-annotation')]
+  [required('#inspector-tab-design'), required('#inspector-tab-inspect'), required('#inspector-tab-annotation'), required('#inspector-tab-plan')],
+  [required('#inspector-design'), required('#inspector-inspect'), required('#inspector-annotation'), required('#inspector-plan')]
 )
 
 function bindTabs(tabs: HTMLButtonElement[], panes: HTMLElement[]): void {

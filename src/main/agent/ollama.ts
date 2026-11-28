@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, RetrievedPassage, VisionInput, VisionOfferInput, VisionResult } from '../../shared/agent.js'
+import type { ModelTurn, ToolCall } from '../../shared/generation/types.js'
 import { isIntentInput, isRetrieveInput, isVisionInput, notesForPrompt } from '../../shared/agent.js'
 import { parseVisionPicks } from '../../shared/annotation/agent/decide.js'
 import type { VisionOffer } from '../../shared/annotation/agent/ground.js'
@@ -57,6 +58,120 @@ const SYSTEM = [
   'Do not invent a screen, field, or API the brief and the notes did not name.',
   'Do not return node ids, form paths, server paths, request maps, rules, or bindings.'
 ].join(' ')
+
+const GENERATION_TOOLS = new Set<ToolCall['name']>(['search_spec', 'read_frame', 'read_operation', 'read_file', 'edit_file', 'shell'])
+
+export function parseGenerationTurn(value: unknown): ModelTurn | null {
+  if (!isRecord(value)) return null
+  if (isRecord(value.tool) && typeof value.tool.name === 'string' && GENERATION_TOOLS.has(value.tool.name as ToolCall['name'])) {
+    const input: Record<string, string> = {}
+    if (isRecord(value.tool.input)) {
+      for (const [key, entry] of Object.entries(value.tool.input)) {
+        if (typeof entry === 'string') input[key] = entry
+      }
+    }
+    return { tool: { name: value.tool.name as ToolCall['name'], input } }
+  }
+  if (typeof value.message === 'string') return { message: value.message }
+  return null
+}
+
+export async function completeJson(
+  messages: { role: string; content: string }[],
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: true; body: unknown; usage?: { prompt: number; completion: number } } | { ok: false; message: string }> {
+  const first = await jsonTurn(messages, fetchImpl)
+  if (first.ok || !first.retry) return first.ok ? first : { ok: false, message: first.message }
+  const second = await jsonTurn([...messages, { role: 'user', content: `The previous response was rejected: ${first.message}` }], fetchImpl)
+  return second.ok ? second : { ok: false, message: second.message }
+}
+
+async function jsonTurn(
+  messages: { role: string; content: string }[],
+  fetchImpl: typeof fetch
+): Promise<{ ok: true; body: unknown; usage?: { prompt: number; completion: number } } | { ok: false; message: string; retry: boolean }> {
+  const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
+  let response: Response
+  try {
+    response = await fetchImpl(ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, stream: false, format: 'json', messages }),
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    })
+  } catch (error) {
+    return { ok: false, message: failureMessage(error), retry: false }
+  }
+  if (!response.ok) return { ok: false, message: await httpMessage(response), retry: false }
+  const payload = await response.json().catch(() => null)
+  const content = readContent(payload)
+  if (!content) return { ok: false, message: 'Ollama did not return a plan.', retry: true }
+  try {
+    return { ok: true, body: JSON.parse(stripFences(content)), usage: readUsage(payload) }
+  } catch {
+    return { ok: false, message: 'The plan draft could not be read.', retry: true }
+  }
+}
+
+function readUsage(payload: unknown): { prompt: number; completion: number } | undefined {
+  if (!isRecord(payload)) return undefined
+  const prompt = typeof payload.prompt_eval_count === 'number' ? payload.prompt_eval_count : 0
+  const completion = typeof payload.eval_count === 'number' ? payload.eval_count : 0
+  if (prompt === 0 && completion === 0) return undefined
+  return { prompt, completion }
+}
+
+export async function completePlanDraft(
+  messages: { role: string; content: string }[],
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: true; body: unknown } | { ok: false; message: string }> {
+  const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
+  let response: Response
+  try {
+    response = await fetchImpl(ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, stream: false, format: 'json', messages }),
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    })
+  } catch (error) {
+    return { ok: false, message: failureMessage(error) }
+  }
+  if (!response.ok) return { ok: false, message: await httpMessage(response) }
+  const content = readContent(await response.json().catch(() => null))
+  if (!content) return { ok: false, message: 'Ollama did not return a plan.' }
+  try {
+    return { ok: true, body: JSON.parse(stripFences(content)) }
+  } catch {
+    return { ok: false, message: 'The plan draft could not be read.' }
+  }
+}
+
+export async function completeGenerationTurn(
+  messages: { role: string; content: string }[],
+  fetchImpl: typeof fetch = fetch
+): Promise<ModelTurn> {
+  const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
+  let response: Response
+  try {
+    response = await fetchImpl(ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, stream: false, format: 'json', messages }),
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    })
+  } catch (error) {
+    return { message: failureMessage(error) }
+  }
+  if (!response.ok) return { message: await httpMessage(response) }
+  const content = readContent(await response.json().catch(() => null))
+  if (!content) return { message: 'Ollama did not return a generation tool call.' }
+  try {
+    return parseGenerationTurn(JSON.parse(stripFences(content))) ?? { message: 'Ollama did not return a generation tool call.' }
+  } catch {
+    return { message: 'Ollama did not return a generation tool call.' }
+  }
+}
 
 export async function parseAnnotationIntent(input: unknown, fetchImpl: typeof fetch = fetch): Promise<IntentResult> {
   if (!isIntentInput(input)) return { ok: false, message: 'Enter a screen name, a brief, and the APIs to use.' }

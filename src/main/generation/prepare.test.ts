@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import type { ChildProcess } from 'node:child_process'
+import { loginGenerationInput } from '../../shared/generation/login-fixture.ts'
+import { editorMissingMessage, launchEditor, resolveEditor } from './launch.ts'
+import { prepareGeneration } from './prepare.ts'
+import { saveProjectFolder } from './project-folder.ts'
+
+describe('prepareGeneration', () => {
+  it('opens the editor from the current design before the plan is approved', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-prepare-'))
+    const input = loginGenerationInput()
+    const request = { action: 'open' as const, project: input.project, design: input.design ?? null, edits: null, knownIds: [...(input.knownIds ?? [])] }
+    const editor = path.join(root, 'code.sh')
+    const project = await mkdtemp(path.join(root, 'project-'))
+    assert.equal((await saveProjectFolder(root, input.project.fileKey, project)).ok, true)
+    let spawned: string[] = []
+    const opened = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      request,
+      env: { FIGMA_CODE_EDITOR: editor },
+      exists: (file) => file === editor || file === root,
+      spawnProcess: (command, args, options) => {
+        spawned = [command, ...args, options.env?.FIGMA_BLUEPRINT ?? '']
+        return { unref() {} } as ChildProcess
+      }
+    })
+    assert.equal(opened.ok, true)
+    if (!opened.ok) return
+    const snapshot = JSON.parse(await readFile(path.join(opened.blueprintDir, 'source', 'compile-input.json'), 'utf8')) as { project: { fileKey: string } }
+    assert.equal(snapshot.project.fileKey, input.project.fileKey)
+    assert.equal(spawned[0], editor)
+    assert.equal(spawned.includes('--extensionDevelopmentPath'), true)
+    assert.equal(spawned.includes(root), true)
+    assert.equal(spawned.includes('--disable-extension=GitHub.copilot-chat'), true)
+    assert.equal(spawned.includes(project), true)
+    assert.equal(spawned.at(-1), opened.blueprintDir)
+
+    input.project.plan.framework = 'react'
+    const approved = await prepareGeneration({ root, projectRoot: root, extensionPath: root, request: { ...request, action: 'approve', project: input.project } })
+    assert.equal(approved.ok, true)
+    const kept = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      request: { ...request, project: input.project },
+      env: { FIGMA_CODE_EDITOR: editor },
+      exists: (file) => file === editor || file === root,
+      spawnProcess: () => ({ unref() {} }) as ChildProcess
+    })
+    assert.equal(kept.ok, true)
+    if (!kept.ok) return
+    const keptConfig = JSON.parse(await readFile(path.join(kept.blueprintDir, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
+    assert.equal(keptConfig.status, 'approved')
+
+    input.project.revision += 1
+    const redrafted = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      request: { ...request, project: input.project },
+      env: { FIGMA_CODE_EDITOR: editor },
+      exists: (file) => file === editor || file === root,
+      spawnProcess: () => ({ unref() {} }) as ChildProcess
+    })
+    assert.equal(redrafted.ok, true)
+    if (!redrafted.ok) return
+    const draftConfig = JSON.parse(await readFile(path.join(redrafted.blueprintDir, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
+    assert.equal(draftConfig.status, 'draft')
+  })
+})
+
+describe('launchEditor', () => {
+  it('opens the built Code-OSS app instead of the script that needs a newer Node', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-launch-'))
+    const binary = path.join(root, '.build', 'electron', 'Code - OSS.app', 'Contents', 'MacOS', 'Code - OSS')
+    await mkdir(path.dirname(binary), { recursive: true })
+    await writeFile(binary, '')
+    const script = path.join(root, 'scripts', 'code.sh')
+    await mkdir(path.dirname(script), { recursive: true })
+    await writeFile(script, '')
+    const target = path.join(root, 'app')
+    const project = path.join(root, 'project')
+    await mkdir(project)
+    let spawned: { command: string; args: string[]; cwd?: string } | null = null
+    launchEditor({
+      editor: script,
+      extensionPath: path.join(root, 'editor-extension'),
+      targetDir: target,
+      projectDir: project,
+      blueprintDir: path.join(root, 'blueprint'),
+      spawnProcess: (command, args, options) => {
+        spawned = { command, args, cwd: options.cwd }
+        return { unref() {} } as ChildProcess
+      }
+    })
+    assert.equal(spawned?.command, binary)
+    assert.equal(spawned?.cwd, root)
+    assert.equal(spawned?.args[0], '.')
+    assert.equal(spawned?.args.includes(target), false)
+    assert.equal(spawned?.args.at(-1), project)
+    assert.equal(spawned?.args.includes('--disable-extension=GitHub.copilot-chat'), true)
+  })
+})
+
+describe('resolveEditor', () => {
+  it('uses the sibling Code-OSS script when the env path is absent', () => {
+    const root = '/projects/electron-project'
+    const seen: string[] = []
+    const resolved = resolveEditor(root, {}, (file) => {
+      seen.push(file)
+      return file.endsWith(`${path.sep}vscode${path.sep}scripts${path.sep}code.sh`)
+    })
+    assert.equal(resolved, path.resolve(root, '../vscode/scripts/code.sh'))
+    assert.match(editorMissingMessage(root), /vscode/)
+  })
+})

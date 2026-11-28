@@ -1,0 +1,254 @@
+const { renderPlan } = require('./plan-view')
+
+const STAGES = [
+  ['figma', 'Figma'],
+  ['annotations', 'Annotations'],
+  ['api', 'APIs'],
+  ['requirements', 'Requirements'],
+  ['gaps', 'Gaps'],
+  ['architecture', 'Architecture'],
+  ['documents', 'Documents'],
+  ['tasks', 'Tasks'],
+  ['validation', 'Validation']
+]
+
+function createPlanPanel(host) {
+  return new PlanPanel(host)
+}
+
+class PlanPanel {
+  constructor(host) {
+    this.host = host
+    this.selected = 'PROJECT_SPEC.md'
+    this.openQuestion = ''
+    this.inventoryOpen = false
+    this.constraintOpen = false
+    this.assumptionsOpen = false
+    this.running = false
+    this.stages = null
+    this.status = null
+    this.error = ''
+  }
+
+  resolveWebviewView(webviewView) {
+    this.view = webviewView
+    webviewView.webview.options = { enableScripts: true }
+    webviewView.webview.onDidReceiveMessage((message) => this.onMessage(message))
+    this.render()
+  }
+
+  onMessage(message) {
+    if (!message?.command) return
+    if (message.command === 'select-folder') {
+      void this.host.chooseProjectFolder()
+      return
+    }
+    if (message.command === 'toggle-inventory') {
+      this.inventoryOpen = !this.inventoryOpen
+      this.render()
+      return
+    }
+    if (message.command === 'toggle-constraint') {
+      this.constraintOpen = !this.constraintOpen
+      this.render()
+      return
+    }
+    if (message.command === 'restore-view') {
+      const openQuestion = typeof message.openQuestion === 'string' ? message.openQuestion : this.openQuestion
+      const selected = typeof message.selected === 'string' && message.selected ? message.selected : this.selected
+      if (openQuestion === this.openQuestion && selected === this.selected) return
+      this.openQuestion = openQuestion
+      this.selected = selected
+      this.render()
+      return
+    }
+    if (message.command === 'open-question') {
+      this.openQuestion = typeof message.question === 'string' ? message.question : ''
+      this.render()
+      return
+    }
+    if (message.command === 'open-doc') {
+      if (typeof message.file === 'string' && message.file.startsWith('docs/')) this.selected = message.file.slice('docs/'.length)
+      this.host.openDoc(message.file, Number(message.line) || 0)
+      this.render()
+      return
+    }
+    const folder = this.host.workspaceFolder()
+    if (!folder) return
+    if (message.command === 'scaffold') return this.host.runScaffold()
+    if (message.command === 'generate') return this.host.runGenerate()
+    if (message.command === 'undo-plan') {
+      this.host.undoPlan(folder)
+      this.render()
+      return
+    }
+    const blueprint = this.host.blueprintDir()
+    if (!blueprint) return
+    const args = ['--blueprint', blueprint]
+    if (message.command === 'update') return this.finish(this.host.runPlan(['update', ...args, ...this.host.updateArgs(message)]), 'The plan could not be updated.')
+    if (message.command === 'constraint') {
+      const value = String(message.value || '').trim()
+      if (!value) return
+      const result = this.host.runPlan(['update', ...args, '--kind', 'assumption', '--value', value])
+      if (result.code === 0) this.constraintOpen = false
+      return this.finish(result, 'The plan could not be updated.')
+    }
+    if (message.command === 'answer') {
+      const answerArgs = ['answer', ...args, '--question', String(message.question || '')]
+      if (message.notDecided) answerArgs.push('--not-decided')
+      else answerArgs.push('--value', String(message.value || ''))
+      return this.finish(this.host.runPlan(answerArgs), 'The answer could not be saved.')
+    }
+    if (message.command === 'accept-decision') {
+      return this.finish(this.host.runPlan([
+        'accept-decision',
+        ...args,
+        '--topic',
+        String(message.topic || ''),
+        '--value',
+        String(message.value || ''),
+        '--sources',
+        String(message.sources || '')
+      ]), 'The decision could not be saved.')
+    }
+    if (message.command === 'approve') {
+      if (!this.host.planWritten(folder)) {
+        this.host.vscode.window.showErrorMessage('Plan with the agent before approving the plan.')
+        this.render()
+        return
+      }
+      return this.finish(this.host.runPlan(['approve', ...args]), 'The plan could not be approved.')
+    }
+    if (message.command === 'plan' || message.command === 'continue' || message.command === 'retry' || message.command === 'replan') {
+      void this.runAgent(message, args, folder)
+    }
+  }
+
+  finish(result, fallback) {
+    if (result.code !== 0) this.host.vscode.window.showErrorMessage(result.stderr.trim() || fallback)
+    this.render()
+  }
+
+  async runAgent(message, args, folder) {
+    if (this.running) return
+    if (message.command === 'continue' && message.question && String(message.value || '').trim()) {
+      const saved = this.host.runPlan(['answer', ...args, '--question', String(message.question), '--value', String(message.value || '')])
+      if (saved.code !== 0) return this.finish(saved, 'The answer could not be saved.')
+    }
+    const flag = message.command === 'continue' ? '--continue' : message.command === 'retry' ? '--retry' : message.command === 'replan' ? '--replan' : ''
+    const planArgs = ['plan', ...args, '--target', folder]
+    if (flag) planArgs.push(flag)
+    this.running = true
+    this.stages = STAGES.map(([id, label]) => ({ id, label, state: 'waiting', detail: '' }))
+    this.error = ''
+    this.render()
+    const result = await this.host.runPlanLive(planArgs, (line) => this.onPlanLine(line))
+    this.running = false
+    if (result.code !== 0) {
+      this.error = result.stderr.trim()
+      this.host.vscode.window.showErrorMessage(this.error || 'The plan could not be written.')
+    }
+    this.render()
+  }
+
+  onPlanLine(line) {
+    let event
+    try {
+      event = JSON.parse(line)
+    } catch {
+      return
+    }
+    if (event.event !== 'stage' || !Array.isArray(this.stages)) {
+      if (event && event.sessionStatus) this.status = event
+      return
+    }
+    const failed = event.status === 'failed' || event.status === 'needs_revision'
+    let seen = false
+    this.stages = this.stages.map((stage) => {
+      if (stage.id === event.stage) {
+        seen = true
+        return { ...stage, state: failed ? 'failed' : 'active', detail: event.detail || '' }
+      }
+      if (!seen && stage.state !== 'failed') return { ...stage, state: 'done' }
+      return stage
+    })
+    this.render()
+  }
+
+  render() {
+    if (!this.view) return
+    const folder = this.host.workspaceFolder()
+    const blueprint = folder ? this.host.blueprintDir() : null
+    if (folder && blueprint && !this.host.fs.existsSync(this.host.path.join(folder, 'context', 'figma.md'))) {
+      this.host.runPlan(['context', '--blueprint', blueprint, '--target', folder])
+    }
+    let error = this.error
+    if (!folder || !blueprint) this.status = null
+    else if (!this.running) {
+      const result = this.host.runPlan(['status', '--blueprint', blueprint])
+      if (result.status) {
+        this.status = result.status
+        if (this.status.sessionStatus === 'failed' || this.status.sessionStatus === 'needs_revision') {
+          this.error = ''
+          error = ''
+        }
+      } else {
+        this.status = null
+        error = result.stderr.trim() || error || 'Open this project from the Figma app.'
+      }
+    }
+    const docs = folder ? this.host.docFiles(folder) : []
+    const selected = docs.includes(this.selected) ? this.selected : (docs[0] || 'PROJECT_SPEC.md')
+    this.selected = selected
+    this.view.webview.html = renderPlan({
+      hasFolder: Boolean(folder),
+      status: this.status,
+      running: this.running,
+      planned: folder ? this.host.planWritten(folder) : false,
+      stages: this.running ? this.stages : null,
+      error,
+      selected,
+      openQuestion: this.openQuestion,
+      inventoryOpen: this.inventoryOpen,
+      constraintOpen: this.constraintOpen,
+      assumptionsOpen: this.assumptionsOpen,
+      context: folder ? contextFiles(folder, this.host) : [],
+      docFiles: docs,
+      outline: folder ? outlineOf(folder, selected, this.host) : [],
+      emptyBuild: folder ? emptyBuild(folder, this.host) : false,
+      codebaseSummary: this.status?.codebaseSummary || ''
+    })
+  }
+}
+
+function contextFiles(folder, host) {
+  const names = [
+    ['figma.md', 'Figma'],
+    ['annotations.md', 'Annotations'],
+    ['api.md', 'API'],
+    ['business-rules.md', 'Rules'],
+    ['documents.md', 'Documents']
+  ]
+  return names
+    .filter(([name]) => host.fs.existsSync(host.path.join(folder, 'context', name)))
+    .map(([name, label]) => ({ file: `context/${name}`, label }))
+}
+
+function outlineOf(folder, relative, host) {
+  const file = host.path.join(folder, 'docs', relative)
+  if (!relative || relative.split(/[\\/]/).includes('..') || !host.fs.existsSync(file)) return []
+  return host.fs.readFileSync(file, 'utf8').split('\n').flatMap((line, index) => {
+    const match = /^(#{1,3})\s+(.+)$/.exec(line)
+    return match ? [{ level: match[1].length, text: match[2].trim(), line: index + 1 }] : []
+  })
+}
+
+function emptyBuild(folder, host) {
+  try {
+    return JSON.parse(host.fs.readFileSync(host.path.join(folder, 'generation-state.json'), 'utf8')).emptyBuild === true
+  } catch {
+    return false
+  }
+}
+
+module.exports = { createPlanPanel }

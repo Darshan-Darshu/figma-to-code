@@ -76,6 +76,9 @@ export interface ViewerElements {
   agentLayer: HTMLButtonElement
   agentModal: HTMLElement
   inspectHost: HTMLElement
+  openEditor: HTMLButtonElement
+  selectProject: HTMLButtonElement
+  projectFolder: HTMLElement
 }
 
 export interface ViewerHost {
@@ -774,7 +777,10 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       documentPane: elements.documentPane,
       documentEmpty: elements.documentEmpty,
       annotationEmpty: elements.annotationEmpty,
-      agentLayer: elements.agentLayer
+      agentLayer: elements.agentLayer,
+      openEditor: elements.openEditor,
+      selectProject: elements.selectProject,
+      projectFolder: elements.projectFolder
     },
     {
       saveSpec: host.saveSpec,
@@ -796,6 +802,18 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       openAgentAnnotation() {
         if (!pageId || !selectedId) return
         agent.open({ mode: 'selection', pageId, nodeId: selectedId })
+      },
+      async prepareGeneration(action) {
+        const ids = new Set<string>(file ? Object.keys(file.nodes) : [])
+        for (const id of Object.keys(history.present.nodes)) ids.add(id)
+        const result = await window.api.prepareGeneration({
+          action,
+          project: annotations.project(),
+          design: file,
+          edits: history.present,
+          knownIds: [...ids]
+        })
+        host.setStatus(result.message)
       }
     }
   )

@@ -1,0 +1,98 @@
+import { createId, loadProject, updateScreen } from '../annotation/index.js'
+import type { AnnotationProject } from '../annotation/types.js'
+import type { DesignFile } from '../design.js'
+import type { EditDocument } from '../edit.js'
+import { blueprintFiles, compileBlueprint, type Blueprint } from './blueprint.js'
+import type { CompileInput, GenerationConfig } from './types.js'
+
+export interface CompileSnapshot {
+  project: unknown
+  design: unknown
+  edits: unknown
+  knownIds: string[]
+}
+
+export type PlanUpdate =
+  | { kind: 'framework'; value: string }
+  | { kind: 'route'; screenId: string; value: string }
+  | { kind: 'assumption'; value: string }
+  | { kind: 'remove-assumption'; value: string }
+  | { kind: 'criterion'; requirementId: string; value: string }
+  | { kind: 'link'; requirementId: string; screenRequirementId: string }
+
+export function snapshotText(input: CompileInput): string {
+  return `${JSON.stringify({
+    project: input.project,
+    design: input.design ?? null,
+    edits: input.edits ?? null,
+    knownIds: [...(input.knownIds ?? [])]
+  }, null, 2)}\n`
+}
+
+export function readSnapshot(value: unknown): CompileInput | null {
+  if (!isRecord(value)) return null
+  const fileKey = isRecord(value.project) && typeof value.project.fileKey === 'string' ? value.project.fileKey : ''
+  if (!fileKey) return null
+  const loaded = loadProject(value.project, fileKey)
+  if (loaded.corrupt) return null
+  return {
+    project: loaded.project,
+    design: asDesign(value.design),
+    edits: asEdits(value.edits),
+    knownIds: new Set(Array.isArray(value.knownIds) ? value.knownIds.filter((item): item is string => typeof item === 'string') : [])
+  }
+}
+
+export function planFiles(input: CompileInput, status: GenerationConfig['status']): { bundle: Blueprint; files: Record<string, string> } {
+  const bundle = compileBlueprint(input, status)
+  return { bundle, files: { ...blueprintFiles(bundle), 'source/compile-input.json': snapshotText(input) } }
+}
+
+export function applyPlanUpdate(project: AnnotationProject, update: PlanUpdate): { project: AnnotationProject } | { error: string } {
+  if (update.kind === 'framework') {
+    const framework = update.value.trim()
+    return { project: { ...project, plan: { ...project.plan, framework: framework || null } } }
+  }
+  if (update.kind === 'route') {
+    const screen = project.screens.find((item) => item.id === update.screenId)
+    if (!screen) return { error: 'That screen is not in the plan.' }
+    if (!update.value.trim()) return { error: 'Enter a route.' }
+    return { project: updateScreen(project, { ...screen, route: update.value.trim() }) }
+  }
+  if (update.kind === 'assumption') {
+    const text = update.value.trim()
+    if (!text) return { error: 'Enter an assumption.' }
+    return { project: { ...project, plan: { ...project.plan, assumptions: [...project.plan.assumptions, { id: createId('assume'), text }] } } }
+  }
+  if (update.kind === 'remove-assumption') {
+    return { project: { ...project, plan: { ...project.plan, assumptions: project.plan.assumptions.filter((item) => item.id !== update.value) } } }
+  }
+  if (update.kind === 'criterion') {
+    const text = update.value.trim()
+    if (!update.requirementId || !text) return { error: 'Choose a requirement and enter a criterion.' }
+    const current = project.plan.extraCriteria.find((item) => item.requirementId === update.requirementId)
+    const extraCriteria = current
+      ? project.plan.extraCriteria.map((item) => item.requirementId === update.requirementId ? { ...item, criteria: [...item.criteria, text] } : item)
+      : [...project.plan.extraCriteria, { requirementId: update.requirementId, criteria: [text] }]
+    return { project: { ...project, plan: { ...project.plan, extraCriteria } } }
+  }
+  if (project.plan.links.some((link) => link.requirementId === update.requirementId && link.screenRequirementId === update.screenRequirementId)) {
+    return { project }
+  }
+  if (!update.requirementId || !update.screenRequirementId) return { error: 'Choose both requirements.' }
+  return { project: { ...project, plan: { ...project.plan, links: [...project.plan.links, { requirementId: update.requirementId, screenRequirementId: update.screenRequirementId }] } } }
+}
+
+function asDesign(value: unknown): DesignFile | null {
+  if (!isRecord(value) || typeof value.fileKey !== 'string' || !isRecord(value.nodes)) return null
+  return value as unknown as DesignFile
+}
+
+function asEdits(value: unknown): EditDocument | null {
+  if (!isRecord(value) || typeof value.fileKey !== 'string') return null
+  return value as unknown as EditDocument
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null
+}

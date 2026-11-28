@@ -4,7 +4,6 @@ import {
   annotatedNodeIds,
   bindingFor,
   clearBinding,
-  compileGenerationIr,
   createId,
   deleteOperation,
   detachedBindings,
@@ -14,17 +13,14 @@ import {
   removeRule,
   removeDocument,
   removeScreen,
-  removeStore,
   schemaFieldPaths,
   valueFieldPaths,
-  projectDiagnostics,
   rulesForBinding,
   updateOperation,
   updateScreen,
   upsertBinding,
   upsertDocument,
   upsertRule,
-  upsertStore,
   type ActionStep,
   type AnnotationProject,
   type CatalogOperation,
@@ -62,6 +58,9 @@ export interface AnnotationElements {
   documentEmpty: HTMLElement
   annotationEmpty: HTMLElement
   agentLayer: HTMLButtonElement
+  openEditor: HTMLButtonElement
+  selectProject: HTMLButtonElement
+  projectFolder: HTMLElement
 }
 
 export interface AnnotationHost {
@@ -75,6 +74,7 @@ export interface AnnotationHost {
   onSelectNode?(id: string): void
   highlightNode?(id: string): void
   openAgentAnnotation(): void
+  prepareGeneration?(action: 'write' | 'approve' | 'open'): Promise<void>
 }
 
 export interface Annotations {
@@ -85,7 +85,7 @@ export interface Annotations {
   setAgentBusy(busy: boolean): void
 }
 
-type Panel = 'binding' | 'pages' | 'stores' | 'readiness'
+type Panel = 'binding' | 'pages'
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
 const EVENTS: NodeEvent[] = ['click', 'change', 'submit', 'select']
 const PIECES = ['mapping', 'validation', 'action', 'route', 'screen', 'repeat', 'custom'] as const
@@ -164,6 +164,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   document.querySelector('#import-postman')?.addEventListener('click', () => postmanInput.click())
   openApiInput.addEventListener('change', () => void importFile(openApiInput, 'openapi'))
   postmanInput.addEventListener('change', () => void importFile(postmanInput, 'postman'))
+  elements.selectProject.addEventListener('click', () => void chooseProjectFolder())
+  elements.openEditor.addEventListener('click', () => void openEditor())
   elements.behaviorForm.addEventListener('submit', (event) => event.preventDefault())
   elements.apiPane.addEventListener('submit', (event) => event.preventDefault())
   elements.apiPane.addEventListener('change', () => {
@@ -217,6 +219,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     host.openAgentAnnotation()
   })
 
+  paint()
+
   return { setSpec, focusNode, annotatedIds, project, setAgentBusy }
 
   function project(): AnnotationProject {
@@ -239,6 +243,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
     if (spec.migrationWarnings.length > 0) host.setStatus(spec.migrationWarnings[0] ?? '')
     paint()
+    void showProjectFolder()
   }
 
   function focusNode(id: string | null): void {
@@ -270,6 +275,39 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     return annotatedNodeIds(spec, host.knownIds())
   }
 
+  async function showProjectFolder(): Promise<void> {
+    const fileKey = spec.fileKey
+    if (!fileKey) {
+      elements.projectFolder.textContent = 'No project folder selected.'
+      return
+    }
+    const result = await window.api.projectFolder(fileKey)
+    if (spec.fileKey !== fileKey) return
+    elements.projectFolder.textContent = result.projectDir || 'No project folder selected.'
+  }
+
+  async function chooseProjectFolder(): Promise<string | null> {
+    if (!spec.fileKey) return null
+    const result = await window.api.chooseProjectFolder(spec.fileKey)
+    if (!result.ok) {
+      if (result.message !== 'No project folder was selected.') host.setStatus(result.message)
+      return null
+    }
+    elements.projectFolder.textContent = result.projectDir
+    host.setStatus('Selected the project folder.')
+    return result.projectDir
+  }
+
+  async function openEditor(): Promise<void> {
+    if (!spec.fileKey) return
+    const current = await window.api.projectFolder(spec.fileKey)
+    if (!current.projectDir) {
+      const picked = await chooseProjectFolder()
+      if (!picked) return
+    }
+    await host.prepareGeneration?.('open')
+  }
+
   function paint(): void {
     const open = spec.fileKey !== ''
     const showingNode = nodeId !== null
@@ -285,6 +323,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     elements.annotationEmpty.hidden = open
     elements.agentLayer.hidden = !showingNode
     elements.agentLayer.disabled = agentBusy
+    elements.openEditor.disabled = !open
+    elements.selectProject.disabled = !open
     renderOperations()
     renderRules()
     renderDocuments()
@@ -540,8 +580,6 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     form.append(panelTabs())
     if (panel === 'binding') form.append(bindingPanel())
     if (panel === 'pages') form.append(pagesPanel())
-    if (panel === 'stores') form.append(storesPanel())
-    if (panel === 'readiness') form.append(readinessPanel())
     form.append(statusLine())
     applying = false
   }
@@ -549,8 +587,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   function panelTabs(): HTMLElement {
     const row = document.createElement('div')
     row.className = 'anno-tabs'
-    const labels: Record<Panel, string> = { binding: 'Layer', pages: 'Screens', stores: 'State', readiness: 'Check' }
-    for (const item of ['binding', 'pages', 'stores', 'readiness'] as const) {
+    const labels: Record<Panel, string> = { binding: 'Layer', pages: 'Screens' }
+    for (const item of ['binding', 'pages'] as const) {
       const tab = document.createElement('button')
       tab.type = 'button'
       tab.className = 'anno-tab'
@@ -1088,60 +1126,13 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
     if (outcome === 'setState') {
       const targets = stateTargets()
-      if (targets.length === 0) block.append(note('Add a state value on the State tab before this layer can set one.'))
+      if (targets.length === 0) block.append(note('This layer has no shared value to set.'))
       else {
         const current = step?.type === 'setState' ? step.target : targets[0]?.value ?? ''
         block.append(field('Value', select('state-target', targets.map((item) => item.value), current, false, Object.fromEntries(targets.map((item) => [item.value, item.label])))))
         block.append(field('Becomes', textInput('state-value', step?.type === 'setState' ? step.value : '', false, 'true')))
       }
     }
-  }
-
-  function storesPanel(): HTMLElement {
-    const block = section('Shared state')
-    block.append(note('Name a value that every screen can read, such as cart or signed-in user.'))
-    block.append(field('Store', textInput('store-name', '')))
-    block.append(button('add-store', 'Add store'))
-    for (const store of spec.stores) {
-      const card = document.createElement('div')
-      card.className = 'anno-card'
-      card.dataset.store = store.id
-      card.append(note(store.name))
-      card.append(field('State value', textInput('state-value', '', false, 'userId')))
-      card.append(button('add-state-value', 'Add value'))
-      for (const stateField of store.fields) {
-  const row = document.createElement('div')
-        row.className = 'choice-row'
-        const label = document.createElement('span')
-        label.textContent = stateField.name
-        const remove = button('remove-state-value', 'Remove', 'danger-button')
-        remove.dataset.storeId = store.id
-        remove.dataset.fieldName = stateField.name
-        row.append(label, remove)
-        card.append(row)
-      }
-      const removeStoreButton = button('remove-store', 'Remove store', 'danger-button')
-      removeStoreButton.dataset.storeId = store.id
-      card.append(removeStoreButton)
-      block.append(card)
-    }
-    return block
-  }
-
-  function readinessPanel(): HTMLElement {
-    const block = section('Generation readiness')
-    const diagnostics = projectDiagnostics(spec, host.knownIds(), parentIndex())
-    if (diagnostics.length === 0) block.append(note('No blocking gaps. Screens can be compiled for generation.'))
-    const list = document.createElement('ul')
-    list.className = 'anno-list'
-    for (const diagnostic of diagnostics) {
-      const item = document.createElement('li')
-      item.textContent = `${diagnostic.severity}: ${diagnostic.message}${diagnostic.fix ? ` ${diagnostic.fix}` : ''}`
-      list.append(item)
-    }
-    block.append(list)
-    block.append(button('copy-ir', 'Copy generation context'))
-    return block
   }
 
   function onApiClick(event: Event): void {
@@ -1172,7 +1163,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       paint()
       return
     }
-    if (panelName === 'binding' || panelName === 'pages' || panelName === 'stores' || panelName === 'readiness') {
+    if (panelName === 'binding' || panelName === 'pages') {
       panel = panelName
       paint()
       return
@@ -1264,38 +1255,6 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       paint()
       return
     }
-    if (action === 'add-store') {
-      const name = valueOf(elements.behaviorForm, 'store-name')
-      if (!name) return
-      spec = upsertStore(spec, { id: createId('store'), name, fields: [] })
-      void persist(elements.behaviorForm)
-      paint()
-      return
-    }
-    if (action === 'add-state-value') {
-      const card = target.closest<HTMLElement>('[data-store]')
-      const store = spec.stores.find((item) => item.id === card?.dataset.store)
-      const name = card ? valueOf(card, 'state-value') : ''
-      if (!store || !name || store.fields.some((item) => item.name === name)) return
-      spec = upsertStore(spec, { ...store, fields: [...store.fields, { name, type: 'string' }] })
-      void persist(elements.behaviorForm)
-      paint()
-      return
-    }
-    if (action === 'remove-state-value' && target.dataset.storeId && target.dataset.fieldName) {
-      const store = spec.stores.find((item) => item.id === target.dataset.storeId)
-      if (!store) return
-      spec = upsertStore(spec, { ...store, fields: store.fields.filter((item) => item.name !== target.dataset.fieldName) })
-      void persist(elements.behaviorForm)
-      paint()
-      return
-    }
-    if (action === 'remove-store' && target.dataset.storeId) {
-      spec = removeStore(spec, target.dataset.storeId)
-      void persist(elements.behaviorForm)
-      paint()
-    }
-    if (action === 'copy-ir') void copyIr()
   }
 
   function commitOperation(): void {
@@ -1533,17 +1492,6 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
   }
 
-  async function copyIr(): Promise<void> {
-    const ir = compileGenerationIr({ project: spec, design: host.file(), edits: host.edits(), knownIds: host.knownIds() })
-    const ready = ir.screens.filter((screen) => screen.ready).length
-    try {
-      await navigator.clipboard.writeText(JSON.stringify(ir, null, 2))
-      host.setStatus(`${ready} of ${ir.screens.length} screens are ready. Generation context copied.`)
-    } catch {
-      host.setStatus(`${ready} of ${ir.screens.length} screens are ready.`)
-    }
-  }
-
   async function persist(form: HTMLFormElement): Promise<void> {
     const current = ++ticket
     const saved = await host.saveSpec(spec)
@@ -1574,11 +1522,6 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     let index = 2
     while (names.has(`Screen ${index}`)) index += 1
     return `Screen ${index}`
-  }
-
-  function parentIndex(): Map<string, string | null> {
-    const file = host.file()
-    return new Map(Object.values(file?.nodes ?? {}).map((node) => [node.id, node.parentId]))
   }
 
   function stateTargets(): { value: string; label: string }[] {

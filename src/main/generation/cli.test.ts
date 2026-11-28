@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import { blueprintFiles, compileBlueprint } from '../../shared/generation/blueprint.ts'
+import { planFiles } from '../../shared/generation/snapshot.ts'
+import { loginGenerationInput } from '../../shared/generation/login-fixture.ts'
+import { writeFile, mkdir } from 'node:fs/promises'
+import { runCli } from './cli.ts'
+
+function groundedEnrichment() {
+  return {
+    summary: [{ text: 'Login collects an email and a password.', kind: 'fact', sources: ['screen:screen-login'] }],
+    objectives: [],
+    journeys: [],
+    nonFunctional: [{ text: 'The login form can be completed from the keyboard.', kind: 'assumption', sources: ['screen:screen-login'] }],
+    decisions: [{
+      id: 'routing',
+      topic: 'routing',
+      choice: 'One route per screen.',
+      reasoning: 'Login uses /login.',
+      alternatives: ['A single page without a route'],
+      tradeoffs: 'Each screen keeps its own path.',
+      needsApproval: true,
+      sources: ['screen:screen-login']
+    }]
+  }
+}
+
+describe('runCli', () => {
+  it('scaffolds from an approved plan and then verifies the login form task', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-cli-'))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    await mkdir(blueprint)
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const files = blueprintFiles(compileBlueprint(input, 'approved'))
+    for (const [name, contents] of Object.entries(files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+
+    const scaffold = await runCli(['scaffold', '--blueprint', blueprint, '--target', target], {
+      run: async () => ({ code: 0, stdout: '', stderr: '' })
+    })
+    assert.equal(scaffold, 0)
+    const state = JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8')) as { emptyBuild: boolean }
+    assert.equal(state.emptyBuild, true)
+    assert.match(await readFile(path.join(target, 'src/lib/tokens/tokens.css'), 'utf8'), /Design tokens/)
+
+    const form = [
+      'export function LoginForm() {',
+      '  return <form><input name="email" type="email" required /><input name="password" required /></form>',
+      '}'
+    ].join('\n')
+    const task = await runCli(['task', '--blueprint', blueprint, '--target', target, '--id', 'login-form'], {
+      complete: async () => ({ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginForm.tsx', contents: form } } })
+    })
+    assert.equal(task, 0)
+    assert.match(await readFile(path.join(target, 'src/components/screens/LoginForm.tsx'), 'utf8'), /type="email"/)
+    const after = JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8')) as { verified: string[] }
+    assert.deepEqual(after.verified, ['login-form'])
+  })
+
+  it('refuses a code task before the empty project check', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-cli-'))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    await mkdir(blueprint)
+    await mkdir(target)
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const files = blueprintFiles(compileBlueprint(input, 'approved'))
+    for (const [name, contents] of Object.entries(files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    const code = await runCli(['task', '--blueprint', blueprint, '--target', target, '--id', 'login-form'])
+    assert.equal(code, 1)
+  })
+
+  it('approves the login plan only after React is selected and refuses to scaffold a draft', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-cli-'))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    const files = planFiles(loginGenerationInput(), 'draft').files
+    for (const [name, contents] of Object.entries(files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    assert.equal(await runCli(['approve', '--blueprint', blueprint]), 1)
+    assert.equal(await runCli(['update', '--blueprint', blueprint, '--kind', 'framework', '--value', 'react']), 0)
+    const scaffold = await runCli(['scaffold', '--blueprint', blueprint, '--target', target], {
+      run: async () => ({ code: 0, stdout: '', stderr: '' })
+    })
+    assert.equal(scaffold, 1)
+    assert.equal(await runCli(['approve', '--blueprint', blueprint]), 0)
+    const config = JSON.parse(await readFile(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
+    assert.equal(config.status, 'approved')
+  })
+
+  it('writes grounded docs only after the agent returns a draft', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-cli-'))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    const input = loginGenerationInput()
+    const writePlan = async () => {
+      const files = planFiles(input, 'draft').files
+      for (const [name, contents] of Object.entries(files)) {
+        const file = path.join(blueprint, name)
+        await mkdir(path.dirname(file), { recursive: true })
+        await writeFile(file, contents)
+      }
+    }
+    await writePlan()
+    let calls = 0
+    assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', target], {
+      completePlan: async () => {
+        calls += 1
+        throw new Error('The model should not be called before a framework is selected.')
+      }
+    }), 1)
+    assert.equal(calls, 0)
+    await assert.rejects(readFile(path.join(target, 'docs', 'PROJECT_SPEC.md'), 'utf8'))
+
+    input.project.plan.framework = 'react'
+    await writePlan()
+    assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', target], {
+      completePlan: async () => {
+        calls += 1
+        return { ok: false, message: 'Ollama is not running at http://127.0.0.1:11434.' }
+      }
+    }), 0)
+    assert.equal(calls, 0)
+    await assert.rejects(readFile(path.join(target, 'docs', 'PROJECT_SPEC.md'), 'utf8'))
+
+    const failed = await runCli(['plan', '--continue', '--blueprint', blueprint, '--target', target], {
+      completePlan: async () => ({ ok: false, message: 'Ollama is not running at http://127.0.0.1:11434.' })
+    })
+    assert.equal(failed, 1)
+    await assert.rejects(readFile(path.join(target, 'docs', 'PROJECT_SPEC.md'), 'utf8'))
+    await assert.rejects(readFile(path.join(target, '.figma-plan.json'), 'utf8'))
+
+    const rejected = await runCli(['plan', '--continue', '--blueprint', blueprint, '--target', target], {
+      completePlan: async () => ({
+        ok: true,
+        body: {
+          summary: [{ text: 'Use Vue and src/pages.', kind: 'fact', sources: ['screen:screen-login'] }]
+        }
+      })
+    })
+    assert.equal(rejected, 1)
+    await assert.rejects(readFile(path.join(target, 'docs', 'PROJECT_SPEC.md'), 'utf8'))
+
+    const planned = await runCli(['plan', '--continue', '--blueprint', blueprint, '--target', target], {
+      completePlan: async () => ({ ok: true, body: groundedEnrichment() })
+    })
+    assert.equal(planned, 0)
+    const spec = await readFile(path.join(target, 'docs', 'PROJECT_SPEC.md'), 'utf8')
+    assert.match(spec, /email is required/i)
+    assert.match(spec, /Framework: React/)
+    assert.match(spec, /2:2/)
+    assert.doesNotMatch(spec, /Vue/)
+    assert.doesNotMatch(spec, /src\/pages/)
+    const pointer = JSON.parse(await readFile(path.join(target, '.figma-blueprint.json'), 'utf8')) as { blueprintDir: string }
+    assert.equal(pointer.blueprintDir, blueprint)
+    const marker = JSON.parse(await readFile(path.join(target, '.figma-plan.json'), 'utf8')) as { written: boolean }
+    assert.equal(marker.written, true)
+  })
+
+  it('writes the context folder without writing the plan', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-cli-'))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    await mkdir(target)
+    const files = planFiles(loginGenerationInput(), 'draft').files
+    for (const [name, contents] of Object.entries(files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    assert.equal(await runCli(['context', '--blueprint', blueprint, '--target', target]), 0)
+    assert.match(await readFile(path.join(target, 'context', 'figma.md'), 'utf8'), /Login/)
+    assert.match(await readFile(path.join(target, 'context', 'annotations.md'), 'utf8'), /screen-login/)
+    assert.match(await readFile(path.join(target, 'context', 'api.md'), 'utf8'), /POST \/api\/auth\/login/)
+    await assert.rejects(readFile(path.join(target, 'docs', 'PROJECT_SPEC.md'), 'utf8'))
+  })
+})

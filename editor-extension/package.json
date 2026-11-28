@@ -1,0 +1,59 @@
+{
+  "name": "figma-generation",
+  "displayName": "Figma generation",
+  "description": "Creates a project from an approved Figma plan, then generates and verifies one task at a time.",
+  "version": "0.1.0",
+  "publisher": "figma-ui-factory",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "figmaGeneration.showPlan",
+        "title": "Generation: Show plan"
+      },
+      {
+        "command": "figmaGeneration.scaffold",
+        "title": "Generation: Create project"
+      },
+      {
+        "command": "figmaGeneration.generate",
+        "title": "Generation: Generate next task"
+      },
+      {
+        "command": "figmaGeneration.selectFolder",
+        "title": "Generation: Select project folder"
+      }
+    ],
+    "themes": [
+      {
+        "label": "Generation Dark",
+        "uiTheme": "vs-dark",
+        "path": "./themes/generation-dark.json"
+      }
+    ],
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "figmaPlan",
+          "title": "Plan",
+          "icon": "media/generation.svg"
+        }
+      ]
+    },
+    "views": {
+      "figmaPlan": [
+        {
+          "type": "webview",
+          "id": "figmaGeneration.plan",
+          "name": "Plan"
+        }
+      ]
+    }
+  }
+}

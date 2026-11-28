@@ -1,11 +1,16 @@
-import { ipcMain } from 'electron/main'
+import { BrowserWindow, dialog, ipcMain } from 'electron/main'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { ImportInput, ImportResult, OpenRecentResult, RecentProject, RenderNodesResult } from '../shared/design.js'
 import type { EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
 import { emptyProject, loadProject } from '../shared/annotation/index.js'
 import { isIntentInput, isRetrieveInput, isVisionInput, type IntentResult, type RetrieveResult, type VisionResult } from '../shared/agent.js'
+import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
 import { matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './agent/ollama.js'
+import { prepareGeneration, readGenerationState } from './generation/prepare.js'
+import { readProjectFolder, saveProjectFolder } from './generation/project-folder.js'
 import { FigmaApiError, RATE_LIMIT_MESSAGE, withFigmaRequestContext } from './figma/client.js'
 import { readEditsFile, readSpecFile, writeEditsFile } from './figma/edits.js'
 import { saveAnnotationProject } from './figma/spec-store.js'
@@ -205,6 +210,41 @@ export function registerFigmaIpc(userData: string): void {
     return matchAnnotationVision(input, { cacheDir })
   })
 
+  ipcMain.handle('generation:state', async (_event, fileKey: unknown): Promise<{ emptyBuild: boolean; verified: string[] }> => {
+    if (typeof fileKey !== 'string') return { emptyBuild: false, verified: [] }
+    return readGenerationState(path.join(userData, 'generation'), fileKey)
+  })
+
+  ipcMain.handle('generation:project-folder', async (_event, fileKey: unknown): Promise<{ projectDir: string | null }> => {
+    if (typeof fileKey !== 'string') return { projectDir: null }
+    return { projectDir: await readProjectFolder(path.join(userData, 'generation'), fileKey) }
+  })
+
+  ipcMain.handle('generation:choose-folder', async (event, fileKey: unknown): Promise<{ ok: true; projectDir: string } | { ok: false; message: string }> => {
+    if (typeof fileKey !== 'string' || !/^[A-Za-z0-9]+$/.test(fileKey)) return { ok: false, message: 'Open a Figma file first.' }
+    const win = BrowserWindow.fromWebContents(event.sender)
+    const options = {
+      properties: ['openDirectory', 'createDirectory'] as ('openDirectory' | 'createDirectory')[],
+      buttonLabel: 'Select project folder',
+      title: 'Select the project folder'
+    }
+    const picked = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options)
+    const folder = picked.filePaths[0]
+    if (picked.canceled || !folder) return { ok: false, message: 'No project folder was selected.' }
+    return saveProjectFolder(path.join(userData, 'generation'), fileKey, folder)
+  })
+
+  ipcMain.handle('generation:prepare', async (_event, input: unknown): Promise<GenerationResponse> => {
+    if (!isGenerationRequest(input)) return { ok: false, message: 'The generation plan could not be prepared.' }
+    const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+    return prepareGeneration({
+      root: path.join(userData, 'generation'),
+      projectRoot,
+      extensionPath: path.join(projectRoot, 'editor-extension'),
+      request: input
+    })
+  })
+
   ipcMain.handle('agent:retrieve', async (_event, input: unknown): Promise<RetrieveResult> => {
     if (!isRetrieveInput(input)) return { ok: false, message: 'Documents could not be searched.' }
     return retrieveDocuments(input)
@@ -266,6 +306,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isRenderNodesInput(value: unknown): value is { fileKey: string; nodeIds: string[] } {
   if (!isRecord(value) || typeof value.fileKey !== 'string' || !value.fileKey || !Array.isArray(value.nodeIds)) return false
   return value.nodeIds.every((id) => typeof id === 'string' && id.length > 0)
+}
+
+function isGenerationRequest(value: unknown): value is GenerationRequest {
+  if (!isRecord(value)) return false
+  if (value.action !== 'write' && value.action !== 'approve' && value.action !== 'open') return false
+  if (!Array.isArray(value.knownIds) || !value.knownIds.every((id) => typeof id === 'string')) return false
+  return 'project' in value && 'design' in value && 'edits' in value
 }
 
 function isImportInput(value: unknown): value is ImportInput {

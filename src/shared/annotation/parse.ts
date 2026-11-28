@@ -1,6 +1,6 @@
 import { applyMarkup } from './markup.js'
 import { migrateV1 } from './migrate.js'
-import { emptyProject, emptyScreenState } from './project.js'
+import { emptyPlan, emptyProject, emptyScreenState } from './project.js'
 import { isRecord } from './schema.js'
 import type {
   ActionStep,
@@ -16,6 +16,10 @@ import type {
   NodeBinding,
   NodeEvent,
   NodeRole,
+  PlanAssumption,
+  PlanCriterion,
+  PlanLink,
+  PlanRecord,
   ProjectDocument,
   ProjectStore,
   RuleEffect,
@@ -74,6 +78,7 @@ function readV2(value: Record<string, unknown>, fileKey: string): LoadedProject 
   project.migrationWarnings = Array.isArray(value.migrationWarnings)
     ? value.migrationWarnings.filter((item): item is string => typeof item === 'string')
     : []
+  project.plan = readPlan(value.plan)
   dedupe(project, warnings)
   const markup = applyMarkup(project)
   return { project, corrupt: false, warnings: [...warnings, ...markup] }
@@ -432,6 +437,42 @@ function readComponent(value: unknown): ComponentContract | null {
     ? value.events.flatMap((item) => (isRecord(item) && typeof item.name === 'string' ? [{ name: item.name }] : []))
     : []
   return { id: value.id, name: value.name, figmaName: text(value.figmaName), props, events }
+}
+
+function readPlan(value: unknown): PlanRecord {
+  const plan = emptyPlan()
+  if (!isRecord(value)) return plan
+  if (typeof value.framework === 'string' && value.framework.trim()) plan.framework = value.framework.trim()
+  plan.assumptions = readAssumptions(value.assumptions)
+  plan.extraCriteria = readCriteria(value.extraCriteria)
+  plan.links = readLinks(value.links)
+  return plan
+}
+
+function readAssumptions(value: unknown): PlanAssumption[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.id !== 'string' || !item.id || typeof item.text !== 'string') return []
+    return [{ id: item.id, text: item.text }]
+  })
+}
+
+function readCriteria(value: unknown): PlanCriterion[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.requirementId !== 'string' || !item.requirementId) return []
+    const criteria = strings(item.criteria).map((line) => line.trim()).filter(Boolean)
+    return [{ requirementId: item.requirementId, criteria }]
+  })
+}
+
+function readLinks(value: unknown): PlanLink[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.requirementId !== 'string' || typeof item.screenRequirementId !== 'string') return []
+    if (!item.requirementId || !item.screenRequirementId) return []
+    return [{ requirementId: item.requirementId, screenRequirementId: item.screenRequirementId }]
+  })
 }
 
 function isMethod(value: unknown): value is HttpMethod {
