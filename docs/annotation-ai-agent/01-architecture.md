@@ -77,16 +77,12 @@ Both indexes are built from `DesignFile.nodes` before any model call that sees l
 
 ## Scope
 
-Page mode, after the user picks a screen frame on the current page:
+The dialog starts from an annotation screen (`CodeScreen`), not from a design frame picked in the dialog.
 
-- Control scope is that frame plus every descendant, using the same walk as `nodesUnder` in `src/renderer/annotations.ts`.
-- Frame scope is that frame and the other top-level frames on the page.
-
-Selection mode, from the selected layer:
-
-- Control scope is the selected id plus every descendant.
-- The screen frame is the walk from that id up to the page's direct child.
-- Frame scope is that screen frame and its sibling top-level frames.
+- Control scope is every `ScreenFrame` on the chosen screen that sits on the page currently open on the canvas, plus descendants. Frames on another page are not searched. Frames whose role is a state (`error`, `empty`, `loading`, `success`) are not searched for fields or controls. Controls bind on the default frame only.
+- Selection mode narrows that to the selected layer and its descendants, and only if that layer sits under the chosen screen.
+- Error, empty, loading, and navigate targets still come from the other top-level frames on the current page. A matching `Login error` frame is attached to the same annotation screen. It does not become a second screen.
+- If the chosen screen has no frames, Annotate stops with “Place this screen on a frame first.” There is no layer tree to search.
 - Bindings are written only for nodes inside the control scope. A Login click that was selected on Email alone does not bind the Login button. The preview lists that mention as outside the selection.
 
 ## Clustering
@@ -110,7 +106,7 @@ When the best hit is a `TEXT` node, move the binding to the control grouped with
 
 When a parent has one text child and one generic child (`Rectangle 124`), the generic child is the control and the text is the label.
 
-A winner needs a clear margin over the next card. A tie, or a generic winner with no text and no variant label, stays ambiguous for the question step. Screenshot matching is only the last implementation slice, and only for that no-text case.
+A winner needs a clear margin over the next card. A tie, or a generic winner with no text and no variant label, stays ambiguous for the question step. Image matching then looks at the cached frame PNG and may agree, disagree, or recover that hit. A disagreement stays a question. A missing image or vision model leaves the text result as it is.
 
 Frame mentions (error, empty, loading, navigate) score the frame index by stem and role word. They never bind a text layer unless the brief quotes that layer's text as the message.
 

@@ -140,7 +140,7 @@ function bindingDiagnostics(project: AnnotationProject, binding: AnnotationProje
   if (binding.role === 'input' && !parseFormField(binding.path)) {
     diagnostics.push(issue('binding', `field-${binding.id}`, `Input ${binding.nodeId} has no field name.`, binding.id, 'Name the form field, such as email.'))
   }
-  if (binding.role === 'button' && !singleStep(screen?.actions.find((action) => action.id === binding.actionId))) {
+  if (binding.role === 'button' && !buttonActionReady(project, binding.screenId, screen?.actions.find((action) => action.id === binding.actionId))) {
     diagnostics.push(issue('binding', `action-${binding.id}`, `Button ${binding.nodeId} needs one result.`, binding.id, 'Call an API, go to a screen, or set a value.'))
   }
   if (binding.role === 'container' && binding.path) {
@@ -180,7 +180,20 @@ function isSubmit(project: AnnotationProject, binding: NodeBinding): boolean {
   if (binding.role !== 'button') return false
   const screen = project.screens.find((item) => item.id === binding.screenId)
   const action = screen?.actions.find((item) => item.id === binding.actionId)
-  return Boolean(action && singleStep(action) && action.steps[0]?.type === 'call')
+  return Boolean(action && action.steps.length === 1 && action.steps[0]?.type === 'call')
+}
+
+function buttonActionReady(project: AnnotationProject, screenId: string, action: ScreenAction | undefined): boolean {
+  if (!action || action.steps.length !== 1) return false
+  const step = action.steps[0]
+  if (!step || (step.type !== 'call' && step.type !== 'navigate' && step.type !== 'setState' && step.type !== 'feature')) return false
+  const tails = [...action.onSuccess, ...action.onFailure]
+  if (tails.some((item) => item.type !== 'navigate' && item.type !== 'feature' && item.type !== 'setState')) return false
+  const screen = project.screens.find((item) => item.id === screenId)
+  const features = new Set(screen?.frames.map((frame) => frame.featureName) ?? [])
+  return [step, ...tails]
+    .flatMap((item) => stepDiagnostics(project, screenId, action.name, item, features))
+    .every((item) => item.severity !== 'error')
 }
 
 function singleStep(action: ScreenAction | undefined): boolean {

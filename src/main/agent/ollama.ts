@@ -1,18 +1,60 @@
-import type { IntentInput, IntentResult } from '../../shared/agent.js'
-import { isIntentInput } from '../../shared/agent.js'
+import { readFile } from 'node:fs/promises'
+import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, RetrievedPassage, VisionInput, VisionOfferInput, VisionResult } from '../../shared/agent.js'
+import { isIntentInput, isRetrieveInput, isVisionInput, notesForPrompt } from '../../shared/agent.js'
+import { parseVisionPicks } from '../../shared/annotation/agent/decide.js'
+import type { VisionOffer } from '../../shared/annotation/agent/ground.js'
 import { parseIntent } from '../../shared/annotation/agent/intent.js'
+import { designAssetPath } from '../figma/design-url.js'
 
 const ENDPOINT = 'http://127.0.0.1:11434/api/chat'
+const EMBED_ENDPOINT = 'http://127.0.0.1:11434/api/embed'
+const TAGS_ENDPOINT = 'http://127.0.0.1:11434/api/tags'
+const EMBED_MODEL = 'nomic-embed-text'
+const EMBED_SKIP = 'Document search skipped. Pull nomic-embed-text to enable it.'
+const EMPTY_DOCUMENTS = 'No documents in the Document tab.'
+const CHUNK_LIMIT = 800
+const MAX_CHUNKS = 40
+const PASSAGE_LIMIT = 4
 const TIMEOUT_MS = 60_000
-const DEFAULT_MODEL = 'qwen2.5:7b'
+const VISION_TIMEOUT_MS = 180_000
+const DEFAULT_MODEL = 'qwen2.5:14b'
+const VISION_FAMILIES = ['qwen3-vl', 'qwen2.5vl', 'llava', 'minicpm-v']
+const VISION_SKIP = 'Image matching skipped. Pull qwen3-vl:8b to enable it.'
+const IMAGE_SKIP = 'Image matching skipped. This frame has no rendered image.'
+
+const VISION_SYSTEM = [
+  'Return one JSON object and nothing else: {"picks":[{"key":"control:login:0","nodeId":"2:8"}]}',
+  'Each pick chooses one nodeId from the candidates listed for that key.',
+  'Omit a key when none of its candidates match the image.',
+  'Do not invent a node id.'
+].join(' ')
+
+interface ListedModel {
+  name: string
+  capabilities: string[]
+}
+
+export interface VisionDeps {
+  cacheDir: string
+  fetchImpl?: typeof fetch
+  readFile?: (path: string) => Promise<Buffer>
+  visionModel?: string | null
+}
 
 const SYSTEM = [
-  'Return one JSON object and nothing else.',
-  'The object has a mentions array.',
-  'Copy field labels, control labels, and screen names from the brief.',
-  'A call uses a method and path from the supplied operations, or the same method and path written in the brief, and names one of those controls.',
-  'Represent success navigation and failure frames as mentions.',
-  'Do not invent a screen, field, or API the brief did not name.',
+  'Return one JSON object and nothing else. The object has a mentions array.',
+  'Each mention has a kind and uses only these shapes:',
+  '{"kind":"field","label":"Email","required":true,"format":"email"}',
+  '{"kind":"control","label":"Create report","event":"click"}',
+  '{"kind":"call","method":"GET","path":"/page","controlLabel":"Create report"}',
+  '{"kind":"navigate","label":"Dashboard","when":"success"}',
+  '{"kind":"feature","role":"error","when":"failure"}',
+  '{"kind":"route","label":"Dashboard","controlLabel":"Settings"}',
+  '{"kind":"state","label":"Orders","controlLabel":"Orders"}',
+  'Copy field labels, control labels, and screen names from the brief or the notes. The notes are the passages for this screen and the selected APIs. event is click, change, submit, or select. when is success or failure.',
+  'Use route when a click opens another screen. Use state when a click stays on this route and shows another frame. Use navigate and feature only for what happens after an API call.',
+  'A call uses a method and path from the supplied operations, or the same method and path written in the brief or the notes, and names one of those controls.',
+  'Do not invent a screen, field, or API the brief and the notes did not name.',
   'Do not return node ids, form paths, server paths, request maps, rules, or bindings.'
 ].join(' ')
 
@@ -58,6 +100,8 @@ export async function parseAnnotationIntent(input: unknown, fetchImpl: typeof fe
       correction = parsed.error
       continue
     }
+    const notes = notesForPrompt(input.notes)
+    if (notes.truncated) parsed.warnings.push('Notes were shortened to 16000 characters.')
     return { ok: true, intent: parsed.intent, warnings: parsed.warnings }
   }
   return { ok: false, message: correction || 'Ollama did not return annotation mentions.' }
@@ -65,8 +109,239 @@ export async function parseAnnotationIntent(input: unknown, fetchImpl: typeof fe
 
 function userMessage(input: IntentInput, correction: string): string {
   const operations = input.operations.map((operation) => `${operation.method.toUpperCase()} ${operation.path}`).join('\n')
+  const notes = notesForPrompt(input.notes)
+  const notesBlock = notes.text ? `\nNotes:\n${notes.text}` : ''
   const retry = correction ? `\n\nThe previous response was rejected: ${correction}` : ''
-  return `Screen: ${input.screenName.trim()}\nBrief:\n${input.brief.trim()}\nOperations:\n${operations || '(none)'}${retry}`
+  return `Screen: ${input.screenName.trim()}\nBrief:\n${input.brief.trim()}\nOperations:\n${operations || '(none)'}${notesBlock}${retry}`
+}
+
+export function chooseVisionModel(models: ListedModel[], envValue: string | null | undefined = process.env.OLLAMA_VISION_MODEL): string | null {
+  const override = envValue?.trim()
+  if (override) return override
+  for (const family of VISION_FAMILIES) {
+    const matches = models.filter((model) => model.name.toLowerCase().includes(family))
+    if (matches.length === 0) continue
+    const instruct = matches.find((model) => /instruct/i.test(model.name))
+    if (instruct) return instruct.name
+    const quiet = matches.find((model) => !model.capabilities.includes('thinking'))
+    return (quiet ?? matches[0]).name
+  }
+  return null
+}
+
+export async function matchAnnotationVision(input: unknown, deps: VisionDeps): Promise<VisionResult> {
+  if (!isVisionInput(input)) return { ok: false, message: 'The frame image could not be matched.' }
+  if (input.offers.length === 0) return { ok: true, picks: [], note: null }
+  const fetchImpl = deps.fetchImpl ?? fetch
+  const filePath = designAssetPath(deps.cacheDir, input.imageUrl)
+  if (!filePath) return { ok: true, picks: [], note: IMAGE_SKIP }
+  let bytes: Buffer
+  try {
+    bytes = await (deps.readFile ?? readFile)(filePath)
+  } catch {
+    return { ok: true, picks: [], note: IMAGE_SKIP }
+  }
+  const model = await listedVisionModel(fetchImpl, deps.visionModel)
+  if (model === 'down') return { ok: true, picks: [], note: 'Ollama is not running at http://127.0.0.1:11434.' }
+  if (!model) return { ok: true, picks: [], note: VISION_SKIP }
+  const offers = input.offers.map(toOffer)
+  let correction = ''
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let response: Response
+    try {
+      response = await fetchImpl(ENDPOINT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          think: false,
+          format: 'json',
+          messages: [
+            { role: 'system', content: VISION_SYSTEM },
+            { role: 'user', content: visionUserMessage(input.offers, correction), images: [bytes.toString('base64')] }
+          ]
+        }),
+        signal: AbortSignal.timeout(VISION_TIMEOUT_MS)
+      })
+    } catch (error) {
+      return { ok: true, picks: [], note: failureMessage(error) }
+    }
+    if (!response.ok) return { ok: true, picks: [], note: await httpMessage(response) }
+    const content = readContent(await response.json().catch(() => null))
+    if (!content) {
+      correction = 'The response had no JSON object.'
+      continue
+    }
+    let value: unknown
+    try {
+      value = JSON.parse(stripFences(content))
+    } catch {
+      correction = 'The response was not a JSON object.'
+      continue
+    }
+    if (!isRecord(value) || !Array.isArray(value.picks)) {
+      correction = 'The response had no picks array.'
+      continue
+    }
+    return { ok: true, picks: parseVisionPicks(value, offers), note: null }
+  }
+  return { ok: true, picks: [], note: correction || 'Ollama did not return a layer pick.' }
+}
+
+async function listedVisionModel(fetchImpl: typeof fetch, override: string | null | undefined = process.env.OLLAMA_VISION_MODEL): Promise<string | null | 'down'> {
+  const chosen = override?.trim()
+  if (chosen) return chosen
+  let response: Response
+  try {
+    response = await fetchImpl(TAGS_ENDPOINT, { signal: AbortSignal.timeout(TIMEOUT_MS) })
+  } catch {
+    return 'down'
+  }
+  if (!response.ok) return 'down'
+  return chooseVisionModel(readModels(await response.json().catch(() => null)), '')
+}
+
+function visionUserMessage(offers: VisionOfferInput[], correction: string): string {
+  const blocks = offers.map((offer) => {
+    const lines = offer.candidates.map((candidate) => {
+      const bounds = candidate.bounds
+      const box = bounds ? ` bounds ${bounds.x},${bounds.y} ${bounds.width}x${bounds.height}` : ''
+      return `- ${candidate.nodeId} ${candidate.nodeName}${box}`
+    })
+    return `${offer.key} (${offer.label})\n${lines.join('\n')}`
+  })
+  const retry = correction ? `\n\nThe previous response was rejected: ${correction}` : ''
+  return `Pick the node that shows each label.\n${blocks.join('\n\n')}${retry}`
+}
+
+function toOffer(offer: VisionOfferInput): VisionOffer {
+  return { key: offer.key, label: offer.label, candidates: offer.candidates }
+}
+
+function readModels(payload: unknown): ListedModel[] {
+  if (!isRecord(payload) || !Array.isArray(payload.models)) return []
+  return payload.models.flatMap((item) => {
+    if (!isRecord(item) || typeof item.name !== 'string') return []
+    const capabilities = Array.isArray(item.capabilities) ? item.capabilities.filter((entry): entry is string => typeof entry === 'string') : []
+    return [{ name: item.name, capabilities }]
+  })
+}
+
+export async function retrieveDocuments(input: unknown, fetchImpl: typeof fetch = fetch): Promise<RetrieveResult> {
+  if (!isRetrieveInput(input)) return { ok: false, message: 'Documents could not be searched.' }
+  const chunks = chunkDocuments(input)
+  if (chunks.length === 0) return { ok: true, passages: [], note: EMPTY_DOCUMENTS }
+  const listed = await embeddingModel(fetchImpl)
+  if (listed === 'down') return { ok: true, passages: [], note: 'Ollama is not running at http://127.0.0.1:11434.' }
+  if (!listed) return { ok: true, passages: [], note: EMBED_SKIP }
+  const query = [input.query.trim(), ...input.labels.map((label) => label.trim()).filter(Boolean)].join('\n')
+  let response: Response
+  try {
+    response = await fetchImpl(EMBED_ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: EMBED_MODEL, input: [query, ...chunks.map((chunk) => chunk.text)] }),
+      signal: AbortSignal.timeout(TIMEOUT_MS)
+    })
+  } catch (error) {
+    return { ok: true, passages: [], note: failureMessage(error) }
+  }
+  if (!response.ok) {
+    const message = await httpMessage(response)
+    return { ok: true, passages: [], note: /not found/i.test(message) ? EMBED_SKIP : message }
+  }
+  const vectors = readEmbeddings(await response.json().catch(() => null))
+  if (!vectors || vectors.length !== chunks.length + 1) return { ok: true, passages: [], note: 'Document search did not return embeddings.' }
+  const queryVector = vectors[0]
+  if (!queryVector) return { ok: true, passages: [], note: 'Document search did not return embeddings.' }
+  const ranked = chunks
+    .map((chunk, index) => ({ chunk, score: cosine(queryVector, vectors[index + 1] ?? []) }))
+    .sort((left, right) => right.score - left.score)
+    .slice(0, PASSAGE_LIMIT)
+    .map((item) => item.chunk)
+  return { ok: true, passages: ranked, note: null }
+}
+
+function chunkDocuments(input: RetrieveInput): RetrievedPassage[] {
+  const passages: RetrievedPassage[] = []
+  for (const document of input.documents) {
+    const name = document.name.trim()
+    if (!name) continue
+    for (const text of chunkText(document.text)) {
+      if (passages.length >= MAX_CHUNKS) return passages
+      passages.push({ documentName: name, text })
+    }
+  }
+  return passages
+}
+
+function chunkText(text: string): string[] {
+  const blocks = text
+    .split(/\n\s*\n/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+  const chunks: string[] = []
+  let current = ''
+  const push = (value: string) => {
+    const trimmed = value.trim()
+    if (!trimmed || chunks.length >= MAX_CHUNKS) return
+    chunks.push(trimmed)
+  }
+  for (const block of blocks) {
+    for (let index = 0; index < block.length; index += CHUNK_LIMIT) {
+      const piece = block.slice(index, index + CHUNK_LIMIT)
+      if (!current) {
+        current = piece
+        continue
+      }
+      if (current.length + 2 + piece.length > CHUNK_LIMIT) {
+        push(current)
+        current = piece
+      } else current = `${current}\n\n${piece}`
+      if (chunks.length >= MAX_CHUNKS) return chunks
+    }
+  }
+  if (current) push(current)
+  return chunks
+}
+
+async function embeddingModel(fetchImpl: typeof fetch): Promise<string | null | 'down'> {
+  let response: Response
+  try {
+    response = await fetchImpl(TAGS_ENDPOINT, { signal: AbortSignal.timeout(TIMEOUT_MS) })
+  } catch {
+    return 'down'
+  }
+  if (!response.ok) return 'down'
+  const names = readModels(await response.json().catch(() => null)).map((model) => model.name.toLowerCase())
+  return names.some((name) => name.includes(EMBED_MODEL)) ? EMBED_MODEL : null
+}
+
+function readEmbeddings(payload: unknown): number[][] | null {
+  if (!isRecord(payload) || !Array.isArray(payload.embeddings)) return null
+  const vectors = payload.embeddings.filter(isVector)
+  return vectors.length === payload.embeddings.length ? vectors : null
+}
+
+function isVector(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'number')
+}
+
+function cosine(left: number[], right: number[]): number {
+  const length = Math.min(left.length, right.length)
+  let dot = 0
+  let leftSquare = 0
+  let rightSquare = 0
+  for (let index = 0; index < length; index += 1) {
+    const a = left[index] ?? 0
+    const b = right[index] ?? 0
+    dot += a * b
+    leftSquare += a * a
+    rightSquare += b * b
+  }
+  if (leftSquare === 0 || rightSquare === 0) return 0
+  return dot / Math.sqrt(leftSquare * rightSquare)
 }
 
 function readContent(payload: unknown): string | null {

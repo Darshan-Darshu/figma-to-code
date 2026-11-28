@@ -16,6 +16,7 @@ import type {
   NodeBinding,
   NodeEvent,
   NodeRole,
+  ProjectDocument,
   ProjectStore,
   RuleEffect,
   RuleOverride,
@@ -65,6 +66,7 @@ function readV2(value: Record<string, unknown>, fileKey: string): LoadedProject 
   project.operations = readArray(value.operations, readOperation, warnings, 'operation')
   project.tags = readArray(value.tags, readTag, warnings, 'tag')
   project.rules = readArray(value.rules, readRule, warnings, 'rule')
+  project.documents = readArray(value.documents, readDocument, warnings, 'document')
   project.stores = readArray(value.stores, readStore, warnings, 'store')
   project.screens = readArray(value.screens, readScreen, warnings, 'screen')
   project.bindings = readArray(value.bindings, readBinding, warnings, 'binding')
@@ -92,6 +94,7 @@ function dedupe(project: AnnotationProject, warnings: string[]): void {
   project.operations = unique(project.operations, warnings, 'operation')
   project.screens = unique(project.screens, warnings, 'screen')
   project.rules = unique(project.rules, warnings, 'rule')
+  project.documents = unique(project.documents, warnings, 'document')
   project.bindings = uniqueBy(project.bindings, (binding) => binding.nodeId, warnings, 'binding')
 }
 
@@ -230,6 +233,12 @@ function readRule(value: unknown): BusinessRule | null {
     source: value.source === 'imported' ? 'imported' : 'manual',
     note: text(value.note)
   }
+}
+
+function readDocument(value: unknown): ProjectDocument | null {
+  if (!isRecord(value) || typeof value.id !== 'string' || !value.id) return null
+  if (typeof value.name !== 'string' || typeof value.text !== 'string') return null
+  return { id: value.id, name: value.name, text: value.text.slice(0, 16_000) }
 }
 
 function readSelector(value: unknown): RuleSelector | null {

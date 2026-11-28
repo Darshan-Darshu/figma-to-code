@@ -6,7 +6,7 @@ Intent parsing runs in the Electron main process against a local Ollama server. 
 
 - Base URL: `http://127.0.0.1:11434`
 - Generate API: `POST /api/chat`
-- Default model name: `qwen2.5:7b`
+- Default model name: `qwen2.5:14b`
 - The model name is read from the environment variable `OLLAMA_MODEL` when it is set. The URL stays on localhost.
 
 No API key is stored. If the server is down or the model is missing, the call returns `{ ok: false, message }` and the modal shows that message. The annotation project is not changed.
@@ -28,6 +28,8 @@ Input:
   screenName: string
 }
 ```
+
+The dialog lists the documents from the left Document tab. A checked document is not sent in full. Before the brief call, only passages that mention the annotation screen name, its route, or a selected API path are sent as `notes`.
 
 The operations are the ones the user checked in the modal, not the whole catalog. `screenName` is the grounded frame name so the model can tell Login from Dashboard.
 
@@ -62,4 +64,10 @@ The model must not return:
 
 ## What stays local
 
-Grounding, clustering, and `compilePlan` do not call Ollama. They run in the renderer on `DesignFile` and `AnnotationProject`, which are already in memory. A later slice may send two node cards back to the model when structural scores tie and both cards lack text. That call is a separate channel, specified in the implementation slices, and it is not part of `agent:intent`.
+The run order is the brief, the canvas page that opened the dialog, document search, layer text, the frame image, then `decide` and `compilePlan`. The dialog lists each stage while it runs. The page name is shown in the header as `Page · Design`. Confirm is still the only save.
+
+Before the brief call, each checked document is split on blank lines into passages of about 800 characters. A passage is kept when it contains the annotation screen name, the screen route, or a selected API path such as `/page` or `GET /page`. The method alone does not keep a passage, and the brief is not a match key. Those passages are the `notes` on the brief call, still cut at 16,000 characters. `applyDocumentEvidence` reads the same passages and does not search the rest of the file. If more than four passages match and `nomic-embed-text` is available, `agent:retrieve` ranks only that filtered set against the screen name, route, and selected APIs, and the top four are sent. If the embed model is missing or Ollama is down, the filtered passages are sent in document order. If none are checked, the stage says `No document selected.` If nothing matches, the stage says `No document passage matched this screen or the selected APIs.` Matches show `Used N passages from <name>.` The run continues from the brief, the layer text, and the frame image. `applyDocumentEvidence` may mark a field required, or email format, only when that field's label is in the passage. It may add a call only when the same passage contains the control label and the checked `METHOD /path`.
+
+Grounding, clustering, `decide`, and `compilePlan` do not call Ollama. They run in the renderer on `DesignFile` and `AnnotationProject`, which are already in memory.
+
+Image matching is a second channel, `agent:vision`. The renderer sends the cached frame PNG (`design://` URL) and up to five text candidates per field or control. Main reads that file from the cache and posts it to the same chat endpoint with `images` set to the base64 PNG. The request sets `think` to false and waits up to 180 seconds, so a thinking vision model answers from the picture instead of spending the text-call minute on a reasoning trace. The vision model is `OLLAMA_VISION_MODEL` when set. Otherwise main reads `GET /api/tags` and uses the first installed model whose name contains `qwen3-vl`, then `qwen2.5vl`, then `llava`, then `minicpm-v`. Within a family, an `instruct` tag wins, and a model that does not advertise `thinking` wins over one that does. If none of those models are installed, the call is skipped and the modal shows `Image matching skipped. Pull qwen3-vl:8b to enable it.` A missing PNG skips with `Image matching skipped. This frame has no rendered image.` A timeout or a down server uses the same failure sentences as `agent:intent`, and the text grounding result is kept. The model may return only ids from the candidate list. `parseVisionPicks` drops any other id.

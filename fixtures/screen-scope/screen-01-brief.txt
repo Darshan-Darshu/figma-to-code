@@ -1,0 +1,7 @@
+This run is for screen-01 on route /route-01, the Dashboard-1 frame on the Design page. When the dashboard opens, call GET /page. Welcome back, John is static. The line Measure your advertising ROI and report website traffic is static. The sidebar labels stay as drawn: Dashboard, Reports, Products, Task, Features, Contacts, Companies, Projects, Tasks, Board, Table, Crypto, Users, Pricing, Integrations, Settings, and Utility pages. Account settings is static. The Live badge is static.
+
+Search for... is a text field. On changing Search for..., call GET /customers. Get template sits in Menu Links. On clicking Get template, call GET /templates.
+
+On clicking Create report, open a modal. It does not call an API. If two Create report buttons are visible, ask which one to use. On clicking Export data, call GET /invoices. On clicking Select date, do not call an API. Annually and Monthly only switch the chart on this page. They do not call an API.
+
+Total profit, Total revenue, Pageviews, Monthly users, New sign ups, and Subscriptions show values from GET /page. Reports overview, Users by device, and Users by country are titles and stay static. The device counts and the country names stay static. Recent orders shows its rows from GET /page. On clicking View report, call GET /audit. On clicking Export beside Users by country, call GET /invoices. The dates on the orders stay static.

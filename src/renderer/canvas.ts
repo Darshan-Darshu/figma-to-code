@@ -67,6 +67,11 @@ export interface ViewerElements {
   addRule: HTMLButtonElement
   rulePane: HTMLFormElement
   ruleEmpty: HTMLElement
+  documentList: HTMLElement
+  addDocument: HTMLButtonElement
+  importDocument: HTMLButtonElement
+  documentPane: HTMLFormElement
+  documentEmpty: HTMLElement
   annotationEmpty: HTMLElement
   agentLayer: HTMLButtonElement
   agentModal: HTMLElement
@@ -734,6 +739,16 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       agentBusy = busy
       renderPages()
       annotations.setAgentBusy(busy)
+    },
+    async applyProject(next, nodeId) {
+      const saved = await host.saveSpec(next)
+      if (!saved.ok) return saved.message
+      annotations.setSpec({ ...next, revision: saved.revision })
+      if (nodeId) {
+        select(nodeId)
+        document.querySelector<HTMLButtonElement>('#inspector-tab-annotation')?.click()
+      }
+      return null
     }
   })
 
@@ -753,6 +768,11 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       addRule: elements.addRule,
       rulePane: elements.rulePane,
       ruleEmpty: elements.ruleEmpty,
+      documentList: elements.documentList,
+      addDocument: elements.addDocument,
+      importDocument: elements.importDocument,
+      documentPane: elements.documentPane,
+      documentEmpty: elements.documentEmpty,
       annotationEmpty: elements.annotationEmpty,
       agentLayer: elements.agentLayer
     },

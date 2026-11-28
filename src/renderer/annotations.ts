@@ -12,6 +12,7 @@ import {
   importOpenApi,
   importPostman,
   removeRule,
+  removeDocument,
   removeScreen,
   removeStore,
   schemaFieldPaths,
@@ -21,6 +22,7 @@ import {
   updateOperation,
   updateScreen,
   upsertBinding,
+  upsertDocument,
   upsertRule,
   upsertStore,
   type ActionStep,
@@ -33,6 +35,7 @@ import {
   type SchemaNode
 } from '../shared/annotation/index.js'
 import type { DesignFile } from '../shared/design.js'
+import { NOTES_LIMIT } from '../shared/agent.js'
 import type { EditDocument } from '../shared/edit.js'
 import type { ExportNodeInput, ExportNodeResult, SpecSaveResult } from '../shared/spec.js'
 import { renderStyleLibrary } from './dev-context.js'
@@ -52,6 +55,11 @@ export interface AnnotationElements {
   addRule: HTMLButtonElement
   rulePane: HTMLFormElement
   ruleEmpty: HTMLElement
+  documentList: HTMLElement
+  addDocument: HTMLButtonElement
+  importDocument: HTMLButtonElement
+  documentPane: HTMLFormElement
+  documentEmpty: HTMLElement
   annotationEmpty: HTMLElement
   agentLayer: HTMLButtonElement
 }
@@ -80,9 +88,10 @@ export interface Annotations {
 type Panel = 'binding' | 'pages' | 'stores' | 'readiness'
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
 const EVENTS: NodeEvent[] = ['click', 'change', 'submit', 'select']
-const PIECES = ['mapping', 'validation', 'action', 'repeat', 'custom'] as const
+const PIECES = ['mapping', 'validation', 'action', 'route', 'screen', 'repeat', 'custom'] as const
 type Piece = (typeof PIECES)[number]
-const PIECE_LABELS: Record<Piece, string> = { mapping: 'Mapping', validation: 'Validation', action: 'Action', repeat: 'Repeat', custom: 'Customize' }
+const CLICK_PIECES: readonly Piece[] = ['action', 'route', 'screen']
+const PIECE_LABELS: Record<Piece, string> = { mapping: 'Mapping', validation: 'Validation', action: 'Action', route: 'Route', screen: 'Change screen', repeat: 'Repeat', custom: 'Customize' }
 
 function isPiece(value: string): value is Piece {
   return (PIECES as readonly string[]).includes(value)
@@ -92,17 +101,23 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   let nodeId: string | null = null
   let operationId: string | null = null
   let ruleId: string | null = null
+  let documentId: string | null = null
   let panel: Panel = 'binding'
   let contextScreenId: string | null = null
   let screenEditor = false
   let highlightedId: string | null = null
   const expanded = new Set<string>()
+  const pickedFrames = new Map<string, string>()
+  let framePick: string | null = null
+  let apisOpen = true
   const pending = new Map<string, Set<Piece>>()
   let applying = false
   let ticket = 0
   let agentBusy = false
   const openApiInput = fileInput('openapi-file')
   const postmanInput = fileInput('postman-file')
+  const documentInput = fileInput('document-file')
+  documentInput.accept = '.txt,.md,.markdown,text/plain,text/markdown'
 
   elements.addRule.addEventListener('click', () => {
     const id = createId('rule')
@@ -125,6 +140,20 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (!applying) void commitRule()
   })
   elements.rulePane.addEventListener('click', onRuleClick)
+  elements.addDocument.addEventListener('click', () => {
+    const id = createId('doc')
+    spec = upsertDocument(spec, { id, name: 'New document', text: '' })
+    documentId = id
+    paint()
+    void persist(elements.documentPane)
+  })
+  elements.importDocument.addEventListener('click', () => documentInput.click())
+  documentInput.addEventListener('change', () => void importDocumentFile(documentInput))
+  elements.documentPane.addEventListener('submit', (event) => event.preventDefault())
+  elements.documentPane.addEventListener('change', () => {
+    if (!applying) void commitDocumentRecord()
+  })
+  elements.documentPane.addEventListener('click', onDocumentClick)
   elements.addApi.addEventListener('click', () => {
     spec = addManualOperation(spec)
     operationId = spec.operations.at(-1)?.id ?? null
@@ -170,6 +199,9 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       const kind = target.value
       if (id && isPiece(kind)) {
         const chosen = pending.get(id) ?? new Set<Piece>()
+        if (CLICK_PIECES.includes(kind)) {
+          for (const piece of CLICK_PIECES) chosen.delete(piece)
+        }
         chosen.add(kind)
         pending.set(id, chosen)
         paint()
@@ -200,6 +232,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     spec = next.schemaVersion === 2 ? next : emptyProject(next.fileKey)
     if (operationId && !spec.operations.some((operation) => operation.id === operationId)) operationId = null
     if (ruleId && !spec.rules.some((rule) => rule.id === ruleId)) ruleId = null
+    if (documentId && !spec.documents.some((document) => document.id === documentId)) documentId = null
     if (contextScreenId && !spec.screens.some((screen) => screen.id === contextScreenId)) {
       contextScreenId = null
       screenEditor = false
@@ -209,9 +242,18 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   }
 
   function focusNode(id: string | null): void {
+    if (framePick && id && id !== framePick) {
+      pickedFrames.set(framePick, id)
+      framePick = null
+      paint()
+      saveBinding()
+      return
+    }
+    if (framePick && id === framePick) framePick = null
     if (id !== nodeId) {
       expanded.clear()
       pending.clear()
+      pickedFrames.clear()
     }
     nodeId = id
     highlightedId = id
@@ -237,15 +279,19 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     elements.apiEmpty.hidden = operationId !== null
     elements.rulePane.hidden = ruleId === null
     elements.ruleEmpty.hidden = ruleId !== null
+    elements.documentPane.hidden = documentId === null
+    elements.documentEmpty.hidden = documentId !== null
     elements.behaviorBlock.hidden = !open
     elements.annotationEmpty.hidden = open
     elements.agentLayer.hidden = !showingNode
     elements.agentLayer.disabled = agentBusy
     renderOperations()
     renderRules()
+    renderDocuments()
     if (!showingNode) renderStyleLibrary(elements.styleList, host.file()?.styles)
     if (operationId) fillOperation()
     if (ruleId) fillRule()
+    if (documentId) fillDocument()
     if (open) fillBehavior()
   }
 
@@ -349,6 +395,81 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     ruleId = null
       paint()
     void persist(elements.rulePane)
+  }
+
+  function renderDocuments(): void {
+    elements.documentList.replaceChildren()
+    for (const item of spec.documents) {
+      const row = document.createElement('button')
+      row.type = 'button'
+      row.className = 'api-row'
+      row.classList.toggle('is-selected', item.id === documentId)
+      const name = document.createElement('span')
+      name.className = 'api-name'
+      name.textContent = item.name || 'Untitled document'
+      row.append(name)
+      row.addEventListener('click', () => {
+        documentId = item.id
+        paint()
+      })
+      elements.documentList.append(row)
+    }
+  }
+
+  function fillDocument(): void {
+    const item = spec.documents.find((entry) => entry.id === documentId)
+    if (!item) return
+    applying = true
+    const form = elements.documentPane
+    form.replaceChildren()
+    form.append(heading('Document'))
+    form.append(field('Name', textInput('document-name', item.name)))
+    form.append(documentBody(item.text))
+    form.append(note('Choose this document in AI annotation.'))
+    form.append(button('delete-document', 'Delete document', 'danger-button'))
+    form.append(statusLine())
+    applying = false
+  }
+
+  function commitDocumentRecord(): void {
+    const current = spec.documents.find((item) => item.id === documentId)
+    if (!current) return
+    const form = elements.documentPane
+    const text = valueOf(form, 'document-text')
+    spec = upsertDocument(spec, {
+      ...current,
+      name: valueOf(form, 'document-name') || 'Untitled document',
+      text: text.length > NOTES_LIMIT ? text.slice(0, NOTES_LIMIT) : text
+    })
+    if (text.length > NOTES_LIMIT) setStatus(form, 'Document was shortened to 16000 characters.')
+    renderDocuments()
+    void persist(form)
+  }
+
+  function onDocumentClick(event: Event): void {
+    const target = event.target
+    if (!(target instanceof HTMLElement) || applying || target.dataset.action !== 'delete-document' || !documentId) return
+    spec = removeDocument(spec, documentId)
+    documentId = null
+    paint()
+    void persist(elements.documentPane)
+  }
+
+  async function importDocumentFile(input: HTMLInputElement): Promise<void> {
+    const file = input.files?.[0]
+    input.value = ''
+    if (!file) return
+    const raw = await file.text()
+    const id = createId('doc')
+    spec = upsertDocument(spec, {
+      id,
+      name: file.name || 'Document',
+      text: raw.length > NOTES_LIMIT ? raw.slice(0, NOTES_LIMIT) : raw
+    })
+    documentId = id
+    paint()
+    if (raw.length > NOTES_LIMIT) host.setStatus('Document was shortened to 16000 characters.')
+    void persist(elements.documentPane)
   }
 
   function toggleRule(id: string, chosen: boolean): void {
@@ -531,9 +652,12 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (pieces.has('mapping')) card.append(mappingPiece(id, binding, screenId))
     if (pieces.has('validation')) card.append(validationPiece(id, binding))
     if (pieces.has('action')) card.append(actionPiece(id, binding, screenId))
+    if (pieces.has('route')) card.append(routePiece(id, binding, screenId))
+    if (pieces.has('screen')) card.append(screenPiece(id, binding, screenId))
     if (pieces.has('repeat')) card.append(repeatPiece(id, binding, screenId))
     if (pieces.has('custom')) card.append(customPiece(id, binding))
-    const remaining = PIECES.filter((piece) => !pieces.has(piece))
+    const clickTaken = CLICK_PIECES.some((piece) => pieces.has(piece))
+    const remaining = PIECES.filter((piece) => !pieces.has(piece) && !(clickTaken && CLICK_PIECES.includes(piece)))
     if (remaining.length > 0) {
       const add = select('add-piece', ['', ...remaining], '', false, { '': 'Add', ...PIECE_LABELS })
       add.className = 'anno-add'
@@ -546,10 +670,32 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const pieces = new Set<Piece>(pending.get(id) ?? [])
     if (binding?.path?.startsWith('server.')) pieces.add('mapping')
     if ((binding?.selectedRuleIds?.length ?? 0) > 0) pieces.add('validation')
-    if (binding?.actionId) pieces.add('action')
+    const chosen = pendingClick(id)
+    const saved = clickPiece(binding)
+    if (chosen) pieces.add(chosen)
+    else if (saved) pieces.add(saved)
     if (binding?.repeatOf) pieces.add('repeat')
     if (binding?.note) pieces.add('custom')
     return pieces
+  }
+
+  function pendingClick(id: string): Piece | null {
+    const chosen = pending.get(id)
+    return CLICK_PIECES.find((piece) => chosen?.has(piece)) ?? null
+  }
+
+  function clickPiece(binding: NodeBinding | null): Piece | null {
+    const action = actionFor(binding)
+    if (!action) return null
+    const step = action.steps.length === 1 && action.onSuccess.length === 0 && action.onFailure.length === 0 ? action.steps[0] : undefined
+    if (step?.type === 'navigate') return 'route'
+    if (step?.type === 'feature') return 'screen'
+    return 'action'
+  }
+
+  function actionFor(binding: NodeBinding | null) {
+    if (!binding?.actionId) return undefined
+    return spec.screens.find((screen) => screen.id === binding.screenId)?.actions.find((action) => action.id === binding.actionId)
   }
 
   function mappingPiece(id: string, binding: NodeBinding | null, screenId: string): HTMLElement {
@@ -592,6 +738,44 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     body.dataset.actionPiece = 'true'
     appendActionFields(body, binding, screenId)
     return piece('action', id, body)
+  }
+
+  function routePiece(id: string, binding: NodeBinding | null, screenId: string): HTMLElement {
+    const body = document.createElement('div')
+    const action = actionFor(binding)
+    const step = action?.steps[0]?.type === 'navigate' ? action.steps[0] : undefined
+    const targets = spec.screens.map((screen) => screen.id).filter((screen) => screen !== screenId || screen === step?.screenId)
+    if (targets.length === 0) body.append(note('Add another screen, then choose the route this click opens.'))
+    else body.append(field('Screen', select('route-screen', ['', ...targets], step && targets.includes(step.screenId) ? step.screenId : '', false, { '': 'Choose', ...screenLabels() })))
+    return piece('route', id, body)
+  }
+
+  function screenPiece(id: string, binding: NodeBinding | null, screenId: string): HTMLElement {
+    const body = document.createElement('div')
+    body.append(note(screenId ? 'Same route. Clicking this shows another frame.' : 'Choose a screen, then pick the frame this click shows.'))
+    const targetId = pickedFrames.get(id) ?? frameNodeFor(binding, screenId)
+    if (framePick === id) body.append(note('Select a frame on the canvas.'))
+    else if (targetId) {
+      const name = host.file()?.nodes[targetId]?.name || targetId
+      body.append(note(foreignFrame(targetId, screenId) ? `${name} belongs to another screen.` : name))
+    }
+    const pick = button('pick-frame', targetId ? 'Change frame' : 'Pick frame')
+    pick.dataset.nodeId = id
+    body.append(pick)
+    const block = piece('screen', id, body)
+    if (targetId) block.dataset.frameNode = targetId
+    return block
+  }
+
+  function frameNodeFor(binding: NodeBinding | null, screenId: string): string | null {
+    const action = actionFor(binding)
+    const step = action?.steps[0]?.type === 'feature' ? action.steps[0] : undefined
+    if (!step) return null
+    return spec.screens.find((screen) => screen.id === screenId)?.frames.find((frame) => frame.featureName === step.featureName)?.nodeId ?? null
+  }
+
+  function foreignFrame(node: string, screenId: string): boolean {
+    return spec.screens.some((screen) => screen.id !== screenId && screen.frames.some((frame) => frame.nodeId === node))
   }
 
   function repeatPiece(id: string, binding: NodeBinding | null, screenId: string): HTMLElement {
@@ -720,12 +904,20 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   }
 
   function apiChoices(screenId: string): HTMLElement {
-    const block = document.createElement('div')
+    const block = document.createElement('details')
     block.className = 'api-block'
-    const title = document.createElement('p')
-    title.className = 'layer-caption'
+    block.open = apisOpen
+    const summary = document.createElement('summary')
+    const title = document.createElement('span')
     title.textContent = 'APIs'
-    block.append(title)
+    summary.append(title)
+    summary.title = apisOpen ? 'Minimize APIs' : 'Maximize APIs'
+    block.append(summary)
+    block.addEventListener('toggle', () => {
+      if (applying) return
+      apisOpen = block.open
+      summary.title = apisOpen ? 'Minimize APIs' : 'Maximize APIs'
+    })
     if (!screenId) {
       block.append(note('Choose a screen, then pick the APIs that fill it.'))
       return block
@@ -736,6 +928,12 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
     const screen = spec.screens.find((item) => item.id === screenId)
     const chosen = new Set((screen?.queries ?? []).map((query) => query.operationId))
+    if (chosen.size > 0) {
+      const count = document.createElement('span')
+      count.className = 'api-count'
+      count.textContent = String(chosen.size)
+      summary.append(count)
+    }
     const list = document.createElement('div')
     list.className = 'api-list'
     for (const operation of spec.operations) {
@@ -851,7 +1049,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const marks = [
       binding?.path?.startsWith('server.') ? 'Mapped' : '',
       (binding?.selectedRuleIds?.length ?? 0) > 0 ? 'Rules' : '',
-      binding?.actionId ? 'Action' : '',
+      clickMark(id, binding),
       binding?.repeatOf ? 'List' : '',
       binding?.note ? 'Note' : ''
     ].filter((mark) => mark !== '')
@@ -862,6 +1060,14 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       badges.append(badge)
     }
     return badges
+  }
+
+  function clickMark(id: string, binding: NodeBinding | null): string {
+    const click = pendingClick(id) ?? clickPiece(binding)
+    if (click === 'route') return 'Route'
+    if (click === 'screen') return 'State'
+    if (click === 'action') return 'Action'
+    return ''
   }
 
   function appendActionFields(block: HTMLElement, binding: NodeBinding | null, screenId: string): void {
@@ -992,15 +1198,26 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       paint()
       return
     }
+    if (action === 'pick-frame' && target.dataset.nodeId) {
+      framePick = target.dataset.nodeId
+      host.setStatus('Select the frame this click should show.')
+      paint()
+      return
+    }
     if (action === 'remove-piece' && target.dataset.nodeId && isPiece(target.dataset.piece ?? '')) {
       const id = target.dataset.nodeId
       const kind = target.dataset.piece as Piece
       pending.get(id)?.delete(kind)
+      if (kind === 'screen') pickedFrames.delete(id)
+      if (framePick === id) framePick = null
       const card = target.closest<HTMLElement>('[data-layer-node]')
       target.closest<HTMLElement>('[data-piece]')?.remove()
+      const savedClick = clickPiece(bindingFor(spec, id))
       const screenId = activeScreenId()
-      if (card && screenId) saveLayerCard(card, screenId)
-      void persist(elements.behaviorForm)
+      if (card && screenId && !(CLICK_PIECES.includes(kind) && savedClick !== kind)) {
+        saveLayerCard(card, screenId)
+        void persist(elements.behaviorForm)
+      }
       paint()
       return
     }
@@ -1103,7 +1320,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
 
   function commitBehavior(origin?: string): void {
     commitHeader()
-    const layerFields = new Set(['field', 'choose-rule', 'repeat-field', 'note', 'event', 'outcome', 'call-operation', 'navigate-screen', 'state-target', 'state-value'])
+    const layerFields = new Set(['field', 'choose-rule', 'repeat-field', 'note', 'event', 'outcome', 'call-operation', 'navigate-screen', 'route-screen', 'state-target', 'state-value'])
     if (panel === 'binding' && origin && layerFields.has(origin) && saveBinding()) return
     void persist(elements.behaviorForm)
   }
@@ -1135,12 +1352,21 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const validation = card.querySelector<HTMLElement>('[data-piece="validation"]')
     const selectedRuleIds = validation ? [...validation.querySelectorAll<HTMLInputElement>('input[name="choose-rule"]:checked')].map((input) => input.value) : []
     const action = card.querySelector<HTMLElement>('[data-piece="action"]')
+    const route = card.querySelector<HTMLElement>('[data-piece="route"]')
+    const state = card.querySelector<HTMLElement>('[data-piece="screen"]')
     const outcome = action ? valueOf(action, 'outcome') : ''
     const eventName = action ? valueOf(action, 'event') : ''
     const event = EVENTS.includes(eventName as NodeEvent) ? (eventName as NodeEvent) : 'click'
     const previousAction = existing?.actionId
-    const actionId = action && outcome ? writeButtonAction(action, screenId, previousAction, event, id) : undefined
-    if (!action || !outcome) retireAction(screenId, previousAction, id)
+    const previousFeature = featureNameOf(screenId, previousAction)
+    const savedClick = clickPiece(existing)
+    let actionId: string | undefined
+    if (action && outcome) actionId = writeButtonAction(action, screenId, previousAction, event, id)
+    else if (route) actionId = keepOrWriteRoute(route, screenId, previousAction, id, savedClick)
+    else if (state) actionId = keepOrWriteState(state, screenId, previousAction, id, savedClick)
+    else retireAction(screenId, previousAction, id)
+    const nextFeature = featureNameOf(screenId, actionId)
+    if (previousFeature && previousFeature !== nextFeature) dropUnusedFrame(screenId, previousFeature)
     const repeat = card.querySelector<HTMLElement>('[data-piece="repeat"]')
     const repeatOf = repeat ? serverField(valueOf(repeat, 'repeat-field')) : undefined
     const custom = card.querySelector<HTMLElement>('[data-piece="custom"]')
@@ -1195,6 +1421,87 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const actions = screen.actions.some((action) => action.id === id) ? screen.actions.map((action) => (action.id === id ? next : action)) : [...screen.actions, next]
     spec = updateScreen(spec, { ...spec.screens.find((item) => item.id === screenId)!, actions })
     return id
+  }
+
+  function keepOrWriteRoute(card: HTMLElement, screenId: string, previousAction: string | undefined, ownerId: string, savedClick: Piece | null): string | undefined {
+    if (valueOf(card, 'route-screen')) return writeRouteAction(card, screenId, previousAction, ownerId)
+    if (savedClick === 'route') {
+      retireAction(screenId, previousAction, ownerId)
+      return undefined
+    }
+    return previousAction
+  }
+
+  function keepOrWriteState(card: HTMLElement, screenId: string, previousAction: string | undefined, ownerId: string, savedClick: Piece | null): string | undefined {
+    if (card.dataset.frameNode) return writeStateAction(card, screenId, previousAction, ownerId)
+    if (savedClick === 'screen') {
+      retireAction(screenId, previousAction, ownerId)
+      return undefined
+    }
+    return previousAction
+  }
+
+  function writeRouteAction(card: HTMLElement, screenId: string, previousAction: string | undefined, ownerId: string): string | undefined {
+    const target = valueOf(card, 'route-screen')
+    if (!target || !spec.screens.some((screen) => screen.id === target)) {
+      retireAction(screenId, previousAction, ownerId)
+      return undefined
+    }
+    return storeClick(screenId, previousAction, { type: 'navigate', screenId: target })
+  }
+
+  function writeStateAction(card: HTMLElement, screenId: string, previousAction: string | undefined, ownerId: string): string | undefined {
+    const node = card.dataset.frameNode
+    const screen = spec.screens.find((item) => item.id === screenId)
+    if (!node || !screen || foreignFrame(node, screenId)) {
+      retireAction(screenId, previousAction, ownerId)
+      return undefined
+    }
+    const featureName = ensureStateFrame(screenId, node)
+    return storeClick(screenId, previousAction, { type: 'feature', featureName })
+  }
+
+  function ensureStateFrame(screenId: string, nodeId: string): string {
+    const current = spec.screens.find((item) => item.id === screenId)
+    if (!current) return slug(host.file()?.nodes[nodeId]?.name || 'state')
+    const existing = current.frames.find((frame) => frame.nodeId === nodeId)
+    if (existing) return existing.featureName
+    const used = new Set(current.frames.map((frame) => frame.featureName))
+    const base = slug(host.file()?.nodes[nodeId]?.name || 'state')
+    let featureName = base
+    let index = 2
+    while (used.has(featureName)) {
+      featureName = `${base}-${index}`
+      index += 1
+    }
+    spec = updateScreen(spec, { ...current, frames: [...current.frames, { nodeId, role: 'custom', featureName }] })
+    return featureName
+  }
+
+  function storeClick(screenId: string, previousAction: string | undefined, step: ActionStep): string | undefined {
+    const screen = spec.screens.find((item) => item.id === screenId)
+    if (!screen) return undefined
+    const id = previousAction && screen.actions.some((action) => action.id === previousAction) ? previousAction : createId('action')
+    const next = { id, name: 'click', steps: [step], onSuccess: [], onFailure: [] }
+    const actions = screen.actions.some((action) => action.id === id) ? screen.actions.map((action) => (action.id === id ? next : action)) : [...screen.actions, next]
+    spec = updateScreen(spec, { ...spec.screens.find((item) => item.id === screenId)!, actions })
+    return id
+  }
+
+  function featureNameOf(screenId: string, actionId: string | undefined): string | null {
+    if (!actionId) return null
+    const action = spec.screens.find((screen) => screen.id === screenId)?.actions.find((item) => item.id === actionId)
+    const step = action?.steps.length === 1 && action.onSuccess.length === 0 && action.onFailure.length === 0 ? action.steps[0] : undefined
+    return step?.type === 'feature' ? step.featureName : null
+  }
+
+  function dropUnusedFrame(screenId: string, featureName: string): void {
+    const screen = spec.screens.find((item) => item.id === screenId)
+    const frame = screen?.frames.find((item) => item.featureName === featureName)
+    if (!screen || !frame || frame.role !== 'custom' || /^feature-\d+$/.test(featureName)) return
+    const used = spec.screens.some((item) => item.actions.some((action) => [...action.steps, ...action.onSuccess, ...action.onFailure].some((step) => step.type === 'feature' && step.featureName === featureName)))
+    if (used) return
+    spec = updateScreen(spec, { ...screen, frames: screen.frames.filter((item) => item.featureName !== featureName || item.nodeId !== frame.nodeId) })
   }
 
   function retireAction(screenId: string, actionId: string | undefined, ownerId: string): void {
@@ -1296,6 +1603,10 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const dot = rest.indexOf('.')
     if (dot <= 0 || dot === rest.length - 1) return null
     return { queryId: rest.slice(0, dot), responsePath: rest.slice(dot + 1) }
+  }
+
+  function slug(value: string): string {
+    return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'state'
   }
 
   function screenLabels(): Record<string, string> {
@@ -1523,6 +1834,19 @@ function fileInput(id: string): HTMLInputElement {
   input.hidden = true
   document.body.append(input)
   return input
+}
+
+function documentBody(value: string): HTMLElement {
+  const label = document.createElement('label')
+  label.className = 'document-body'
+  const span = document.createElement('span')
+  span.textContent = 'Content'
+  const area = document.createElement('textarea')
+  area.name = 'document-text'
+  area.rows = 8
+  area.value = value
+  label.append(span, area)
+  return label
 }
 
 function heading(text: string): HTMLElement {

@@ -1,0 +1,9 @@
+This run is for screen-01 on route /route-01, the Dashboard-1 frame on the Design page. Search for... is required and must be an email. On changing Search for..., call GET /customers.
+
+On clicking Get template, call GET /templates. If successful, navigate to Dashboard. If it fails, show an error.
+
+On submitting Create report, call POST /reports. If successful, navigate to Dashboard. If Create report fails, show an error. If two Create report buttons are visible, ask which one to use.
+
+On selecting Select date, call GET /invoices. On clicking Export data, call GET /invoices. On clicking View report, call GET /audit. On clicking Export beside Users by country, call GET /invoices.
+
+While the dashboard is loading, show a loading state. If the dashboard has no rows, show an empty state. If Export data succeeds, show a success state.

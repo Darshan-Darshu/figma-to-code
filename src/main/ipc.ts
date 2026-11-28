@@ -4,8 +4,8 @@ import type { EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
 import { emptyProject, loadProject } from '../shared/annotation/index.js'
-import { isIntentInput, type IntentResult } from '../shared/agent.js'
-import { parseAnnotationIntent } from './agent/ollama.js'
+import { isIntentInput, isRetrieveInput, isVisionInput, type IntentResult, type RetrieveResult, type VisionResult } from '../shared/agent.js'
+import { matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './agent/ollama.js'
 import { FigmaApiError, RATE_LIMIT_MESSAGE, withFigmaRequestContext } from './figma/client.js'
 import { readEditsFile, readSpecFile, writeEditsFile } from './figma/edits.js'
 import { saveAnnotationProject } from './figma/spec-store.js'
@@ -198,6 +198,16 @@ export function registerFigmaIpc(userData: string): void {
   ipcMain.handle('agent:intent', async (_event, input: unknown): Promise<IntentResult> => {
     if (!isIntentInput(input)) return { ok: false, message: 'Enter a screen name, a brief, and the APIs to use.' }
     return parseAnnotationIntent(input)
+  })
+
+  ipcMain.handle('agent:vision', async (_event, input: unknown): Promise<VisionResult> => {
+    if (!isVisionInput(input)) return { ok: false, message: 'The frame image could not be matched.' }
+    return matchAnnotationVision(input, { cacheDir })
+  })
+
+  ipcMain.handle('agent:retrieve', async (_event, input: unknown): Promise<RetrieveResult> => {
+    if (!isRetrieveInput(input)) return { ok: false, message: 'Documents could not be searched.' }
+    return retrieveDocuments(input)
   })
 
   ipcMain.handle('figma:export-node', async (_event, input: unknown): Promise<ExportNodeResult> => {

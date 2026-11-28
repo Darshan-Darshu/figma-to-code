@@ -57,6 +57,11 @@ const viewer = mountViewer(
     addRule: required('#add-rule'),
     rulePane: required('#rule-pane'),
     ruleEmpty: required('#rule-empty'),
+    documentList: required('#document-list'),
+    addDocument: required('#add-document'),
+    importDocument: required('#import-document'),
+    documentPane: required('#document-pane'),
+    documentEmpty: required('#document-empty'),
     annotationEmpty: required('#annotation-empty'),
     agentLayer: required('#agent-layer'),
     agentModal: required('#agent-modal'),
@@ -87,8 +92,8 @@ pageSearchButton.addEventListener('click', () => {
 })
 
 bindTabs(
-  [required('#sidebar-tab-design'), required('#sidebar-tab-api'), required('#sidebar-tab-rules')],
-  [required('#sidebar-design'), required('#sidebar-api'), required('#sidebar-rules')]
+  [required('#sidebar-tab-design'), required('#sidebar-tab-api'), required('#sidebar-tab-rules'), required('#sidebar-tab-documents')],
+  [required('#sidebar-design'), required('#sidebar-api'), required('#sidebar-rules'), required('#sidebar-documents')]
 )
 bindTabs(
   [required('#inspector-tab-design'), required('#inspector-tab-inspect'), required('#inspector-tab-annotation')],

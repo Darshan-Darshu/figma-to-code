@@ -71,6 +71,78 @@ describe('parseIntent', () => {
     assert.match(parsed.warnings[0], /GET \/api\/secret/)
   })
 
+  it('reads a call that names the control without a kind', () => {
+    const parsed = parseIntent(
+      {
+        mentions: [{ 'control label': 'Create report', method: 'GET', path: '/page', frame: 'success navigation' }]
+      },
+      {
+        brief: 'On clicking Create report, call GET /page.',
+        operations: [{ id: 'op', method: 'GET', path: '/page', name: 'getPage' }]
+      }
+    )
+
+    assert.equal(parsed.error, null)
+    assert.deepEqual(parsed.warnings, [])
+    assert.deepEqual(parsed.intent.mentions, [
+      { kind: 'control', label: 'Create report', event: 'click' },
+      { kind: 'call', method: 'GET', path: '/page', controlLabel: 'Create report' }
+    ])
+  })
+
+  it('keeps a label that is named only in the selected document', () => {
+    const parsed = parseIntent(
+      {
+        mentions: [
+          { kind: 'control', label: 'Create report', event: 'click' },
+          { kind: 'call', method: 'GET', path: '/page', controlLabel: 'Create report' }
+        ]
+      },
+      {
+        brief: 'Prepare the dashboard.',
+        notes: 'Create report calls GET /page.',
+        operations: [{ id: 'op', method: 'GET', path: '/page', name: 'getPage' }]
+      }
+    )
+
+    assert.equal(parsed.error, null)
+    assert.deepEqual(parsed.intent.mentions, [
+      { kind: 'control', label: 'Create report', event: 'click' },
+      { kind: 'call', method: 'GET', path: '/page', controlLabel: 'Create report' }
+    ])
+  })
+
+  it('keeps a route and a screen change and names their controls', () => {
+    const parsed = parseIntent(
+      {
+        mentions: [
+          { kind: 'route', label: 'Dashboard', controlLabel: 'Settings' },
+          { kind: 'state', label: 'Orders', controlLabel: 'Orders' }
+        ]
+      },
+      { brief: 'Clicking Settings opens Dashboard. Clicking Orders shows the Orders frame.', operations: [] }
+    )
+
+    assert.equal(parsed.error, null)
+    assert.deepEqual(parsed.warnings, [])
+    assert.deepEqual(parsed.intent.mentions, [
+      { kind: 'control', label: 'Settings', event: 'click' },
+      { kind: 'route', label: 'Dashboard', controlLabel: 'Settings' },
+      { kind: 'control', label: 'Orders', event: 'click' },
+      { kind: 'state', label: 'Orders', controlLabel: 'Orders' }
+    ])
+  })
+
+  it('drops a route whose screen is not named in the brief', () => {
+    const parsed = parseIntent(
+      { mentions: [{ kind: 'route', label: 'Dashboard', controlLabel: 'Settings' }] },
+      { brief: 'Clicking Settings opens the next page.', operations: [] }
+    )
+
+    assert.equal(parsed.intent.mentions.length, 0)
+    assert.equal(parsed.warnings.length, 1)
+  })
+
   it('rejects a document that is not a mentions object', () => {
     const parsed = parseIntent({ nodeId: '1:2' }, input)
     assert.equal(parsed.intent.mentions.length, 0)

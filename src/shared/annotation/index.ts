@@ -17,6 +17,7 @@ export {
   emptyScreenState,
   nextOperationId,
   operationReferences,
+  removeDocument,
   removeRule,
   removeScreen,
   removeStore,
@@ -25,6 +26,7 @@ export {
   upsertAuthProfile,
   upsertBinding,
   upsertComponent,
+  upsertDocument,
   upsertRule,
   upsertStore,
   upsertTag
@@ -53,6 +55,7 @@ export type {
   NodeRole,
   OperationParameter,
   SchemaNode,
+  ProjectDocument,
   ProjectStore,
   RuleEffect,
   ScreenAction,

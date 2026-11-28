@@ -6,6 +6,7 @@ import type {
   CodeScreen,
   ComponentContract,
   NodeBinding,
+  ProjectDocument,
   ProjectStore,
   ScreenState,
   SemanticTag
@@ -25,6 +26,7 @@ export function emptyProject(fileKey: string): AnnotationProject {
     operations: [],
     tags: [],
     rules: [],
+    documents: [],
     stores: [],
     screens: [],
     bindings: [],
@@ -139,6 +141,14 @@ export function upsertRule(project: AnnotationProject, rule: BusinessRule): Anno
 
 export function removeRule(project: AnnotationProject, ruleId: string): AnnotationProject {
   return { ...project, rules: project.rules.filter((rule) => rule.id !== ruleId) }
+}
+
+export function upsertDocument(project: AnnotationProject, document: ProjectDocument): AnnotationProject {
+  return { ...project, documents: replaceById(project.documents, document) }
+}
+
+export function removeDocument(project: AnnotationProject, documentId: string): AnnotationProject {
+  return { ...project, documents: project.documents.filter((document) => document.id !== documentId) }
 }
 
 export function upsertStore(project: AnnotationProject, store: ProjectStore): AnnotationProject {

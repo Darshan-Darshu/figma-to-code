@@ -63,7 +63,7 @@ Files:
 Work:
 
 - `POST http://127.0.0.1:11434/api/chat` as specified in `02-ollama.md`.
-- Model name from `OLLAMA_MODEL`, default `qwen2.5:7b`.
+- Model name from `OLLAMA_MODEL`, default `qwen2.5:14b`.
 - Validate the handler input. Parse and retry once. Timeout at 60 seconds.
 - Expose `parseAnnotationIntent` on `window.api`.
 
@@ -90,18 +90,22 @@ Work:
 
 Manual check once the app is running: page mode on a login page, then selection mode on the Email group, and confirm that Email is annotated while the Login button is listed as outside.
 
-## Slice 5 — Image fallback
+## Slice 5 — Brief, page, documents, image
 
 Files:
 
-- `src/shared/annotation/agent/ground.ts`
-- `src/main/agent/ollama.ts` for a second, optional call
+- `src/shared/annotation/agent/evidence.ts`
+- `src/shared/annotation/agent/activity.ts`
+- `src/shared/annotation/agent/ground.ts` for `visionOffers`
+- `src/shared/annotation/agent/decide.ts`
+- `src/main/agent/ollama.ts` for `agent:vision` and `agent:retrieve`
+- `src/renderer/agent-modal.ts` and `src/renderer/index.html` for the page header and the stage list
 
 Work:
 
-- Only when a mention is still ambiguous or its leading card is generic and has no text and no variant label.
-- Send the two leading cards' names, bounds, and image URLs if `renderNodes` already produced them. Ask the model to pick one id from those two.
-- Reject any id that was not in the pair.
-- If the images are missing, leave the mention unresolved for the question list.
+- The brief is parsed with notes limited to checked-document passages that mention this screen or a selected API. The canvas page comes from the page button and is shown as `Page · Design`. The annotation screen is still chosen in the dialog.
+- When more than four of those passages match, `agent:retrieve` ranks that filtered set with `nomic-embed-text`. `applyDocumentEvidence` reads the same passages and can add required, email format, or a checked call only when the passage states them.
+- Text grounding then ranks the enriched mentions. One vision call sends the cached frame PNG and the top candidates. `decide` merges the text winner and the image pick.
+- The dialog lists Brief, Page, Documents, Layers, Image, and Decision as each one finishes.
 
-This slice does not run for cards that structural grounding already marked `ready`.
+This slice does not render a new screenshot and does not call the Figma API.

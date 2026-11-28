@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { IntentInput } from '../../shared/agent.ts'
-import { parseAnnotationIntent } from './ollama.ts'
+import type { IntentInput, VisionInput } from '../../shared/agent.ts'
+import { designAssetUrl } from '../figma/design-url.ts'
+import { chooseVisionModel, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
 
 const brief =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -36,6 +37,17 @@ describe('parseAnnotationIntent', () => {
     if (!result.ok) return
     assert.equal(result.intent.mentions.length, 6)
     assert.equal(result.warnings.length, 0)
+  })
+
+  it('asks the model for a direct route and a same-route screen change', async () => {
+    let system = ''
+    await parseAnnotationIntent(input, async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] }
+      system = body.messages[0]?.content ?? ''
+      return jsonResponse({ message: { content: JSON.stringify(loginMentions) } })
+    })
+    assert.match(system, /"kind":"route"/)
+    assert.match(system, /"kind":"state"/)
   })
 
   it('rejects a mention that includes a node id', async () => {
@@ -110,6 +122,111 @@ describe('parseAnnotationIntent', () => {
 
     assert.equal(calls, 0)
     assert.deepEqual(result, { ok: false, message: 'Enter a screen name, a brief, and the APIs to use.' })
+  })
+})
+
+describe('notes and vision', () => {
+  it('adds Notes only when the notes are non-empty', async () => {
+    const messages: string[] = []
+    const capture = async (_url: string | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] }
+      messages.push(body.messages[1]?.content ?? '')
+      return jsonResponse({ message: { content: JSON.stringify(loginMentions) } })
+    }
+    await parseAnnotationIntent({ ...input, notes: '  ' }, capture)
+    await parseAnnotationIntent({ ...input, notes: 'Email maps to the login body.' }, capture)
+    assert.equal(messages[0]?.includes('Notes:'), false)
+    assert.match(messages[1] ?? '', /Notes:\nEmail maps to the login body\./)
+  })
+
+  it('shortens notes and warns once', async () => {
+    const result = await parseAnnotationIntent({ ...input, notes: 'x'.repeat(16_001) }, async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { messages: { content: string }[] }
+      assert.equal(body.messages[1]?.content.includes('x'.repeat(16_001)), false)
+      assert.match(body.messages[1]?.content ?? '', /Notes:\nx{16000}(\n|$)/)
+      return jsonResponse({ message: { content: JSON.stringify({ mentions: [] }) } })
+    })
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.warnings, ['Notes were shortened to 16000 characters.'])
+  })
+
+  it('drops a vision id that was not offered and skips when no vision model is installed', async () => {
+    const offer = { key: 'control:login:0', label: 'Login', candidates: [{ nodeId: '2:8', nodeName: 'Login', bounds: null }] }
+    const visionInput: VisionInput = { imageUrl: designAssetUrl('AbCd', '1', '1:2', 'png'), offers: [offer] }
+    const seen: string[] = []
+    const matched = await matchAnnotationVision(visionInput, {
+      cacheDir: '/tmp/cache',
+      visionModel: null,
+      readFile: async () => Buffer.from('png'),
+      fetchImpl: async (url, init) => {
+        seen.push(String(url))
+        if (String(url).endsWith('/api/tags')) return jsonResponse({ models: [{ name: 'qwen3-vl:8b', capabilities: ['completion'] }] })
+        const body = JSON.parse(String(init?.body)) as { think?: boolean }
+        assert.equal(body.think, false)
+        return jsonResponse({ message: { content: JSON.stringify({ picks: [{ key: offer.key, nodeId: '9:9' }, { key: offer.key, nodeId: '2:8' }] }) } })
+      }
+    })
+    assert.deepEqual(seen, ['http://127.0.0.1:11434/api/tags', 'http://127.0.0.1:11434/api/chat'])
+    assert.equal(matched.ok, true)
+    if (!matched.ok) return
+    assert.deepEqual(matched.picks, [{ key: offer.key, nodeId: '2:8' }])
+    assert.equal(matched.note, null)
+
+    const skipped = await matchAnnotationVision(visionInput, {
+      cacheDir: '/tmp/cache',
+      visionModel: null,
+      readFile: async () => Buffer.from('png'),
+      fetchImpl: async (url) => {
+        assert.match(String(url), /\/api\/tags$/)
+        return jsonResponse({ models: [{ name: 'qwen2.5:14b', capabilities: ['completion'] }] })
+      }
+    })
+    assert.deepEqual(skipped, { ok: true, picks: [], note: 'Image matching skipped. Pull qwen3-vl:8b to enable it.' })
+  })
+
+  it('prefers an instruct vision tag over a thinking tag', () => {
+    const chosen = chooseVisionModel(
+      [
+        { name: 'qwen3-vl:8b', capabilities: ['thinking'] },
+        { name: 'qwen3-vl:8b-instruct', capabilities: ['completion'] }
+      ],
+      ''
+    )
+    assert.equal(chosen, 'qwen3-vl:8b-instruct')
+  })
+})
+
+describe('retrieveDocuments', () => {
+  it('returns the closer chunk and does not embed an empty document list', async () => {
+    let calls = 0
+    const empty = await retrieveDocuments({ query: 'Get template', labels: [], documents: [] }, async () => {
+      calls += 1
+      return jsonResponse({})
+    })
+    assert.equal(calls, 0)
+    assert.deepEqual(empty, { ok: true, passages: [], note: 'No documents in the Document tab.' })
+
+    const matched = await retrieveDocuments(
+      {
+        query: 'Get template',
+        labels: ['Get template'],
+        documents: [
+          { name: 'login.md', text: 'near' },
+          { name: 'other.md', text: 'far' }
+        ]
+      },
+      async (url, init) => {
+        if (String(url).endsWith('/api/tags')) return jsonResponse({ models: [{ name: 'nomic-embed-text:latest' }] })
+        const body = JSON.parse(String(init?.body)) as { input: string[] }
+        const embeddings = body.input.map((text, index) => (index === 0 || text === 'near' ? [1, 0] : [0, 1]))
+        return jsonResponse({ embeddings })
+      }
+    )
+    assert.equal(matched.ok, true)
+    if (!matched.ok) return
+    assert.equal(matched.passages[0]?.documentName, 'login.md')
+    assert.equal(matched.passages[0]?.text, 'near')
   })
 })
 

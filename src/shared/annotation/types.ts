@@ -256,6 +256,12 @@ export interface ComponentContract {
   events: { name: string }[]
 }
 
+export interface ProjectDocument {
+  id: string
+  name: string
+  text: string
+}
+
 export interface AnnotationProject {
   schemaVersion: typeof ANNOTATION_SCHEMA_VERSION
   fileKey: string
@@ -265,6 +271,7 @@ export interface AnnotationProject {
   operations: CatalogOperation[]
   tags: SemanticTag[]
   rules: BusinessRule[]
+  documents: ProjectDocument[]
   stores: ProjectStore[]
   screens: CodeScreen[]
   bindings: NodeBinding[]

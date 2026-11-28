@@ -106,6 +106,25 @@ describe('annotation migration', () => {
   it('rejects a document for another file', () => {
     assert.equal(loadProject({ schemaVersion: 2, fileKey: 'other' }, fileKey).corrupt, true)
   })
+
+  it('keeps named project documents and skips an incomplete one', () => {
+    const loaded = loadProject(
+      {
+        schemaVersion: 2,
+        fileKey,
+        documents: [
+          { id: 'doc-1', name: 'login.md', text: 'Email maps to email.' },
+          { id: '', name: 'bad', text: 'x' }
+        ]
+      },
+      fileKey
+    )
+    assert.equal(loaded.corrupt, false)
+    assert.equal(loaded.project.documents.length, 1)
+    assert.equal(loaded.project.documents[0]?.name, 'login.md')
+    assert.equal(loaded.project.documents[0]?.text, 'Email maps to email.')
+    assert.ok(loaded.warnings.some((warning) => warning.includes('document')))
+  })
 })
 
 describe('api catalog', () => {
