@@ -1,0 +1,168 @@
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { inside, reviewEdit, reviewGit, reviewShell } = require('./allow')
+const browser = require('./browser')
+const { placeScaffold } = require('./scaffold-copy')
+
+const revealed = new Set()
+
+function resetTools() {
+  revealed.clear()
+  browser.reset()
+}
+
+async function executeTool(vscode, folder, blueprint, request) {
+  const input = request.input || {}
+  try {
+    if (request.name === 'read_file') return readFile(folder, input.path)
+    if (request.name === 'list_tree') return listTree(folder, input.path || '.')
+    if (request.name === 'edit_file') return editFile(vscode, folder, input)
+    if (request.name === 'diagnostics') return diagnostics(vscode, folder, input.paths)
+    if (request.name === 'shell') return runShell(vscode, folder, blueprint, input)
+    if (request.name === 'ensure_dir') return ensureDir(folder, input.path)
+    if (request.name === 'browser') return browser.act(vscode, folder, input)
+    if (request.name === 'git_commit') return commit(folder, input)
+    return { ok: false, text: 'Unknown tool.' }
+  } catch (error) {
+    return { ok: false, text: error instanceof Error ? error.message : 'The tool failed.' }
+  }
+}
+
+function readFile(folder, relative) {
+  if (!inside(folder, relative)) return { ok: false, text: `Rejected ${relative}.` }
+  const file = path.resolve(folder, relative)
+  if (!fs.existsSync(file)) return { ok: true, text: '' }
+  return { ok: true, text: fs.readFileSync(file, 'utf8') }
+}
+
+function listTree(folder, relative) {
+  if (relative !== '.' && !inside(folder, relative)) return { ok: false, text: `Rejected ${relative}.` }
+  const dir = relative === '.' ? folder : path.resolve(folder, relative)
+  if (!fs.existsSync(dir)) return { ok: true, text: '' }
+  if (relative === '.') return { ok: true, text: fs.readdirSync(dir).filter((name) => name !== 'node_modules').join('\n') }
+  const lines = []
+  const walk = (current, prefix) => {
+    if (lines.length >= 200) return
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) walk(path.join(current, entry.name), rel)
+      else lines.push(`${relative}/${rel}`.replace(/^\.\//, ''))
+    }
+  }
+  walk(dir, '')
+  return { ok: true, text: lines.join('\n') }
+}
+
+async function editFile(vscode, folder, input) {
+  const allow = String(input.allow || '').split('\n').filter(Boolean)
+  const rejection = reviewEdit(folder, input.path, allow)
+  if (rejection) return { ok: false, text: rejection }
+  const file = vscode.Uri.file(path.join(folder, input.path))
+  const edit = new vscode.WorkspaceEdit()
+  try {
+    const document = await vscode.workspace.openTextDocument(file)
+    const full = new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length))
+    edit.replace(file, full, input.contents || '')
+  } catch {
+    edit.createFile(file, { overwrite: true, contents: Buffer.from(input.contents || '', 'utf8') })
+  }
+  const applied = await vscode.workspace.applyEdit(edit)
+  if (!applied) return { ok: false, text: `Could not write ${input.path}.` }
+  const written = await vscode.workspace.openTextDocument(file)
+  if (written.isDirty) {
+    const saved = await written.save()
+    if (!saved) return { ok: false, text: `Could not save ${input.path}.` }
+  }
+  if (!revealed.has(input.path)) {
+    revealed.add(input.path)
+    const document = await vscode.workspace.openTextDocument(file)
+    await vscode.window.showTextDocument(document, { preview: false, viewColumn: vscode.ViewColumn.One })
+  }
+  return { ok: true, text: `Wrote ${input.path}.` }
+}
+
+async function diagnostics(vscode, folder, pathsValue) {
+  const files = String(pathsValue || '').split('\n').filter(Boolean).filter((file) => inside(folder, file))
+  const uris = files.map((file) => vscode.Uri.file(path.resolve(folder, file)))
+  await warmLanguageServer(vscode, uris)
+  const wanted = new Set(uris.map((uri) => uri.fsPath))
+  const lines = []
+  for (const [uri, items] of vscode.languages.getDiagnostics()) {
+    if (!wanted.has(uri.fsPath)) continue
+    const relative = path.relative(folder, uri.fsPath)
+    for (const item of items) {
+      if (item.severity !== vscode.DiagnosticSeverity.Error) continue
+      lines.push(`${relative}:${item.range.start.line + 1}:${item.range.start.character + 1}: ${item.message}`)
+    }
+  }
+  return { ok: true, text: lines.join('\n') }
+}
+
+function warmLanguageServer(vscode, uris) {
+  const work = Promise.all(uris.map(async (uri) => {
+    try {
+      await vscode.workspace.openTextDocument(uri)
+      if (vscode.commands?.executeCommand) await vscode.commands.executeCommand('vscode.executeDocumentSymbolProvider', uri)
+    } catch {
+      // A task file can be missing until the model writes it.
+    }
+  }))
+  return Promise.race([work, delay(5000)])
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function runShell(vscode, folder, blueprint, input) {
+  const args = String(input.args || '').split('\n').filter(Boolean)
+  let config
+  try {
+    config = JSON.parse(fs.readFileSync(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8'))
+  } catch {
+    return { ok: false, text: 'Rejected command.' }
+  }
+  const rejection = reviewShell(input.role === 'model' ? 'model' : 'session', input.command, args, config)
+  if (rejection) return { ok: false, text: rejection }
+  const line = [input.command, ...args].join(' ')
+  const createLine = [config.create?.command, ...(config.create?.args || [])].join(' ')
+  if (line === createLine) return createProject(vscode, folder, input.command, args)
+  const result = await browser.runTerminal(vscode, folder, 'Generation', input.command, args)
+  return { ok: result.code === 0, text: result.text }
+}
+
+async function createProject(vscode, folder, command, args) {
+  const scaffold = fs.mkdtempSync(path.join(os.tmpdir(), `${path.basename(folder)}-`))
+  const argv = args.includes('--no-interactive') ? args : [...args, '--no-interactive']
+  try {
+    const result = await browser.runTerminal(vscode, scaffold, 'Generation', command, argv, path.join(folder, '.generation'))
+    if (result.code !== 0) return { ok: false, text: result.text }
+    if (!fs.existsSync(path.join(scaffold, 'package.json'))) return { ok: false, text: 'The React project was not created.' }
+    placeScaffold(scaffold, folder, packageName(folder))
+    return { ok: true, text: 'Created the React project.' }
+  } finally {
+    fs.rmSync(scaffold, { recursive: true, force: true })
+  }
+}
+
+function packageName(folder) {
+  const name = path.basename(folder).trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+  return name || 'app'
+}
+
+function ensureDir(folder, relative) {
+  if (!inside(folder, relative)) return { ok: false, text: `Rejected ${relative}.` }
+  fs.mkdirSync(path.resolve(folder, relative), { recursive: true })
+  return { ok: true, text: 'ok' }
+}
+
+function commit(folder, input) {
+  const paths = String(input.paths || '').split('\n').filter(Boolean)
+  const rejection = reviewGit(folder, paths)
+  if (rejection) return { ok: false, text: rejection }
+  return browser.gitCommit(folder, input)
+}
+
+module.exports = { executeTool, resetTools }

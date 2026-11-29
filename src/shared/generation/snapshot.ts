@@ -48,6 +48,11 @@ export function planFiles(input: CompileInput, status: GenerationConfig['status'
   return { bundle, files: { ...blueprintFiles(bundle), 'source/compile-input.json': snapshotText(input) } }
 }
 
+export function keepFramework(project: AnnotationProject, framework: string | null | undefined): AnnotationProject {
+  if (project.plan.framework || !framework) return project
+  return { ...project, plan: { ...project.plan, framework } }
+}
+
 export function applyPlanUpdate(project: AnnotationProject, update: PlanUpdate): { project: AnnotationProject } | { error: string } {
   if (update.kind === 'framework') {
     const framework = update.value.trim()

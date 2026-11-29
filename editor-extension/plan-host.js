@@ -53,24 +53,18 @@ class PlanPanel {
       this.render()
       return
     }
-    if (message.command === 'restore-view') {
-      const openQuestion = typeof message.openQuestion === 'string' ? message.openQuestion : this.openQuestion
-      const selected = typeof message.selected === 'string' && message.selected ? message.selected : this.selected
-      if (openQuestion === this.openQuestion && selected === this.selected) return
-      this.openQuestion = openQuestion
-      this.selected = selected
-      this.render()
-      return
-    }
+    if (message.command === 'restore-view') return
     if (message.command === 'open-question') {
       this.openQuestion = typeof message.question === 'string' ? message.question : ''
       this.render()
       return
     }
     if (message.command === 'open-doc') {
-      if (typeof message.file === 'string' && message.file.startsWith('docs/')) this.selected = message.file.slice('docs/'.length)
+      const next = typeof message.file === 'string' && message.file.startsWith('docs/') ? message.file.slice('docs/'.length) : this.selected
+      const changed = next !== this.selected
+      this.selected = next
       this.host.openDoc(message.file, Number(message.line) || 0)
-      this.render()
+      if (changed) this.render()
       return
     }
     const folder = this.host.workspaceFolder()
@@ -188,10 +182,8 @@ class PlanPanel {
       const result = this.host.runPlan(['status', '--blueprint', blueprint])
       if (result.status) {
         this.status = result.status
-        if (this.status.sessionStatus === 'failed' || this.status.sessionStatus === 'needs_revision') {
-          this.error = ''
-          error = ''
-        }
+        const failedDetail = this.status.stages?.find((stage) => stage.state === 'failed')?.detail || ''
+        if (error === failedDetail) error = ''
       } else {
         this.status = null
         error = result.stderr.trim() || error || 'Open this project from the Figma app.'
@@ -200,7 +192,7 @@ class PlanPanel {
     const docs = folder ? this.host.docFiles(folder) : []
     const selected = docs.includes(this.selected) ? this.selected : (docs[0] || 'PROJECT_SPEC.md')
     this.selected = selected
-    this.view.webview.html = renderPlan({
+    const html = renderPlan({
       hasFolder: Boolean(folder),
       status: this.status,
       running: this.running,
@@ -218,6 +210,9 @@ class PlanPanel {
       emptyBuild: folder ? emptyBuild(folder, this.host) : false,
       codebaseSummary: this.status?.codebaseSummary || ''
     })
+    if (html === this.lastHtml) return
+    this.lastHtml = html
+    this.view.webview.html = html
   }
 }
 

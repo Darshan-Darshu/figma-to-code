@@ -3,10 +3,12 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { loadProject } from '../../shared/annotation/index.js'
 import { blueprintFiles, compileBlueprint } from '../../shared/generation/blueprint.js'
-import { planFiles } from '../../shared/generation/snapshot.js'
+import { keepFramework, planFiles, readSnapshot } from '../../shared/generation/snapshot.js'
 import type { CompileInput, GenerationConfig, GenerationRequest, GenerationResponse, ProjectSpec } from '../../shared/generation/types.js'
 import type { DesignFile } from '../../shared/design.js'
 import type { EditDocument } from '../../shared/edit.js'
+import { copyScreenFrames } from './frames.js'
+import { compileProjectSpec } from '../../shared/generation/spec.js'
 import { editorMissingMessage, launchEditor, resolveEditor } from './launch.js'
 import { readProjectFolder } from './project-folder.js'
 
@@ -22,6 +24,7 @@ export async function prepareGeneration(input: {
   root: string
   projectRoot: string
   extensionPath: string
+  cacheDir?: string
   request: GenerationRequest
   env?: NodeJS.ProcessEnv
   exists?: (file: string) => boolean
@@ -48,19 +51,24 @@ export async function prepareGeneration(input: {
   }, status)
   if (input.request.action === 'approve' && !bundle.validation.ok) return { ok: false, message: bundle.validation.message }
   await writeBlueprint(dirs.blueprintDir, blueprintFiles(bundle))
+  await copyFrames(dirs.blueprintDir, input.cacheDir, bundle.spec, asDesign(input.request.design))
   const verb = status === 'approved' ? 'Approved' : 'Wrote'
   return { ok: true, message: `${verb} the generation plan for ${bundle.spec.screens.length} screen${bundle.spec.screens.length === 1 ? '' : 's'}.`, blueprintDir: dirs.blueprintDir, targetDir: dirs.targetDir }
 }
 
 async function openEditor(
-  input: { projectRoot: string; extensionPath: string; env?: NodeJS.ProcessEnv; exists?: (file: string) => boolean; spawnProcess?: Parameters<typeof launchEditor>[0]['spawnProcess'] },
+  input: { projectRoot: string; extensionPath: string; cacheDir?: string; env?: NodeJS.ProcessEnv; exists?: (file: string) => boolean; spawnProcess?: Parameters<typeof launchEditor>[0]['spawnProcess'] },
   dirs: { blueprintDir: string; targetDir: string },
   compileInput: CompileInput
 ): Promise<GenerationResponse> {
   const stored = await readBlueprint(dirs.blueprintDir)
-  const keepApproved = stored?.config.status === 'approved' && stored.spec.revision === compileInput.project.revision
-  const written = planFiles(compileInput, keepApproved ? 'approved' : 'draft')
+  const previous = await readCompileSnapshot(dirs.blueprintDir)
+  const project = keepFramework(compileInput.project, previous?.project.plan.framework)
+  const keptInput = project === compileInput.project ? compileInput : { ...compileInput, project }
+  const keepApproved = stored?.config.status === 'approved' && stored.spec.revision === keptInput.project.revision
+  const written = planFiles(keptInput, keepApproved ? 'approved' : 'draft')
   await writeBlueprint(dirs.blueprintDir, written.files)
+  await copyFrames(dirs.blueprintDir, input.cacheDir, compileProjectSpec(compileInput), compileInput.design ?? null)
   const projectDir = await readProjectFolder(path.dirname(path.dirname(dirs.blueprintDir)), compileInput.project.fileKey)
   if (!projectDir) return { ok: false, message: 'Select a project folder before opening the editor.' }
   const exists = input.exists ?? existsSync
@@ -92,6 +100,11 @@ export async function readGenerationState(root: string, fileKey: string): Promis
   }
 }
 
+async function copyFrames(blueprintDir: string, cacheDir: string | undefined, spec: ProjectSpec, design: DesignFile | null): Promise<void> {
+  if (!cacheDir) return
+  await copyScreenFrames({ blueprintDir, cacheDir, spec, design })
+}
+
 async function writeBlueprint(dir: string, files: Record<string, string>): Promise<void> {
   await mkdir(dir, { recursive: true })
   for (const [name, contents] of Object.entries(files)) {
@@ -99,6 +112,14 @@ async function writeBlueprint(dir: string, files: Record<string, string>): Promi
     if (!file.startsWith(path.resolve(dir) + path.sep)) throw new Error('The generation plan could not be written.')
     await mkdir(path.dirname(file), { recursive: true })
     await writeFile(file, contents)
+  }
+}
+
+async function readCompileSnapshot(dir: string): Promise<CompileInput | null> {
+  try {
+    return readSnapshot(JSON.parse(await readFile(path.join(dir, 'source', 'compile-input.json'), 'utf8')))
+  } catch {
+    return null
   }
 }
 

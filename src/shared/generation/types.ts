@@ -166,13 +166,14 @@ export interface CommandResult {
 export type RunCommand = (command: string, args: string[], cwd: string) => Promise<CommandResult>
 
 export interface ToolCall {
-  name: 'search_spec' | 'read_frame' | 'read_operation' | 'read_file' | 'edit_file' | 'shell'
+  name: 'search_spec' | 'read_frame' | 'read_operation' | 'read_file' | 'edit_file' | 'shell' | 'diagnostics' | 'ask_user'
   input: Record<string, string>
 }
 
 export interface ModelTurn {
   message?: string
   tool?: ToolCall
+  failed?: boolean
 }
 
 export type CompleteTurn = (messages: { role: 'system' | 'user' | 'assistant'; content: string }[]) => Promise<ModelTurn>

@@ -1,7 +1,7 @@
 {
   "name": "figma-generation",
   "displayName": "Figma generation",
-  "description": "Creates a project from an approved Figma plan, then generates and verifies one task at a time.",
+  "description": "Creates a project from an approved Figma plan, then generates and verifies each task.",
   "version": "0.1.0",
   "publisher": "figma-ui-factory",
   "engines": {
@@ -23,7 +23,7 @@
       },
       {
         "command": "figmaGeneration.generate",
-        "title": "Generation: Generate next task"
+        "title": "Generation: Generate"
       },
       {
         "command": "figmaGeneration.selectFolder",
@@ -52,6 +52,11 @@
           "type": "webview",
           "id": "figmaGeneration.plan",
           "name": "Plan"
+        },
+        {
+          "type": "webview",
+          "id": "figmaGeneration.generate",
+          "name": "Generate"
         }
       ]
     }

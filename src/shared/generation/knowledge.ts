@@ -24,6 +24,10 @@ export function decisionFor(store: KnowledgeFile, topic: string): KnowledgeEntry
   return store.entries.find((entry) => entry.topic === topic && entry.category === 'decision' && entry.approved)
 }
 
+export function answerSource(entry: { id: string; gapId?: string }): string {
+  return `answer:${entry.gapId || entry.id}`
+}
+
 export function gapAnswer(store: KnowledgeFile, gapId: string): KnowledgeEntry | undefined {
   return store.entries.find((entry) => entry.gapId === gapId && entry.approved && (entry.category === 'decision' || entry.category === 'assumption'))
 }

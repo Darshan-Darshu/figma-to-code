@@ -200,7 +200,7 @@ function footer(state, mode) {
     const hint = blocking ? `<p class="meta">${escapeHtml(blocking.title)}</p>` : ''
     return `${hint}${later}${primary('Continue', 'continue', Boolean(blocking))}`
   }
-  if (mode === 'approved') return primary(state.emptyBuild ? 'Generate next task' : 'Create project', state.emptyBuild ? 'generate' : 'scaffold')
+  if (mode === 'approved') return primary('Generate', 'generate')
   if (mode === 'review') {
     const retry = status.sessionStatus === 'needs_revision' || !status.ok
     const label = retry ? 'Retry' : 'Approve plan'
@@ -228,28 +228,12 @@ function clientScript() {
     const send = (command, extra = {}) => vscode.postMessage({ command, ...extra })
     const saved = vscode.getState() || {}
     const body = document.querySelector('.body')
-    const selectedFile = () => {
-      const file = document.querySelector('.doc.selected')?.dataset.file || ''
-      return file.startsWith('docs/') ? file.slice(5) : file
-    }
     const remember = () => {
       const current = vscode.getState() || {}
-      vscode.setState({
-        ...current,
-        scroll: body ? body.scrollTop : 0,
-        openQuestion: document.querySelector('.card')?.dataset.id || current.openQuestion || '',
-        selected: selectedFile() || current.selected || ''
-      })
+      vscode.setState({ ...current, scroll: body ? body.scrollTop : 0 })
     }
     if (body && typeof saved.scroll === 'number') body.scrollTop = saved.scroll
     body?.addEventListener('scroll', remember)
-    remember()
-    const cardId = document.querySelector('.card')?.dataset.id || ''
-    const selectedNow = selectedFile()
-    const restore = {}
-    if (document.querySelector('.card, [data-open]') && saved.openQuestion && saved.openQuestion !== cardId) restore.openQuestion = saved.openQuestion
-    if (document.querySelector('.doc') && saved.selected && saved.selected !== selectedNow) restore.selected = saved.selected
-    if (restore.openQuestion || restore.selected) send('restore-view', restore)
     const card = document.querySelector('.card')
     const field = card?.querySelector('textarea.answer')
     if (field && saved.draftQuestion === card.dataset.id && saved.draft && !field.value) field.value = saved.draft

@@ -1,12 +1,14 @@
-export function understandingMessages(facts: string): { role: 'system' | 'user'; content: string }[] {
+export function understandingMessages(facts: string, sources: readonly string[] = []): { role: 'system' | 'user'; content: string }[] {
+  const cited = sources.find((id) => id.startsWith('answer:')) || sources.find((id) => id.startsWith('screen:')) || ''
+  const sourceList = cited ? `["${cited}"]` : '[]'
   return [
     {
       role: 'system',
       content: [
         'You write a grounded project understanding as JSON.',
-        'Return {"summary":[{"text":"","kind":"fact","sources":["screen:id"]}],"objectives":[],"journeys":[],"nonFunctional":[]}.',
+        `Return {"summary":[{"text":"","kind":"fact","sources":${sourceList}}],"objectives":[],"journeys":[],"nonFunctional":[]}.`,
         'kind is fact, assumption, or decision.',
-        'Every statement cites a source id from the facts.',
+        'Copy every source from a source field in the facts, including clarifications.',
         'Do not name Vue, Angular, Next.js, a folder, or a command.'
       ].join(' ')
     },

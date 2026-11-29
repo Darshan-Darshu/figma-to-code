@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { IntentInput, VisionInput } from '../../shared/agent.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { chooseVisionModel, completeGenerationTurn, matchAnnotationVision, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
+import { chooseVisionModel, completeGenerationTurn, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
 
 const brief =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -210,6 +210,34 @@ describe('completeGenerationTurn', () => {
     })
     assert.match(down.message ?? '', /not running/)
     assert.equal(parseGenerationTurn({ message: 'verified' })?.tool, undefined)
+    const written = parseGenerationTurn({ path: 'src/lib/api/page.ts', contents: 'export const page = true\n' })
+    assert.equal(written?.tool?.name, 'edit_file')
+    assert.equal(written?.tool?.input.path, 'src/lib/api/page.ts')
+    assert.equal(written?.tool?.input.contents, 'export const page = true\n')
+    const named = parseGenerationTurn({ name: 'read_file', arguments: { path: 'src/lib/api/page.ts' } })
+    assert.equal(named?.tool?.name, 'read_file')
+    assert.equal(named?.tool?.input.path, 'src/lib/api/page.ts')
+    assert.equal(parseGenerationTurn({ nope: true }), null)
+  })
+})
+
+describe('judgeScreenshot', () => {
+  it('reads a match object and rejects a response without one', async () => {
+    const previous = process.env.OLLAMA_VISION_MODEL
+    process.env.OLLAMA_VISION_MODEL = 'llava'
+    try {
+      const judged = await judgeScreenshot({ screenshot: Buffer.from('a'), reference: Buffer.from('b') }, async () => {
+        return jsonResponse({ message: { content: '{"match":true,"differences":[]}' } })
+      })
+      assert.deepEqual(judged, { ok: true, match: true, differences: [] })
+      const broken = await judgeScreenshot({ screenshot: Buffer.from('a'), reference: Buffer.from('b') }, async () => {
+        return jsonResponse({ message: { content: '{"nope":true}' } })
+      })
+      assert.deepEqual(broken, { ok: false, message: 'The screenshot could not be judged.' })
+    } finally {
+      if (previous === undefined) delete process.env.OLLAMA_VISION_MODEL
+      else process.env.OLLAMA_VISION_MODEL = previous
+    }
   })
 })
 

@@ -241,6 +241,7 @@ export function registerFigmaIpc(userData: string): void {
       root: path.join(userData, 'generation'),
       projectRoot,
       extensionPath: path.join(projectRoot, 'editor-extension'),
+      cacheDir,
       request: input
     })
   })

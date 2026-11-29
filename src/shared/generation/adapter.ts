@@ -16,7 +16,8 @@ export function reactRules(): string[] {
     'Style with CSS.',
     'Call APIs with fetch.',
     'Write only the files named by the task.',
-    'Do not add a dependency that is not in the approved command list.'
+    'Do not add a dependency that is not in the approved command list.',
+    'Put data-screen on the screen root, data-field on each field, and data-action on each action, using the ids from the spec.'
   ]
 }
 

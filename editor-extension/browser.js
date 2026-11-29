@@ -1,0 +1,219 @@
+const { spawnSync } = require('node:child_process')
+const fs = require('node:fs')
+const net = require('node:net')
+const path = require('node:path')
+const { inside, reviewBrowser } = require('./allow')
+const { nodeBin } = require('./node-bin')
+
+let browser
+let page
+let appTerminal
+
+function reset() {
+  browser = null
+  page = null
+  appTerminal = null
+}
+
+async function act(vscode, folder, input) {
+  const rejection = reviewBrowser(input)
+  if (rejection) return { ok: false, text: rejection }
+  try {
+    return await perform(vscode, folder, input)
+  } catch (error) {
+    return { ok: false, text: error instanceof Error ? error.message.split('\n')[0] : 'The browser action failed.' }
+  }
+}
+
+async function perform(vscode, folder, input) {
+  if (input.action === 'start') {
+    if (await portOpen(5173)) return { ok: true, text: 'The dev server is running.' }
+    const started = await startApp(vscode, folder)
+    return started ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'The dev server did not start.' }
+  }
+  if (input.action === 'stop') {
+    await closeBrowser()
+    if (appTerminal) {
+      appTerminal.dispose()
+      appTerminal = null
+    }
+    return { ok: true, text: 'stopped' }
+  }
+  const ready = await ensurePage()
+  if (!ready.ok) return ready
+  if (input.action === 'open') {
+    await page.goto(input.url, { waitUntil: 'domcontentloaded' })
+    return { ok: true, text: page.url() }
+  }
+  if (input.action === 'fill') {
+    await page.fill(input.selector, input.value || '')
+    return { ok: true, text: 'filled' }
+  }
+  if (input.action === 'click') {
+    const before = page.url()
+    await page.click(input.selector)
+    await page.waitForURL((url) => url.href !== before, { timeout: 3000 }).catch(() => undefined)
+    return { ok: true, text: page.url() }
+  }
+  if (input.action === 'url') return { ok: true, text: page.url() }
+  if (input.action === 'text') return { ok: true, text: await page.locator('body').innerText() }
+  if (input.action === 'visible') {
+    const count = await page.locator(input.selector).count()
+    return { ok: true, text: count > 0 ? 'true' : 'false' }
+  }
+  if (input.action === 'screenshot') {
+    if (!inside(folder, input.path)) return { ok: false, text: `Rejected ${input.path}.` }
+    const file = path.resolve(folder, input.path)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    await page.screenshot({ path: file })
+    return { ok: true, text: input.path }
+  }
+  return { ok: false, text: 'Rejected browser action.' }
+}
+
+function runTerminal(vscode, cwd, name, command, args, logsDir) {
+  const stamp = `${Date.now()}-${Math.random().toString(16).slice(2)}`
+  const dir = logsDir || path.join(cwd, '.generation')
+  fs.mkdirSync(dir, { recursive: true })
+  const codeFile = path.join(dir, `exit-${stamp}`)
+  const logFile = path.join(dir, `log-${stamp}`)
+  const script = withNode(`set -o pipefail; ${quote(command)} ${args.map(quote).join(' ')} 2>&1 | tee ${quote(logFile)}; echo \${PIPESTATUS[0]} > ${quote(codeFile)}`)
+  const term = vscode.window.createTerminal({ name, cwd, shellPath: '/bin/bash', shellArgs: ['-lc', script] })
+  term.show(true)
+  return waitCode(codeFile, logFile)
+}
+
+function startApp(vscode, cwd) {
+  appTerminal = vscode.window.createTerminal({
+    name: 'App',
+    cwd,
+    shellPath: '/bin/bash',
+    shellArgs: ['-lc', withNode('npm run dev -- --host 127.0.0.1 --port 5173 --strictPort')]
+  })
+  appTerminal.show(true)
+  return waitForPort(5173, 60_000)
+}
+
+function loadPlaywright() {
+  const bundled = path.resolve(__dirname, '../../vscode/node_modules/playwright')
+  if (fs.existsSync(path.join(bundled, 'package.json'))) return require(bundled)
+  return require('playwright')
+}
+
+async function ensurePage() {
+  if (page) return { ok: true, text: 'ready' }
+  let chromium
+  try {
+    chromium = loadPlaywright().chromium
+  } catch {
+    return { ok: false, text: 'Playwright is not installed in the VS Code checkout.' }
+  }
+  const launches = [
+    () => chromium.launch({ channel: 'chrome', headless: true }),
+    () => chromium.launch({ headless: true })
+  ]
+  let last = 'Playwright could not start.'
+  for (const launch of launches) {
+    try {
+      browser = await launch()
+      page = await browser.newPage()
+      page.setDefaultTimeout(15000)
+      return { ok: true, text: 'ready' }
+    } catch (error) {
+      last = error instanceof Error ? error.message.split('\n')[0] : last
+      await closeBrowser()
+    }
+  }
+  return { ok: false, text: last }
+}
+
+async function closeBrowser() {
+  const current = browser
+  browser = null
+  page = null
+  if (current) await current.close().catch(() => undefined)
+}
+
+function waitCode(codeFile, logFile) {
+  const start = Date.now()
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (!fs.existsSync(codeFile)) {
+        if (Date.now() - start > 10 * 60 * 1000) resolve({ code: 1, text: 'The command timed out.' })
+        else setTimeout(tick, 200)
+        return
+      }
+      const raw = fs.readFileSync(codeFile, 'utf8').trim()
+      const code = raw === '' ? NaN : Number(raw)
+      const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim() : ''
+      resolve({ code: Number.isFinite(code) ? code : 1, text: commandResultText(Number.isFinite(code) ? code : 1, log) })
+    }
+    tick()
+  })
+}
+
+function withNode(script) {
+  const bin = nodeBin()
+  if (!bin) return script
+  return `export PATH=${quote(bin)}:"$PATH"; ${script}`
+}
+
+function commandResultText(code, log) {
+  if (code === 0) return 'The command passed.'
+  const lines = String(log || '').split('\n').map((line) => line.trim()).filter(Boolean)
+  const errors = lines.filter((line) => /error/i.test(line) && !/complete log of this run/i.test(line))
+  const detailed = errors.filter((line) => line.replace(/^npm error(?: [a-z0-9]+)?/i, '').trim())
+  return detailed.sort((left, right) => score(right) - score(left))[0] || errors.at(-1) || lines.at(-1) || 'The command failed.'
+}
+
+function score(line) {
+  return line.length + (line.includes('package.json') ? 1000 : 0)
+}
+
+function portOpen(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: '127.0.0.1' })
+    const finish = (open) => {
+      socket.removeAllListeners()
+      socket.destroy()
+      resolve(open)
+    }
+    socket.once('connect', () => finish(true))
+    socket.once('error', () => finish(false))
+  })
+}
+
+function waitForPort(port, timeout) {
+  const start = Date.now()
+  return new Promise((resolve) => {
+    const tick = () => {
+      portOpen(port).then((open) => {
+        if (open) resolve(true)
+        else if (Date.now() - start > timeout) resolve(false)
+        else setTimeout(tick, 250)
+      })
+    }
+    tick()
+  })
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function quote(value) {
+  return `'${String(value).replaceAll("'", `'\\''`)}'`
+}
+
+function gitCommit(folder, input) {
+  const paths = String(input.paths || '').split('\n').filter(Boolean)
+  const insideRepo = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: folder, encoding: 'utf8' })
+  if (insideRepo.status !== 0) return { ok: false, text: 'No repository.' }
+  const add = spawnSync('git', ['add', '--', ...paths], { cwd: folder, encoding: 'utf8' })
+  if (add.status !== 0) return { ok: false, text: (add.stderr || 'git add failed.').trim() }
+  const commit = spawnSync('git', ['commit', '-m', input.message || 'Generate', '--', ...paths], { cwd: folder, encoding: 'utf8' })
+  if (commit.status !== 0) return { ok: false, text: (commit.stderr || commit.stdout || 'git commit failed.').trim() }
+  return { ok: true, text: 'Committed.' }
+}
+
+module.exports = { act, commandResultText, gitCommit, reset, runTerminal, startApp }

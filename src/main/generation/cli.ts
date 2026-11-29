@@ -1,13 +1,17 @@
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import readline from 'node:readline'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { completeGenerationTurn, completeJson } from '../agent/ollama.js'
+import { completeGenerationTurn, completeJson, judgeScreenshot } from '../agent/ollama.js'
+import { parseInbound, type ToolResult } from '../../shared/generation/protocol.js'
+import { readRunState, runGenerationSession, stateText, type GenerationRunState, type SessionIO } from '../../shared/generation/run.js'
 import { runGenerationTask, type AgentWorkspace } from '../../shared/generation/agent-loop.js'
 import { contextDocuments } from '../../shared/generation/plan-draft.js'
 import { runScaffold } from '../../shared/generation/scaffold.js'
 import { linkProjectFolder, publishPlanDocs } from '../../shared/generation/publish.js'
-import { applyPlanUpdate, planFiles, readSnapshot, type PlanUpdate } from '../../shared/generation/snapshot.js'
+import { applyPlanUpdate, keepFramework, planFiles, readSnapshot, snapshotText, type PlanUpdate } from '../../shared/generation/snapshot.js'
 import { acceptArchitectureDecision, applyPlanningAnswer, runPlanning, type CompleteJson } from '../../shared/generation/orchestrator.js'
 import { emptyKnowledge, knowledgeText, readKnowledge } from '../../shared/generation/knowledge.js'
 import { readSession, sessionText } from '../../shared/generation/session.js'
@@ -19,6 +23,7 @@ interface CliDeps {
   run?: RunCommand
   complete?: CompleteTurn
   completePlan?: CompleteJson
+  sessionIo?: SessionIO
 }
 
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
@@ -26,7 +31,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   const flags = readFlags(rest)
   const blueprint = flags.blueprint
   const target = flags.target
-  if (!blueprint || ((command === 'scaffold' || command === 'task' || command === 'publish' || command === 'link' || command === 'context' || command === 'plan') && !target)) {
+  if (!blueprint || ((command === 'scaffold' || command === 'task' || command === 'publish' || command === 'link' || command === 'context' || command === 'plan' || command === 'run') && !target)) {
     process.stderr.write('Pass --blueprint and --target.\n')
     return 1
   }
@@ -51,6 +56,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return 1
   }
   const run = deps.run ?? spawnCommand
+  if (command === 'run') return runSessionCommand(blueprint, target, stored, deps)
   if (command === 'scaffold') {
     const result = await runScaffold({ spec: stored.spec, config: stored.config, targetDir: target, run })
     process.stderr.write(`${result.message}\n`)
@@ -59,7 +65,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return 0
   }
   if (command === 'task') {
-    const state = await readState(target)
+    const state = await readRunFile(target)
     if (!state.emptyBuild) {
       process.stderr.write('Create the project and pass the empty check before generation.\n')
       return 1
@@ -82,11 +88,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     })
     process.stderr.write(`${result.message}\n`)
     if (result.status !== 'verified') return 1
-    await writeFile(path.join(target, 'generation-state.json'), `${JSON.stringify({ emptyBuild: true, verified: [...new Set([...state.verified, taskId])] }, null, 2)}\n`)
+    state.verified = [...new Set([...state.verified, taskId])]
+    await writeFile(path.join(target, 'generation-state.json'), stateText(state))
     process.stdout.write(`${taskId}\n`)
     return 0
   }
-  process.stderr.write('Use status, update, approve, answer, link, context, plan, publish, scaffold, or task.\n')
+  process.stderr.write('Use status, update, approve, answer, link, context, plan, publish, scaffold, task, or run.\n')
   return 1
 }
 
@@ -160,11 +167,12 @@ async function writeContext(blueprint: string, target: string): Promise<number> 
 }
 
 async function runPlanCommand(blueprint: string, target: string, flags: Record<string, string>, complete: CompleteJson): Promise<number> {
-  const input = await readCompileInput(blueprint)
-  if (!input) {
+  const loaded = await readCompileInput(blueprint)
+  if (!loaded) {
     process.stderr.write('The generation plan could not be read.\n')
     return 1
   }
+  const input = await withSavedFramework(blueprint, loaded)
   const action = flags.replan === 'true' ? 'replan' : flags.retry === 'true' ? 'retry' : flags.continue === 'true' ? 'continue' : 'start'
   const result = await runPlanning({
     input,
@@ -330,6 +338,22 @@ async function storedStatus(blueprint: string, revision: number): Promise<Genera
   return stored?.config.status === 'approved' && stored.spec.revision === revision ? 'approved' : 'draft'
 }
 
+async function withSavedFramework(blueprint: string, input: CompileInput): Promise<CompileInput> {
+  if (input.project.plan.framework) return input
+  let framework: string | null = null
+  try {
+    const config = JSON.parse(await readFile(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8')) as { framework?: unknown; specRevision?: unknown }
+    if (config.framework === 'react' && config.specRevision === input.project.revision) framework = 'react'
+  } catch {
+    framework = null
+  }
+  const project = keepFramework(input.project, framework)
+  if (project === input.project) return input
+  const next = { ...input, project }
+  await writeFile(path.join(blueprint, 'source', 'compile-input.json'), snapshotText(next))
+  return next
+}
+
 async function readCompileInput(blueprint: string): Promise<CompileInput | null> {
   try {
     return readSnapshot(JSON.parse(await readFile(path.join(blueprint, 'source', 'compile-input.json'), 'utf8')))
@@ -377,13 +401,93 @@ function diskWorkspace(target: string, run: RunCommand): AgentWorkspace {
   }
 }
 
-async function readState(target: string): Promise<{ emptyBuild: boolean; verified: string[] }> {
+async function runSessionCommand(
+  blueprint: string,
+  target: string,
+  stored: { spec: ProjectSpec; config: GenerationConfig; graph: TaskGraph },
+  deps: CliDeps
+): Promise<number> {
+  const contexts: Record<string, TaskContext | undefined> = {}
+  for (const task of stored.graph.tasks) contexts[task.id] = await readContext(blueprint, task.id)
+  const io = deps.sessionIo ?? stdioSession(deps.complete ?? completeGenerationTurn, blueprint, target)
+  const result = await runGenerationSession({
+    spec: stored.spec,
+    config: stored.config,
+    graph: stored.graph,
+    state: await readRunFile(target),
+    contexts,
+    io,
+    persist: async (next) => {
+      await writeFile(path.join(target, 'generation-state.json'), stateText(next))
+    }
+  })
+  process.stderr.write(`${result.message}\n`)
+  return result.code
+}
+
+function stdioSession(complete: CompleteTurn, blueprint: string, target: string): SessionIO {
+  const pending = new Map<string, (result: ToolResult) => void>()
+  let seq = 0
+  let cancelled = false
+  let answer = ''
+  let waiting: (() => void) | null = null
+  const lines = readline.createInterface({ input: process.stdin })
+  lines.on('line', (line) => {
+    const message = parseInbound(line)
+    if (!message) return
+    if (message.type === 'result') {
+      pending.get(message.id)?.({ ok: message.ok, text: message.text })
+      pending.delete(message.id)
+    } else if (message.type === 'cancel') {
+      cancelled = true
+      waiting?.()
+    } else if (message.type === 'answer') {
+      answer = message.text
+      waiting?.()
+    }
+  })
+  return {
+    emit(event) {
+      process.stdout.write(`${JSON.stringify({ type: 'event', event })}\n`)
+    },
+    call(name, input) {
+      const id = String(++seq)
+      process.stdout.write(`${JSON.stringify({ type: 'tool', id, name, input })}\n`)
+      return new Promise((resolve) => pending.set(id, resolve))
+    },
+    complete,
+    async judge(screenshot, reference) {
+      try {
+        return await judgeScreenshot({ screenshot: await readFile(path.resolve(target, screenshot)), reference: await readFile(reference) })
+      } catch {
+        return { ok: false, message: 'The screenshot could not be judged.' }
+      }
+    },
+    frameImage(screenId) {
+      if (!/^[A-Za-z0-9_-]+$/.test(screenId)) return null
+      const file = path.join(blueprint, 'design', 'frames', `${screenId}.png`)
+      return existsSync(file) ? file : null
+    },
+    cancelled: () => cancelled,
+    takeAnswer() {
+      const value = answer
+      answer = ''
+      return value
+    },
+    waitForAnswer() {
+      if (answer) return Promise.resolve()
+      return new Promise((resolve) => {
+        waiting = resolve
+      })
+    }
+  }
+}
+
+async function readRunFile(target: string): Promise<GenerationRunState> {
   try {
-    const value = JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8')) as { emptyBuild?: boolean; verified?: unknown }
-    const verified = Array.isArray(value.verified) ? value.verified.filter((item): item is string => typeof item === 'string') : []
-    return { emptyBuild: value.emptyBuild === true, verified }
+    return readRunState(JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8')))
   } catch {
-    return { emptyBuild: false, verified: [] }
+    return readRunState(null)
   }
 }
 
@@ -448,6 +552,9 @@ function spawnCommand(command: string, args: string[], cwd: string): Promise<{ c
 const entry = process.argv[1] ? path.resolve(process.argv[1]) : ''
 if (entry === fileURLToPath(import.meta.url)) {
   runCli(process.argv.slice(2)).then((code) => {
-    process.exitCode = code
+    process.exit(code)
+  }).catch((error: unknown) => {
+    process.stderr.write(`${error instanceof Error ? error.message : 'The generation run failed.'}\n`)
+    process.exit(1)
   })
 }

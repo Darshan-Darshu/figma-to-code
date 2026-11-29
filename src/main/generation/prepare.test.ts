@@ -73,6 +73,41 @@ describe('prepareGeneration', () => {
     const draftConfig = JSON.parse(await readFile(path.join(redrafted.blueprintDir, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
     assert.equal(draftConfig.status, 'draft')
   })
+
+  it('keeps React when the editor opens again without a framework', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-prepare-'))
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const editor = path.join(root, 'code.sh')
+    const project = await mkdtemp(path.join(root, 'project-'))
+    assert.equal((await saveProjectFolder(root, input.project.fileKey, project)).ok, true)
+    const request = { action: 'open' as const, project: input.project, design: input.design ?? null, edits: null, knownIds: [...(input.knownIds ?? [])] }
+    const first = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      request,
+      env: { FIGMA_CODE_EDITOR: editor },
+      exists: (file) => file === editor || file === root,
+      spawnProcess: () => ({ unref() {} }) as ChildProcess
+    })
+    assert.equal(first.ok, true)
+    if (!first.ok) return
+    input.project.plan.framework = null
+    const second = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      request: { ...request, project: input.project },
+      env: { FIGMA_CODE_EDITOR: editor },
+      exists: (file) => file === editor || file === root,
+      spawnProcess: () => ({ unref() {} }) as ChildProcess
+    })
+    assert.equal(second.ok, true)
+    if (!second.ok) return
+    const snapshot = JSON.parse(await readFile(path.join(second.blueprintDir, 'source', 'compile-input.json'), 'utf8')) as { project: { plan: { framework: string | null } } }
+    assert.equal(snapshot.project.plan.framework, 'react')
+  })
 })
 
 describe('launchEditor', () => {

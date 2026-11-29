@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { createSession, moveSession, readSession, sessionText } from './session.ts'
-import { compatibleKnowledge, emptyKnowledge, remember } from './knowledge.ts'
+import { answerSource, compatibleKnowledge, emptyKnowledge, remember } from './knowledge.ts'
 import { analyzeGaps } from './gaps.ts'
 import { questionsFor } from './questions.ts'
 import { parseArchitecture, parseEnrichment } from './enrichment.ts'
@@ -96,7 +96,7 @@ describe('plan enrichment', () => {
     if (!parsed.ok) assert.match(parsed.message, /screen:id/)
     const messages = architectureMessages('facts', ['screen:screen-01', 'answer:framework'])
     assert.equal(messages[0].content.includes('annotation screen'), true)
-    assert.equal(messages[0].content.includes('screen:screen-01'), true)
+    assert.equal(messages[0].content.includes('"sources":["screen:screen-01"]'), true)
     assert.equal(messages[0].content.includes('screen:id'), false)
   })
 
@@ -117,6 +117,26 @@ describe('plan enrichment', () => {
         alternatives: [],
         sources: ['screen:screen-01']
       }]
+    }, allowed, model)
+    assert.equal(parsed.ok, true)
+  })
+
+  it('accepts a saved clarification as a source', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const entry = {
+      category: 'decision' as const,
+      topic: 'path-bind-x2j33n00',
+      value: 'it is static no appi call',
+      source: 'user_clarification',
+      approved: true,
+      evidence: [] as string[],
+      gapId: 'path-bind-x2j33n00'
+    }
+    const model = compilePlanModel(input)
+    const allowed = new Set([...sourceIds(input), answerSource(entry)])
+    const parsed = parseEnrichment({
+      summary: [{ text: 'The bound text is static and makes no API call.', kind: 'decision', sources: ['answer:path-bind-x2j33n00'] }]
     }, allowed, model)
     assert.equal(parsed.ok, true)
   })

@@ -3,7 +3,7 @@ import { summarizeCodebase, type CodebaseSnapshot } from './codebase.js'
 import { renderPlanDocuments } from './documents.js'
 import { parseArchitecture, parseEnrichment, parseReview } from './enrichment.js'
 import { allowedEvidence, analyzeGaps, parseProposedGaps, unresolvedCritical } from './gaps.js'
-import { compatibleKnowledge, emptyKnowledge, gapAnswer, remember } from './knowledge.js'
+import { answerSource, compatibleKnowledge, emptyKnowledge, gapAnswer, remember } from './knowledge.js'
 import { compilePlanModel } from './model.js'
 import { annotationScreenSource, planFacts, sourceIds } from './plan-draft.js'
 import { architectureMessages } from './prompts/architecture.js'
@@ -118,7 +118,7 @@ export async function runPlanning(request: {
     return finish(1, 'The plan model is not configured.', null, false)
   }
   const complete = request.complete
-  const allowed = allowedEvidence(input)
+  const allowed = new Set([...allowedEvidence(input), ...knowledge.entries.filter((entry) => entry.approved).map(answerSource)])
   const facts = planningFacts(input, compiled, knowledge, request.codebase)
   session = must(moveSession(session, 'planning_architecture'))
   emit({ event: 'stage', stage: 'gaps', status: session.status, detail: `${gaps.length} gaps` })
@@ -129,11 +129,12 @@ export async function runPlanning(request: {
   session = rememberStage(session, 'gaps')
 
   emit({ event: 'stage', stage: 'architecture', status: session.status, detail: 'React' })
-  const understood = await ask(complete, understandingMessages(facts), (body) => parseEnrichment(body, allowed, compiled), session)
+  const understood = await ask(complete, understandingMessages(facts, [...allowed].filter((id) => id.startsWith('screen:') || id.startsWith('answer:'))), (body) => parseEnrichment(body, allowed, compiled), session)
   session = understood.session
   if (!understood.ok) return failRun(session, 'architecture', understood.message, (next) => { session = next; return finish(1, understood.message, null, false) })
   const screenSources = input.project.screens.map((screen) => annotationScreenSource(screen, input.project.screens))
-  const citeable = [...screenSources, ...[...allowed].filter((id) => !id.startsWith('node:') && !id.startsWith('screen:')).sort()]
+  const answerSources = knowledge.entries.filter((entry) => entry.approved).map(answerSource)
+  const citeable = [...screenSources, ...answerSources, ...[...allowed].filter((id) => !id.startsWith('node:') && !id.startsWith('screen:') && !id.startsWith('answer:')).sort()]
   const architecture = await ask(complete, architectureMessages(facts, citeable), (body) => parseArchitecture(body, allowed, compiled), session)
   session = architecture.session
   if (!architecture.ok) return failRun(session, 'architecture', architecture.message, (next) => { session = next; return finish(1, architecture.message, null, false) })
@@ -287,8 +288,10 @@ function combine(understanding: PlanEnrichment, architecture: { stateManagement:
 
 function planningFacts(input: CompileInput, model: PlanModel, knowledge: KnowledgeFile, codebase: CodebaseSnapshot | undefined): string {
   const summary = codebase ? summarizeCodebase(codebase) : ''
-  const known = knowledge.entries.map((entry) => `${entry.id} ${entry.category} ${entry.topic}: ${entry.value}`).join('\n')
-  return [planFacts(input, model), summary ? `Existing codebase:\n${summary}` : '', known ? `Project knowledge:\n${known}` : ''].filter(Boolean).join('\n\n')
+  const facts = JSON.parse(planFacts(input, model)) as Record<string, unknown>
+  const clarifications = knowledge.entries.filter((entry) => entry.approved).map((entry) => ({ source: answerSource(entry), value: entry.value }))
+  if (clarifications.length > 0) facts.clarifications = clarifications
+  return [JSON.stringify(facts), summary ? `Existing codebase:\n${summary}` : ''].filter(Boolean).join('\n\n')
 }
 
 function chosenValue(question: ClarificationQuestion, value: string): string {
@@ -300,7 +303,11 @@ function evidenceFor(input: CompileInput, question: ClarificationQuestion): stri
   const allowed = sourceIds(input)
   const evidence = [
     ...question.screenIds.map((id) => `screen:${id}`),
-    ...question.gapIds.flatMap((id) => id.startsWith('response-') || id.startsWith('auth-') ? [`operation:${id.replace(/^(response|auth)-/, '')}`] : [])
+    ...question.gapIds.flatMap((id) => {
+      if (id.startsWith('response-') || id.startsWith('auth-')) return [`operation:${id.replace(/^(response|auth)-/, '')}`]
+      if (id.startsWith('path-')) return [`binding:${id.slice('path-'.length)}`]
+      return []
+    })
   ]
   return evidence.filter((id) => allowed.has(id))
 }

@@ -5,6 +5,7 @@ import { isIntentInput, isRetrieveInput, isVisionInput, notesForPrompt } from '.
 import { parseVisionPicks } from '../../shared/annotation/agent/decide.js'
 import type { VisionOffer } from '../../shared/annotation/agent/ground.js'
 import { parseIntent } from '../../shared/annotation/agent/intent.js'
+import { parseScreenshotJudge } from '../../shared/generation/gates.js'
 import { designAssetPath } from '../figma/design-url.js'
 
 const ENDPOINT = 'http://127.0.0.1:11434/api/chat'
@@ -59,21 +60,31 @@ const SYSTEM = [
   'Do not return node ids, form paths, server paths, request maps, rules, or bindings.'
 ].join(' ')
 
-const GENERATION_TOOLS = new Set<ToolCall['name']>(['search_spec', 'read_frame', 'read_operation', 'read_file', 'edit_file', 'shell'])
+const GENERATION_TOOLS = new Set<ToolCall['name']>(['search_spec', 'read_frame', 'read_operation', 'read_file', 'edit_file', 'shell', 'diagnostics', 'ask_user'])
 
 export function parseGenerationTurn(value: unknown): ModelTurn | null {
   if (!isRecord(value)) return null
-  if (isRecord(value.tool) && typeof value.tool.name === 'string' && GENERATION_TOOLS.has(value.tool.name as ToolCall['name'])) {
-    const input: Record<string, string> = {}
-    if (isRecord(value.tool.input)) {
-      for (const [key, entry] of Object.entries(value.tool.input)) {
-        if (typeof entry === 'string') input[key] = entry
-      }
-    }
-    return { tool: { name: value.tool.name as ToolCall['name'], input } }
+  const named = toolCall(value.tool && isRecord(value.tool) ? value.tool : value)
+  if (named) return { tool: named }
+  if (typeof value.path === 'string' && typeof value.contents === 'string') {
+    return { tool: { name: 'edit_file', input: { path: value.path, contents: value.contents } } }
   }
   if (typeof value.message === 'string') return { message: value.message }
   return null
+}
+
+function toolCall(value: Record<string, unknown>): ModelTurn['tool'] | null {
+  const raw = typeof value.name === 'string' ? value.name : typeof value.tool === 'string' ? value.tool : ''
+  if (!GENERATION_TOOLS.has(raw as ToolCall['name'])) return null
+  const source = isRecord(value.input) ? value.input : isRecord(value.arguments) ? value.arguments : isRecord(value.parameters) ? value.parameters : value
+  const input: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(source)) {
+    if (key === 'name' || key === 'tool' || key === 'message') continue
+    if (typeof entry === 'string') input[key] = entry
+  }
+  if (!input.path && typeof value.path === 'string') input.path = value.path
+  if (!input.contents && typeof value.contents === 'string') input.contents = value.contents
+  return { name: raw as ToolCall['name'], input }
 }
 
 export async function completeJson(
@@ -161,16 +172,71 @@ export async function completeGenerationTurn(
       signal: AbortSignal.timeout(TIMEOUT_MS)
     })
   } catch (error) {
-    return { message: failureMessage(error) }
+    return { message: failureMessage(error), failed: true }
   }
-  if (!response.ok) return { message: await httpMessage(response) }
+  if (!response.ok) return { message: await httpMessage(response), failed: true }
   const content = readContent(await response.json().catch(() => null))
-  if (!content) return { message: 'Ollama did not return a generation tool call.' }
+  if (!content) return { message: 'Ollama did not return a generation tool call.', failed: true }
   try {
-    return parseGenerationTurn(JSON.parse(stripFences(content))) ?? { message: 'Ollama did not return a generation tool call.' }
+    return parseGenerationTurn(JSON.parse(stripFences(content))) ?? { message: 'Ollama did not return a generation tool call.', failed: true }
   } catch {
-    return { message: 'Ollama did not return a generation tool call.' }
+    return { message: 'Ollama did not return a generation tool call.', failed: true }
   }
+}
+
+export async function judgeScreenshot(
+  input: { screenshot: Buffer; reference: Buffer },
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: true; match: boolean; differences: string[] } | { ok: false; message: string }> {
+  const model = await listedVisionModel(fetchImpl)
+  if (!model || model === 'down') return { ok: false, message: 'The screenshot could not be judged.' }
+  let correction = ''
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let response: Response
+    try {
+      response = await fetchImpl(ENDPOINT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          think: false,
+          format: 'json',
+          messages: [
+            {
+              role: 'system',
+              content: 'Compare the screenshot with the design frame. Return JSON {"match":boolean,"differences":string[]}. match is true only when they show the same screen.'
+            },
+            {
+              role: 'user',
+              content: correction ? `The previous response was rejected: ${correction}` : 'The first image is the screenshot. The second image is the Figma frame.',
+              images: [input.screenshot.toString('base64'), input.reference.toString('base64')]
+            }
+          ]
+        }),
+        signal: AbortSignal.timeout(VISION_TIMEOUT_MS)
+      })
+    } catch {
+      return { ok: false, message: 'The screenshot could not be judged.' }
+    }
+    if (!response.ok) return { ok: false, message: 'The screenshot could not be judged.' }
+    const content = readContent(await response.json().catch(() => null))
+    if (!content) {
+      correction = 'The response had no JSON object.'
+      continue
+    }
+    try {
+      const parsed = parseScreenshotJudge(JSON.parse(stripFences(content)))
+      if (!parsed) {
+        correction = 'The response had no match boolean.'
+        continue
+      }
+      return { ok: true, match: parsed.match, differences: parsed.differences }
+    } catch {
+      correction = 'The response was not a JSON object.'
+    }
+  }
+  return { ok: false, message: 'The screenshot could not be judged.' }
 }
 
 export async function parseAnnotationIntent(input: unknown, fetchImpl: typeof fetch = fetch): Promise<IntentResult> {

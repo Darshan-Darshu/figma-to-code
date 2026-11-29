@@ -2,11 +2,23 @@ const { spawn, spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const vscode = require('vscode')
+const net = require('node:net')
 const { createPlanPanel } = require('./plan-host')
+const { createGenerationPanel } = require('./generation-host')
+const { inside } = require('./allow')
+const { startApp } = require('./browser')
 
 const VIEW_ID = 'figmaGeneration.plan'
 
 function activate(context) {
+  const generation = createGenerationPanel({
+    vscode,
+    workspaceFolder,
+    blueprintDir,
+    runPlan,
+    openFile: openProjectFile,
+    openApp
+  })
   const panel = createPlanPanel({
     chooseProjectFolder,
     workspaceFolder,
@@ -14,7 +26,7 @@ function activate(context) {
     openDoc,
     undoPlan,
     runScaffold,
-    runGenerate,
+    runGenerate: () => generation.start(),
     runPlan,
     runPlanLive,
     planWritten,
@@ -27,9 +39,10 @@ function activate(context) {
   applyTheme()
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VIEW_ID, panel, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.window.registerWebviewViewProvider('figmaGeneration.generate', generation, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.commands.registerCommand('figmaGeneration.showPlan', () => showPlan()),
     vscode.commands.registerCommand('figmaGeneration.scaffold', () => runScaffold()),
-    vscode.commands.registerCommand('figmaGeneration.generate', () => runGenerate()),
+    vscode.commands.registerCommand('figmaGeneration.generate', () => generation.start()),
     vscode.commands.registerCommand('figmaGeneration.selectFolder', () => chooseProjectFolder())
   )
   const project = process.env.FIGMA_PROJECT
@@ -154,26 +167,33 @@ function runScaffold() {
   terminal(`node ${cliArgs(['scaffold', '--blueprint', blueprint, '--target', target])}`)
 }
 
-function runGenerate() {
-  const blueprint = blueprintDir()
-  const target = workspaceFolder()
-  const current = blueprint ? runPlan(['status', '--blueprint', blueprint]) : null
-  if (!blueprint || !target || !planWritten(target) || !current?.status?.approved) {
-    vscode.window.showErrorMessage(planWritten(target) ? (current?.status?.message || 'Approve the plan in the Generation view before generating.') : 'Plan with the agent before generating.')
-    return
-  }
-  const statePath = path.join(target, 'generation-state.json')
-  let state = { emptyBuild: false }
-  try {
-    state = JSON.parse(fs.readFileSync(statePath, 'utf8'))
-  } catch {
-    state = { emptyBuild: false }
-  }
-  if (state.emptyBuild !== true) {
-    vscode.window.showErrorMessage('Create the project and pass the empty check before generation.')
-    return
-  }
-  terminal(`node ${cliArgs(['task', '--blueprint', blueprint, '--target', target])}`)
+function openProjectFile(relative) {
+  const folder = workspaceFolder()
+  if (!folder || typeof relative !== 'string' || !inside(folder, relative)) return
+  const file = path.resolve(folder, relative)
+  if (!fs.existsSync(file)) return
+  vscode.workspace.openTextDocument(file).then((document) => vscode.window.showTextDocument(document, { preview: false, viewColumn: vscode.ViewColumn.One }))
+}
+
+function openApp() {
+  const folder = workspaceFolder()
+  portOpen(5173).then((open) => {
+    if (!open && folder) return startApp(vscode, folder)
+    return true
+  }).then(() => vscode.env.openExternal(vscode.Uri.parse('http://127.0.0.1:5173/')))
+}
+
+function portOpen(port) {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: '127.0.0.1' })
+    const finish = (open) => {
+      socket.removeAllListeners()
+      socket.destroy()
+      resolve(open)
+    }
+    socket.once('connect', () => finish(true))
+    socket.once('error', () => finish(false))
+  })
 }
 
 function terminal(line) {
@@ -202,8 +222,8 @@ function runPlan(args, timeout) {
     path.join(repo, 'test-register.mjs'),
     path.join(repo, 'src', 'main', 'generation', 'cli.ts'),
     ...args
-  ], { encoding: 'utf8', timeout })
-  return { code: result.status ?? 1, status: parseStatus(result.stdout), stderr: result.stderr || '' }
+  ], { encoding: 'utf8', timeout, env: planEnv() })
+  return { code: result.status ?? 1, status: parseStatus(result.stdout), stderr: planError(result.stderr) }
 }
 
 function parseStatus(stdout) {
@@ -228,7 +248,7 @@ function runPlanLive(args, onLine) {
       path.join(repo, 'test-register.mjs'),
       path.join(repo, 'src', 'main', 'generation', 'cli.ts'),
       ...args
-    ], { cwd: repo })
+    ], { cwd: repo, env: planEnv() })
     let stderr = ''
     let buffer = ''
     child.stdout.on('data', (chunk) => {
@@ -250,11 +270,19 @@ function runPlanLive(args, onLine) {
       settled = true
       const line = buffer.trim()
       if (line) onLine(line)
-      resolve({ code: code ?? 1, stderr: error || stderr })
+      resolve({ code: code ?? 1, stderr: planError(error || stderr) })
     }
     child.on('error', (error) => finish(1, error.message))
     child.on('close', (code) => finish(code))
   })
+}
+
+function planEnv() {
+  return { ...process.env, NODE_NO_WARNINGS: '1' }
+}
+
+function planError(stderr) {
+  return String(stderr || '').split('\n').map((line) => line.trim()).filter((line) => line && !line.includes('ExperimentalWarning') && !line.includes('trace-warnings')).join('\n')
 }
 
 function quote(value) {
