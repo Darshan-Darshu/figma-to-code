@@ -1,5 +1,5 @@
-export type RunMode = 'idle' | 'running' | 'needs_you' | 'blocked' | 'verified' | 'stopped'
-export type TaskVisualState = 'waiting' | 'active' | 'repairing' | 'verified' | 'blocked'
+export type RunMode = 'idle' | 'running' | 'needs_you' | 'blocked' | 'stuck' | 'verified' | 'stopped'
+export type TaskVisualState = 'waiting' | 'active' | 'written' | 'repairing' | 'verified' | 'blocked'
 export type TraceTone = 'note' | 'edit' | 'check' | 'screenshot'
 
 export interface GenerationEvent {

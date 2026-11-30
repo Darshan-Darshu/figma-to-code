@@ -1,8 +1,11 @@
 import { compileGenerationIr, type CompileInput } from '../annotation/compile.js'
-import { parseFormField } from '../annotation/markup.js'
+import { parseFormField, parseServerPath } from '../annotation/markup.js'
 import type { ActionStep, AnnotationProject, AppliedRule, CatalogOperation, NodeBinding } from '../annotation/types.js'
 import type { DesignFile } from '../design.js'
-import type { ProjectSpec, SpecAction, SpecCall, SpecField, SpecFrame, SpecGap, SpecOperation, SpecQuery, SpecScreen } from './types.js'
+import { screenRegions } from './regions.js'
+import type { ProjectSpec, SpecAction, SpecCall, SpecField, SpecFrame, SpecGap, SpecOperation, SpecQuery, SpecScreen, SpecVisibleLabel } from './types.js'
+
+const VISIBLE_TEXT_LIMIT = 24
 
 export function compileProjectSpec(input: CompileInput): ProjectSpec {
   const ir = compileGenerationIr(input)
@@ -63,18 +66,52 @@ export function renderProjectSpec(spec: ProjectSpec): string {
 function screenSpec(project: AnnotationProject, design: DesignFile | null | undefined, screenId: string): SpecScreen {
   const screen = project.screens.find((item) => item.id === screenId)
   if (!screen) {
-    return { id: screenId, name: screenId, route: null, frames: [], fields: [], queries: [], actions: [] }
+    return { id: screenId, name: screenId, route: null, frames: [], fields: [], queries: [], actions: [], visibleText: [], regions: [] }
   }
   const bindings = project.bindings.filter((binding) => binding.screenId === screen.id)
+  const frames = screen.frames.map((frame) => frameSpec(design, frame.nodeId, frame.role, frame.featureName))
+  const root = frames.find((frame) => frame.role === 'default') ?? frames[0]
   return {
     id: screen.id,
     name: screen.name,
     route: screen.route,
-    frames: screen.frames.map((frame) => frameSpec(design, frame.nodeId, frame.role, frame.featureName)),
+    frames,
     fields: bindings.filter((binding) => binding.role === 'input').flatMap((binding) => fieldSpec(project, binding)),
     queries: screen.queries.map((query) => querySpec(project, query.id, query.name, query.operationId, query.requestMap)),
-    actions: screen.actions.map((action) => actionSpec(project, bindings, action.id, action.name, action.steps, action.onSuccess, action.onFailure))
+    actions: screen.actions.map((action) => actionSpec(project, bindings, action.id, action.name, action.steps, action.onSuccess, action.onFailure)),
+    visibleText: visibleLabels(design, root?.nodeId ?? '', bindings),
+    regions: screenRegions(design?.nodes, root?.nodeId ?? '')
   }
+}
+
+function visibleLabels(design: DesignFile | null | undefined, rootId: string, bindings: NodeBinding[]): SpecVisibleLabel[] {
+  const root = rootId ? design?.nodes[rootId] : undefined
+  if (!root) return []
+  const found: { text: string; path: string | null; y: number; x: number }[] = []
+  const seen = new Set<string>()
+  const walk = (id: string) => {
+    if (seen.has(id)) return
+    const node = design?.nodes[id]
+    if (!node || node.visible === false) return
+    seen.add(id)
+    const text = node.text?.trim() ?? ''
+    if (text) {
+      const mapped = bindings.find((binding) => binding.nodeId === id && parseServerPath(binding.path))
+      found.push({ text, path: mapped?.path ?? null, y: node.bounds?.y ?? 0, x: node.bounds?.x ?? 0 })
+    }
+    for (const child of node.childIds) walk(child)
+  }
+  for (const child of root.childIds) walk(child)
+  found.sort((left, right) => left.y - right.y || left.x - right.x || left.text.localeCompare(right.text))
+  const labels: SpecVisibleLabel[] = []
+  const used = new Set<string>()
+  for (const item of found) {
+    if (used.has(item.text)) continue
+    used.add(item.text)
+    labels.push({ text: item.text, path: item.path })
+    if (labels.length >= VISIBLE_TEXT_LIMIT) break
+  }
+  return labels
 }
 
 function frameSpec(design: DesignFile | null | undefined, nodeId: string, role: string, featureName: string): SpecFrame {
@@ -174,9 +211,18 @@ function operationSpec(operation: CatalogOperation): SpecOperation {
     path: operation.path,
     parameters: operation.parameters.map((parameter) => ({ name: parameter.name, in: parameter.in, required: parameter.required })),
     requestFields: Object.keys(operation.requestBody?.properties ?? {}),
+    responseFields: responseFieldNames(operation),
     successStatuses: operation.successResponses.map((response) => response.status),
     errorStatuses: operation.errorResponses.map((response) => response.status)
   }
+}
+
+function responseFieldNames(operation: CatalogOperation): string[] {
+  for (const response of operation.successResponses) {
+    const names = Object.keys(response.schema?.properties ?? {})
+    if (names.length > 0) return names
+  }
+  return []
 }
 
 function gapLines(screenId: string, name: string, diagnostics: { severity: string; message: string }[]): SpecGap[] {

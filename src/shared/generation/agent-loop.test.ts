@@ -24,6 +24,10 @@ const submitSource = [
 
 const errorSource = 'export function LoginError() { return <p role="alert">error</p> }'
 const screenSource = 'export function LoginScreen() { return <a href="/dashboard">Dashboard</a> }'
+const layoutSource = [
+  "import './LoginScreen.css'",
+  '<main data-screen="screen-login">Email Password Login <a href="/dashboard">Dashboard</a> #ffffff region-email region-password region-login</main>'
+].join('\n')
 
 describe('runGenerationTask', () => {
   it('verifies the login form only after the file matches the spec', async () => {
@@ -107,6 +111,7 @@ describe('runGenerationTask', () => {
       ]],
       ['error-frame', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginError.tsx', contents: errorSource } } }]],
       ['success-navigation', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginScreen.tsx', contents: screenSource } } }]],
+      ['login-screen', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginScreen.tsx', contents: layoutSource } } }]],
       ['login-checks', [{ message: 'done' }]]
     ]
     for (const [taskId, turns] of steps) {

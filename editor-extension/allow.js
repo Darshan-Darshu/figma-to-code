@@ -45,7 +45,7 @@ function reviewEdit(root, relative, allow) {
 }
 
 function reviewBrowser(input) {
-  const actions = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot'])
+  const actions = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot', 'preview'])
   if (!actions.has(input.action || '')) return 'Rejected browser action.'
   if (input.url && !String(input.url).startsWith('http://127.0.0.1:5173')) return 'Rejected url.'
   if (input.path && (!safeRelative(input.path) || !String(input.path).startsWith('.generation/screenshots/'))) return `Rejected ${input.path}.`

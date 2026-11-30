@@ -28,7 +28,10 @@ describe('compileTaskGraph', () => {
       'login-submit',
       'error-frame',
       'success-navigation',
-      'login-checks'
+      'login-screen',
+      'login-checks',
+      'dashboard-screen',
+      'dashboard-checks'
     ])
     const form = graph.tasks.find((item) => item.id === 'login-form')
     assert.deepEqual(form?.files, ['src/components/screens/LoginForm.tsx'])

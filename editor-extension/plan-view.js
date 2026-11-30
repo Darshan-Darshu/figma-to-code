@@ -1,3 +1,5 @@
+const path = require('node:path')
+
 function renderPlan(state) {
   const mode = viewMode(state)
   const status = state.status
@@ -19,15 +21,21 @@ function renderPlan(state) {
   `)
 }
 
+function sameFolder(left, right) {
+  if (!left || !right) return false
+  return path.resolve(left) === path.resolve(right)
+}
+
 function viewMode(state) {
   if (!state.hasFolder) return 'empty'
   if (!state.status) return 'missing'
   if (state.running) return 'running'
   if (state.status.stale) return 'stale'
+  if (state.error && !sameFolder(state.folder, state.status.approvedFolder)) return 'failed'
   if (state.status.sessionStatus === 'failed') return 'failed'
-  if (state.status.approved) return 'approved'
-  if (state.status.sessionStatus === 'awaiting_clarification' && state.status.questions.length > 0) return 'questions'
-  if (state.planned || state.status.sessionStatus === 'awaiting_approval' || state.status.sessionStatus === 'needs_revision') return 'review'
+  if (state.status.approved && state.planned && sameFolder(state.folder, state.status.approvedFolder)) return 'approved'
+  if (sameFolder(state.folder, state.status.activeFolder) && state.status.sessionStatus === 'awaiting_clarification' && state.status.questions.length > 0) return 'questions'
+  if (sameFolder(state.folder, state.status.planningFolder) && state.planned && (state.status.sessionStatus === 'awaiting_approval' || state.status.sessionStatus === 'needs_revision')) return 'review'
   return 'briefing'
 }
 

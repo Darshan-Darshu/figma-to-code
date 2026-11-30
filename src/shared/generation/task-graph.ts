@@ -129,6 +129,13 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
     }))
     previous = ids.navigate
   }
+  pieces.push(task(ids.screen, `${screen.name} screen`, 'ui', 'screen', depend(), {
+    screenId: screen.id,
+    files: useAdapter ? [screenComponentFile(screen.name), screenStyleFile(screen.name)] : [],
+    checks: [ids.layoutCheck],
+    ...cited
+  }))
+  previous = ids.screen
   if (pieces.length > 0) {
     pieces.push(task(ids.checks, `${screen.name} checks`, 'verify', 'verification', depend(), {
       screenId: screen.id,
@@ -168,11 +175,13 @@ function pieceIds(name: string): {
   submit: string
   error: string
   navigate: string
+  screen: string
   checks: string
   fieldCheck: string
   requestCheck: string
   errorCheck: string
   navigateCheck: string
+  layoutCheck: string
   buildCheck: string
 } {
   const slug = slugOf(name)
@@ -182,11 +191,13 @@ function pieceIds(name: string): {
       submit: 'login-submit',
       error: 'error-frame',
       navigate: 'success-navigation',
+      screen: 'login-screen',
       checks: 'login-checks',
       fieldCheck: 'login-fields',
       requestCheck: 'login-request',
       errorCheck: 'error-frame',
       navigateCheck: 'navigate-success',
+      layoutCheck: 'login-layout',
       buildCheck: 'login-build'
     }
   }
@@ -195,11 +206,13 @@ function pieceIds(name: string): {
     submit: `${slug}-submit`,
     error: `${slug}-error-frame`,
     navigate: `${slug}-navigation`,
+    screen: `${slug}-screen`,
     checks: `${slug}-checks`,
     fieldCheck: `${slug}-fields`,
     requestCheck: `${slug}-request`,
     errorCheck: `${slug}-error-frame`,
     navigateCheck: `${slug}-navigate`,
+    layoutCheck: `${slug}-layout`,
     buildCheck: `${slug}-build`
   }
 }
@@ -237,6 +250,14 @@ export function pascalName(value: string): string {
   const parts = value.split(/[^A-Za-z0-9]+/).filter(Boolean)
   const name = parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join('')
   return name || 'Screen'
+}
+
+export function screenComponentFile(name: string): string {
+  return `src/components/screens/${pascalName(name)}Screen.tsx`
+}
+
+export function screenStyleFile(name: string): string {
+  return `src/components/screens/${pascalName(name)}Screen.css`
 }
 
 function slugOf(value: string | undefined): string {

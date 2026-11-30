@@ -18,6 +18,7 @@ async function executeTool(vscode, folder, blueprint, request) {
     if (request.name === 'read_file') return readFile(folder, input.path)
     if (request.name === 'list_tree') return listTree(folder, input.path || '.')
     if (request.name === 'edit_file') return editFile(vscode, folder, input)
+    if (request.name === 'apply_patch') return applyPatch(vscode, folder, input)
     if (request.name === 'diagnostics') return diagnostics(vscode, folder, input.paths)
     if (request.name === 'shell') return runShell(vscode, folder, blueprint, input)
     if (request.name === 'ensure_dir') return ensureDir(folder, input.path)
@@ -83,21 +84,70 @@ async function editFile(vscode, folder, input) {
   return { ok: true, text: `Wrote ${input.path}.` }
 }
 
+async function applyPatch(vscode, folder, input) {
+  const current = readFile(folder, input.path)
+  if (!current.ok) return current
+  const search = String(input.search || '')
+  if (!search) return { ok: false, text: 'The patch needs the text to replace.' }
+  const hits = occurrences(current.text, search)
+  if (hits === 0) return { ok: false, text: 'The snippet was not found. Read the file and patch the exact lines.' }
+  if (hits > 1) return { ok: false, text: 'The snippet appears more than once. Include more surrounding lines.' }
+  return editFile(vscode, folder, { path: input.path, contents: current.text.replace(search, input.replace ?? ''), allow: input.allow })
+}
+
+function occurrences(source, search) {
+  let count = 0
+  let index = 0
+  while (index <= source.length) {
+    const found = source.indexOf(search, index)
+    if (found < 0) return count
+    count += 1
+    index = found + search.length
+  }
+  return count
+}
+
 async function diagnostics(vscode, folder, pathsValue) {
   const files = String(pathsValue || '').split('\n').filter(Boolean).filter((file) => inside(folder, file))
   const uris = files.map((file) => vscode.Uri.file(path.resolve(folder, file)))
   await warmLanguageServer(vscode, uris)
   const wanted = new Set(uris.map((uri) => uri.fsPath))
+  const documents = new Map()
   const lines = []
   for (const [uri, items] of vscode.languages.getDiagnostics()) {
     if (!wanted.has(uri.fsPath)) continue
     const relative = path.relative(folder, uri.fsPath)
     for (const item of items) {
       if (item.severity !== vscode.DiagnosticSeverity.Error) continue
-      lines.push(`${relative}:${item.range.start.line + 1}:${item.range.start.character + 1}: ${item.message}`)
+      const code = diagnosticCode(item)
+      const message = String(item.message || '').replace(/\s+/g, ' ').trim()
+      lines.push(`${relative}:${item.range.start.line + 1}:${item.range.start.character + 1}: ${code ? `${code} ` : ''}${message}`)
+      const source = await sourceLine(vscode, uri, item.range.start.line, documents)
+      if (source) lines.push(`    ${source}`)
     }
   }
   return { ok: true, text: lines.join('\n') }
+}
+
+function diagnosticCode(item) {
+  const code = item.code && typeof item.code === 'object' ? item.code.value : item.code
+  if (typeof code === 'number') return `TS${code}`
+  if (typeof code === 'string' && code.trim()) return code.trim()
+  return ''
+}
+
+async function sourceLine(vscode, uri, line, documents) {
+  let document = documents.get(uri.fsPath)
+  if (document === undefined) {
+    try {
+      document = await vscode.workspace.openTextDocument(uri)
+    } catch {
+      document = null
+    }
+    documents.set(uri.fsPath, document)
+  }
+  if (!document || line < 0 || line >= document.lineCount) return ''
+  return document.lineAt(line).text.trim()
 }
 
 function warmLanguageServer(vscode, uris) {

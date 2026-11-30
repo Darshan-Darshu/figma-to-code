@@ -190,4 +190,93 @@ describe('runCli', () => {
     assert.match(await readFile(path.join(target, 'context', 'api.md'), 'utf8'), /POST \/api\/auth\/login/)
     await assert.rejects(readFile(path.join(target, 'docs', 'PROJECT_SPEC.md'), 'utf8'))
   })
+
+  it('plans a new folder again and generates only in the approved folder', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-cli-'))
+    const blueprint = path.join(root, 'blueprint')
+    const approved = path.join(root, 'approved')
+    const fresh = path.join(root, 'fresh')
+    await mkdir(approved, { recursive: true })
+    await mkdir(path.join(approved, 'docs'), { recursive: true })
+    await writeFile(path.join(approved, 'docs', 'PROJECT_SPEC.md'), '# Plan\n')
+    await writeFile(path.join(approved, '.figma-plan.json'), `${JSON.stringify({ written: true })}\n`)
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const files = planFiles(input, 'approved').files
+    for (const [name, contents] of Object.entries(files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    const session = {
+      schemaVersion: 1,
+      id: 'session-file',
+      fileKey: input.project.fileKey,
+      specRevision: input.project.revision,
+      status: 'approved',
+      completedStages: [],
+      projectModelVersion: 1,
+      artifactVersion: 1,
+      pendingQuestions: [],
+      answers: [],
+      approval: 'approved',
+      approvedFolder: null,
+      planningFolder: null,
+      suspendedFolder: null,
+      activeFolder: null,
+      stale: false,
+      reviewNotes: [],
+      codebaseSummary: null,
+      enrichment: null,
+      usage: { prompt: 0, completion: 0 }
+    }
+    await mkdir(path.join(blueprint, 'planning'), { recursive: true })
+    await writeFile(path.join(blueprint, 'planning', 'session.json'), `${JSON.stringify(session)}\n`)
+
+    assert.equal(await runCli(['status', '--blueprint', blueprint, '--target', fresh]), 0)
+    const unbound = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null }
+    assert.equal(unbound.approvedFolder, null)
+    assert.equal(await runCli(['status', '--blueprint', blueprint, '--target', approved]), 0)
+    const bound = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string }
+    assert.equal(bound.approvedFolder, approved)
+
+    const stderr: string[] = []
+    const original = process.stderr.write
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      assert.equal(await runCli(['run', '--blueprint', blueprint, '--target', fresh]), 1)
+    } finally {
+      process.stderr.write = original
+    }
+    assert.match(stderr.join(''), /Plan this folder before generating/)
+
+    assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', fresh], {
+      completePlan: async () => ({ ok: false, message: 'The model stopped.' })
+    }), 0)
+    const paused = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null; suspendedFolder: string; approval: string }
+    assert.equal(paused.approvedFolder, null)
+    assert.equal(paused.suspendedFolder, approved)
+    assert.equal(paused.approval, 'pending')
+    const drafted = JSON.parse(await readFile(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
+    assert.equal(drafted.status, 'draft')
+
+    assert.equal(await runCli(['plan', '--continue', '--blueprint', blueprint, '--target', fresh], {
+      completePlan: async () => ({ ok: false, message: 'The model stopped.' })
+    }), 1)
+    const restored = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string; approval: string; suspendedFolder: string | null }
+    assert.equal(restored.approvedFolder, approved)
+    assert.equal(restored.approval, 'approved')
+    assert.equal(restored.suspendedFolder, null)
+    const config = JSON.parse(await readFile(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
+    assert.equal(config.status, 'approved')
+
+    assert.equal(await runCli(['undo', '--blueprint', blueprint, '--target', approved]), 0)
+    const cleared = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null; approval: string }
+    assert.equal(cleared.approvedFolder, null)
+    assert.equal(cleared.approval, 'pending')
+    await assert.rejects(readFile(path.join(approved, '.figma-plan.json'), 'utf8'))
+  })
 })

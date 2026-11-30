@@ -71,6 +71,29 @@ function designMapping(input: CompileInput, spec: PlanModel['spec']): DesignMapp
   return { schemaVersion: 1, fileKey: input.project.fileKey, nodes }
 }
 
+const FRAME_NODE_LIMIT = 40
+
+export function frameSubtree(nodes: Record<string, DesignNode> | undefined, rootId: string): DesignMappingNode[] {
+  if (!nodes || !rootId) return []
+  const listed: DesignMappingNode[] = []
+  const seen = new Set<string>()
+  const walk = (id: string) => {
+    if (listed.length >= FRAME_NODE_LIMIT || seen.has(id)) return
+    const node = nodes[id]
+    if (!node) return
+    seen.add(id)
+    listed.push(mappingNode(node))
+    for (const child of node.childIds ?? []) walk(child)
+  }
+  walk(rootId)
+  return listed
+}
+
+export function frameSubtreeText(nodes: Record<string, DesignNode> | undefined, rootId: string): string {
+  const listed = frameSubtree(nodes, rootId)
+  return listed.length === 0 ? '' : JSON.stringify(listed)
+}
+
 function mappingNode(node: DesignNode): DesignMappingNode {
   const mapped: DesignMappingNode = { nodeId: node.id, name: node.name, type: node.type }
   if (node.parentId) mapped.parentId = node.parentId
@@ -181,6 +204,7 @@ function hasResponseBody(operation: CatalogOperation | undefined): boolean {
 function screenRequirements(input: CompileInput, spec: PlanModel['spec']): Requirement[] {
   const requirements: Requirement[] = []
   for (const screen of spec.screens) {
+    requirements.push(layoutRequirement(screen))
     const bindings = input.project.bindings.filter((binding) => binding.screenId === screen.id)
     for (const action of screen.actions) {
       requirements.push({
@@ -212,6 +236,21 @@ function screenRequirements(input: CompileInput, spec: PlanModel['spec']): Requi
     }
   }
   return requirements
+}
+
+function layoutRequirement(screen: SpecScreen): Requirement {
+  const labels = screen.visibleText.map((label) => label.text)
+  return {
+    id: `REQ-${screen.id}-layout`,
+    title: `${screen.name} layout`,
+    description: `The screen CSS styles the regions of ${screen.name}.`,
+    sources: screen.frames.map((frame) => ({ type: 'figma_node' as const, id: frame.nodeId })),
+    acceptanceCriteria: [
+      ...(labels.length > 0 ? labels : [`data-screen="${screen.id}" is present`]),
+      'The screen CSS styles each region.'
+    ],
+    screenId: screen.id
+  }
 }
 
 function actionSources(screen: SpecScreen, actionId: string, bindings: NodeBinding[]): RequirementSource[] {

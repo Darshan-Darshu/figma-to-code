@@ -11,9 +11,9 @@ export interface BrowserStep {
 
 export function diagnosticGate(baseline: string, current: string): CheckResult {
   const before = new Set(problemLines(baseline))
-  const added = problemLines(current).filter((line) => !before.has(line))
+  const added = problemEntries(current).filter((entry) => !before.has(entry.line))
   if (added.length === 0) return { id: 'diagnostics', passed: true, detail: 'No new language-server problems.' }
-  return { id: 'diagnostics', passed: false, detail: added[0] ?? 'A new language-server problem was found.' }
+  return { id: 'diagnostics', passed: false, detail: added.map((entry) => entry.text).join('\n') }
 }
 
 export function browserScript(screen: SpecScreen): BrowserStep[] {
@@ -43,7 +43,14 @@ export function parseScreenshotJudge(value: unknown): { match: boolean; differen
   if (!value || typeof value !== 'object') return null
   const record = value as Record<string, unknown>
   if (typeof record.match !== 'boolean') return null
-  const differences = Array.isArray(record.differences) ? record.differences.filter((item): item is string => typeof item === 'string') : []
+  const differences = Array.isArray(record.differences)
+    ? record.differences
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter(Boolean)
+      .slice(0, 8)
+      .map((item) => item.slice(0, 200))
+    : []
   return { match: record.match, differences }
 }
 
@@ -60,8 +67,28 @@ export function lineChange(before: string, after: string): { added: number; remo
   return { added, removed }
 }
 
+export function firstProblemText(text: string): string | null {
+  return problemEntries(text)[0]?.text ?? null
+}
+
 function problemLines(text: string): string[] {
-  return text.split('\n').map((line) => line.trim()).filter(Boolean)
+  return problemEntries(text).map((entry) => entry.line)
+}
+
+function problemEntries(text: string): { line: string; text: string }[] {
+  const rows = text.split('\n')
+  const entries: { line: string; text: string }[] = []
+  for (let index = 0; index < rows.length; index += 1) {
+    const line = rows[index]?.trim() ?? ''
+    if (!/:\d+:\d+:/.test(line)) continue
+    const extra: string[] = []
+    while (index + 1 < rows.length && /^\s+\S/.test(rows[index + 1] ?? '')) {
+      extra.push((rows[index + 1] ?? '').trim())
+      index += 1
+    }
+    entries.push({ line, text: [line, ...extra].join('\n') })
+  }
+  return entries
 }
 
 function counts(text: string): Map<string, number> {

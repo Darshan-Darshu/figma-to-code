@@ -72,13 +72,17 @@ class PlanPanel {
     if (message.command === 'scaffold') return this.host.runScaffold()
     if (message.command === 'generate') return this.host.runGenerate()
     if (message.command === 'undo-plan') {
-      this.host.undoPlan(folder)
-      this.render()
-      return
+      const blueprint = this.host.blueprintDir()
+      if (!blueprint) {
+        this.host.undoPlan(folder)
+        this.render()
+        return
+      }
+      return this.finish(this.host.runPlan(['undo', '--blueprint', blueprint, '--target', folder]), 'The plan could not be removed.')
     }
     const blueprint = this.host.blueprintDir()
     if (!blueprint) return
-    const args = ['--blueprint', blueprint]
+    const args = ['--blueprint', blueprint, '--target', folder]
     if (message.command === 'update') return this.finish(this.host.runPlan(['update', ...args, ...this.host.updateArgs(message)]), 'The plan could not be updated.')
     if (message.command === 'constraint') {
       const value = String(message.value || '').trim()
@@ -130,7 +134,7 @@ class PlanPanel {
       if (saved.code !== 0) return this.finish(saved, 'The answer could not be saved.')
     }
     const flag = message.command === 'continue' ? '--continue' : message.command === 'retry' ? '--retry' : message.command === 'replan' ? '--replan' : ''
-    const planArgs = ['plan', ...args, '--target', folder]
+    const planArgs = ['plan', ...args]
     if (flag) planArgs.push(flag)
     this.running = true
     this.stages = STAGES.map(([id, label]) => ({ id, label, state: 'waiting', detail: '' }))
@@ -179,7 +183,7 @@ class PlanPanel {
     let error = this.error
     if (!folder || !blueprint) this.status = null
     else if (!this.running) {
-      const result = this.host.runPlan(['status', '--blueprint', blueprint])
+      const result = this.host.runPlan(['status', '--blueprint', blueprint, '--target', folder])
       if (result.status) {
         this.status = result.status
         const failedDetail = this.status.stages?.find((stage) => stage.state === 'failed')?.detail || ''
@@ -194,6 +198,7 @@ class PlanPanel {
     this.selected = selected
     const html = renderPlan({
       hasFolder: Boolean(folder),
+      folder,
       status: this.status,
       running: this.running,
       planned: folder ? this.host.planWritten(folder) : false,

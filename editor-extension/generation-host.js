@@ -25,7 +25,7 @@ class GenerationPanel {
 
   onMessage(message) {
     if (!message || !message.command) return
-    if (message.command === 'generate' || message.command === 'retry') return this.start()
+    if (message.command === 'generate' || message.command === 'retry' || message.command === 'continue') return this.start()
     if (message.command === 'stop') return this.stop()
     if (message.command === 'answer') return this.answer(String(message.text || ''))
     if (message.command === 'select-task') {
@@ -44,9 +44,11 @@ class GenerationPanel {
       this.host.vscode.window.showErrorMessage('Open this project from the Figma app first.')
       return
     }
-    const current = this.host.runPlan(['status', '--blueprint', blueprint])
-    if (!current?.status?.approved) {
-      this.host.vscode.window.showErrorMessage(current?.status?.message || 'Approve the plan before generating.')
+    const current = this.host.runPlan(['status', '--blueprint', blueprint, '--target', folder])
+    const approvedHere = current?.status?.approved && sameFolder(folder, current.status.approvedFolder) && this.host.planWritten(folder)
+    if (!approvedHere) {
+      const waiting = sameFolder(folder, current?.status?.planningFolder) && this.host.planWritten(folder)
+      this.host.vscode.window.showErrorMessage(waiting ? 'Approve the plan before generating.' : 'Plan this folder before generating.')
       return
     }
     const runId = (this.runId ?? 0) + 1
@@ -97,6 +99,11 @@ class GenerationPanel {
 
   onClose(code, stderr) {
     this.child = null
+    if (code === 2) {
+      this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'stuck', label: 'Stuck' })
+      this.render()
+      return
+    }
     if (this.state.mode === 'running' || this.state.mode === 'needs_you') {
       this.state = applyGenerationEvent(this.state, { kind: 'status', mode: code === 0 ? 'verified' : 'blocked', label: code === 0 ? 'Verified' : 'Blocked' })
       const detail = String(stderr || '').trim()
@@ -109,6 +116,11 @@ class GenerationPanel {
     if (!this.view) return
     this.view.webview.html = renderGeneration(this.state)
   }
+}
+
+function sameFolder(left, right) {
+  if (!left || !right) return false
+  return path.resolve(left) === path.resolve(right)
 }
 
 function spawnRun(blueprint, folder, onLine, onClose) {

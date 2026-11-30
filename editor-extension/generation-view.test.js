@@ -16,6 +16,7 @@ describe('generation view', () => {
     for (const event of fixture) state = applyGenerationEvent(state, event)
     state.selected = 'login-form'
     const editing = renderGeneration(state)
+    assert.match(editing, /Writing Login form/)
     assert.match(editing, /data-action="stop"/)
     assert.match(editing, /\+4 −0/)
     state.selected = 'login-checks'
@@ -23,10 +24,23 @@ describe('generation view', () => {
     assert.match(running, /Screenshot/)
     assert.match(running, /data-file="\.generation\/screenshots\/screen-login\.png"/)
 
+    const fixing = applyGenerationEvent(state, { kind: 'status', mode: 'stuck', label: 'Stuck' })
+    const stuck = renderGeneration(fixing)
+    assert.match(stuck, /data-action="continue"/)
+    assert.match(stuck, /Stuck/)
+
     state = applyGenerationEvent(state, { kind: 'status', mode: 'blocked', label: 'Blocked' })
     state = applyGenerationEvent(state, { kind: 'task', id: 'login-checks', state: 'blocked' })
     const blocked = renderGeneration(state)
     assert.match(blocked, /data-action="retry"/)
+    assert.match(blocked, /Login checks/)
     assert.match(blocked, /0 of 2 tasks/)
+
+    const written = applyGenerationEvent(state, { kind: 'status', mode: 'running', label: 'Fixing' })
+    const marked = applyGenerationEvent(written, { kind: 'task', id: 'login-form', state: 'written' })
+    const duringFix = renderGeneration(marked)
+    assert.match(duringFix, /Fixing/)
+    assert.match(duringFix, /mark written/)
+    assert.match(duringFix, /0 of 2 tasks/)
   })
 })

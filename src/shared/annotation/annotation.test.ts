@@ -341,7 +341,9 @@ describe('rules, screens, and generation context', () => {
     assert.equal(screenIsReady(project, created.screen.id, new Set(['2:1', '2:2'])), true)
 
     project = upsertBinding(project, { id: 'bind-text', nodeId: '2:2', screenId: created.screen.id, role: 'text', path: 'response.email', tag: 'span', ruleOverrides: [] })
-    assert.equal(screenIsReady(project, created.screen.id, new Set(['2:1', '2:2'])), false)
+    const unmapped = screenDiagnostics(project, created.screen.id, new Set(['2:1', '2:2'])).find((item) => item.id === 'path-bind-text')
+    assert.equal(unmapped?.severity, 'warning')
+    assert.equal(screenIsReady(project, created.screen.id, new Set(['2:1', '2:2'])), true)
 
     project = updateScreen(project, {
       ...project.screens[0]!,

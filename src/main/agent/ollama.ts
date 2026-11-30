@@ -19,6 +19,9 @@ const MAX_CHUNKS = 40
 const PASSAGE_LIMIT = 4
 const TIMEOUT_MS = 60_000
 const VISION_TIMEOUT_MS = 180_000
+const GENERATION_FIRST_BYTE_MS = 180_000
+const GENERATION_IDLE_MS = 90_000
+const GENERATION_DEADLINE_MS = 900_000
 const DEFAULT_MODEL = 'qwen2.5:14b'
 const VISION_FAMILIES = ['qwen3-vl', 'qwen2.5vl', 'llava', 'minicpm-v']
 const VISION_SKIP = 'Image matching skipped. Pull qwen3-vl:8b to enable it.'
@@ -60,7 +63,7 @@ const SYSTEM = [
   'Do not return node ids, form paths, server paths, request maps, rules, or bindings.'
 ].join(' ')
 
-const GENERATION_TOOLS = new Set<ToolCall['name']>(['search_spec', 'read_frame', 'read_operation', 'read_file', 'edit_file', 'shell', 'diagnostics', 'ask_user'])
+const GENERATION_TOOLS = new Set<ToolCall['name']>(['search_spec', 'read_frame', 'read_screen', 'read_operation', 'read_file', 'edit_file', 'apply_patch', 'shell', 'diagnostics', 'browser_check', 'ask_user'])
 
 export function parseGenerationTurn(value: unknown): ModelTurn | null {
   if (!isRecord(value)) return null
@@ -158,34 +161,63 @@ export async function completePlanDraft(
   }
 }
 
+export interface GenerationWait {
+  firstByteMs?: number
+  idleMs?: number
+  deadlineMs?: number
+  signal?: AbortSignal
+}
+
 export async function completeGenerationTurn(
   messages: { role: string; content: string }[],
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  wait: GenerationWait = {}
 ): Promise<ModelTurn> {
   const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
-  let response: Response
+  const firstByteMs = wait.firstByteMs ?? GENERATION_FIRST_BYTE_MS
+  const idleMs = wait.idleMs ?? GENERATION_IDLE_MS
+  const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
+  const controller = new AbortController()
+  const started = Date.now()
+  let timer = setTimeout(() => controller.abort(), Math.min(firstByteMs, deadlineMs))
+  const onParentAbort = () => controller.abort()
+  wait.signal?.addEventListener('abort', onParentAbort, { once: true })
+  if (wait.signal?.aborted) controller.abort()
+  const bump = () => {
+    clearTimeout(timer)
+    const remaining = deadlineMs - (Date.now() - started)
+    if (remaining <= 0) {
+      controller.abort()
+      return
+    }
+    timer = setTimeout(() => controller.abort(), Math.min(idleMs, remaining))
+  }
   try {
-    response = await fetchImpl(ENDPOINT, {
+    const response = await untilAbort(fetchImpl(ENDPOINT, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model, stream: false, format: 'json', messages }),
-      signal: AbortSignal.timeout(TIMEOUT_MS)
-    })
+      body: JSON.stringify({ model, stream: true, format: 'json', think: false, keep_alive: '30m', messages }),
+      signal: controller.signal
+    }), controller.signal)
+    if (!response.ok) return { message: await httpMessage(response), failed: true }
+    const content = await readChatStream(response, controller.signal, bump)
+    if (!content) return { message: 'Ollama did not return a generation tool call.', failed: true }
+    try {
+      return parseGenerationTurn(JSON.parse(stripFences(content))) ?? { message: 'Ollama did not return a generation tool call.', failed: true }
+    } catch {
+      return { message: 'Ollama did not return a generation tool call.', failed: true }
+    }
   } catch (error) {
+    if (controller.signal.aborted) return { message: failureMessage(timeoutError()), failed: true, timedOut: true }
     return { message: failureMessage(error), failed: true }
-  }
-  if (!response.ok) return { message: await httpMessage(response), failed: true }
-  const content = readContent(await response.json().catch(() => null))
-  if (!content) return { message: 'Ollama did not return a generation tool call.', failed: true }
-  try {
-    return parseGenerationTurn(JSON.parse(stripFences(content))) ?? { message: 'Ollama did not return a generation tool call.', failed: true }
-  } catch {
-    return { message: 'Ollama did not return a generation tool call.', failed: true }
+  } finally {
+    clearTimeout(timer)
+    wait.signal?.removeEventListener('abort', onParentAbort)
   }
 }
 
 export async function judgeScreenshot(
-  input: { screenshot: Buffer; reference: Buffer },
+  input: { screenshot: Buffer; reference: Buffer; regions?: string },
   fetchImpl: typeof fetch = fetch
 ): Promise<{ ok: true; match: boolean; differences: string[] } | { ok: false; message: string }> {
   const model = await listedVisionModel(fetchImpl)
@@ -205,11 +237,11 @@ export async function judgeScreenshot(
           messages: [
             {
               role: 'system',
-              content: 'Compare the screenshot with the design frame. Return JSON {"match":boolean,"differences":string[]}. match is true only when they show the same screen.'
+              content: 'Compare the browser screenshot with the Figma frame. Return JSON {"match":boolean,"differences":string[]}. match is true when the screenshot shows the same regions: sidebar, header, cards, charts, and sections, with the same colors and type. Spacing may differ. differences lists the missing or wrong regions, at most 8 items. Each item names the region and what is missing.'
             },
             {
               role: 'user',
-              content: correction ? `The previous response was rejected: ${correction}` : 'The first image is the screenshot. The second image is the Figma frame.',
+              content: judgeUserMessage(correction, input.regions),
               images: [input.screenshot.toString('base64'), input.reference.toString('base64')]
             }
           ]
@@ -237,6 +269,66 @@ export async function judgeScreenshot(
     }
   }
   return { ok: false, message: 'The screenshot could not be judged.' }
+}
+
+function judgeUserMessage(correction: string, regions: string | undefined): string {
+  const base = correction
+    ? `The previous response was rejected: ${correction}`
+    : 'The first image is the browser screenshot. The second image is the Figma frame.'
+  const named = regions?.trim() ?? ''
+  return named ? `${base} Regions: ${named}` : base
+}
+
+export async function describeFrameImage(
+  image: Buffer,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: true; text: string } | { ok: false; message: string }> {
+  const model = await listedVisionModel(fetchImpl)
+  if (model === 'down') return { ok: false, message: 'The frame image could not be described.' }
+  if (!model) return { ok: false, message: VISION_SKIP }
+  let response: Response
+  try {
+    response = await fetchImpl(ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        think: false,
+        format: 'json',
+        messages: [
+          {
+            role: 'system',
+            content: 'Describe the Figma frame for a developer. Return JSON {"description":string}. Cover layout, visible text, and spacing.'
+          },
+          {
+            role: 'user',
+            content: 'Describe this frame.',
+            images: [image.toString('base64')]
+          }
+        ]
+      }),
+      signal: AbortSignal.timeout(VISION_TIMEOUT_MS)
+    })
+  } catch {
+    return { ok: false, message: 'The frame image could not be described.' }
+  }
+  if (!response.ok) return { ok: false, message: 'The frame image could not be described.' }
+  const content = readContent(await response.json().catch(() => null))
+  if (!content) return { ok: false, message: 'The frame image could not be described.' }
+  try {
+    const description = parseFrameDescription(JSON.parse(stripFences(content)))
+    if (!description) return { ok: false, message: 'The frame image could not be described.' }
+    return { ok: true, text: description }
+  } catch {
+    return { ok: false, message: 'The frame image could not be described.' }
+  }
+}
+
+function parseFrameDescription(value: unknown): string | null {
+  if (!isRecord(value) || typeof value.description !== 'string') return null
+  const description = value.description.trim()
+  return description || null
 }
 
 export async function parseAnnotationIntent(input: unknown, fetchImpl: typeof fetch = fetch): Promise<IntentResult> {
@@ -545,6 +637,82 @@ async function httpMessage(response: Response): Promise<string> {
 function failureMessage(error: unknown): string {
   if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) return 'Ollama took too long to respond.'
   return 'Ollama is not running at http://127.0.0.1:11434.'
+}
+
+function timeoutError(): Error {
+  return new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+}
+
+function untilAbort<T>(work: Promise<T>, signal: AbortSignal, onAbort?: () => void): Promise<T> {
+  if (signal.aborted) {
+    onAbort?.()
+    work.catch(() => undefined)
+    return Promise.reject(timeoutError())
+  }
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      onAbort?.()
+      reject(timeoutError())
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    work.then(
+      (value) => {
+        signal.removeEventListener('abort', abort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      }
+    )
+  })
+}
+
+async function readChatStream(response: Response, signal: AbortSignal, onBytes: () => void): Promise<string | null> {
+  const reader = response.body?.getReader()
+  if (!reader) return readContent(await untilAbort(response.json().catch(() => null), signal))
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let content = ''
+  try {
+    while (true) {
+      const step = await untilAbort(reader.read(), signal, () => {
+        reader.cancel().catch(() => undefined)
+      })
+      if (step.done) break
+      onBytes()
+      buffer += decoder.decode(step.value, { stream: true })
+      const taken = takeLines(buffer)
+      buffer = taken.rest
+      content += taken.content
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  buffer += decoder.decode()
+  if (buffer.trim()) content += streamPiece(buffer)
+  const text = content.trim()
+  return text || null
+}
+
+function takeLines(buffer: string): { rest: string; content: string } {
+  const lines = buffer.split('\n')
+  const rest = lines.pop() ?? ''
+  let content = ''
+  for (const line of lines) content += streamPiece(line)
+  return { rest, content }
+}
+
+function streamPiece(line: string): string {
+  const trimmed = line.trim()
+  if (!trimmed) return ''
+  try {
+    const payload = JSON.parse(trimmed) as unknown
+    if (!isRecord(payload) || !isRecord(payload.message) || typeof payload.message.content !== 'string') return ''
+    return payload.message.content
+  } catch {
+    return ''
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

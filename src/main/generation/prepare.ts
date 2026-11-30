@@ -9,6 +9,7 @@ import type { DesignFile } from '../../shared/design.js'
 import type { EditDocument } from '../../shared/edit.js'
 import { copyScreenFrames } from './frames.js'
 import { compileProjectSpec } from '../../shared/generation/spec.js'
+import { readSession } from '../../shared/generation/session.js'
 import { editorMissingMessage, launchEditor, resolveEditor } from './launch.js'
 import { readProjectFolder } from './project-folder.js'
 
@@ -65,7 +66,8 @@ async function openEditor(
   const previous = await readCompileSnapshot(dirs.blueprintDir)
   const project = keepFramework(compileInput.project, previous?.project.plan.framework)
   const keptInput = project === compileInput.project ? compileInput : { ...compileInput, project }
-  const keepApproved = stored?.config.status === 'approved' && stored.spec.revision === keptInput.project.revision
+  const session = await readPlanningSession(dirs.blueprintDir)
+  const keepApproved = stored?.config.status === 'approved' && stored.spec.revision === keptInput.project.revision && session?.approval !== 'pending'
   const written = planFiles(keptInput, keepApproved ? 'approved' : 'draft')
   await writeBlueprint(dirs.blueprintDir, written.files)
   await copyFrames(dirs.blueprintDir, input.cacheDir, compileProjectSpec(compileInput), compileInput.design ?? null)
@@ -112,6 +114,14 @@ async function writeBlueprint(dir: string, files: Record<string, string>): Promi
     if (!file.startsWith(path.resolve(dir) + path.sep)) throw new Error('The generation plan could not be written.')
     await mkdir(path.dirname(file), { recursive: true })
     await writeFile(file, contents)
+  }
+}
+
+async function readPlanningSession(dir: string) {
+  try {
+    return readSession(JSON.parse(await readFile(path.join(dir, 'planning', 'session.json'), 'utf8')))
+  } catch {
+    return null
   }
 }
 

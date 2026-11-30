@@ -37,6 +37,8 @@ describe('planning gaps', () => {
     const questions = questionsFor(gaps, input, model)
     assert.equal(questions.some((question) => question.title.includes('POST /api/auth/login')), true)
     assert.equal(questions.every((question) => question.mandatory === false), true)
+    const layout = model.requirements.find((item) => item.id === 'REQ-screen-login-layout')
+    assert.match(layout?.description ?? '', /CSS styles the regions/)
   })
 
   it('asks for a route and keeps that question mandatory', () => {
@@ -298,7 +300,8 @@ describe('plan panel', () => {
       hasBlueprint: true,
       running: false,
       planned: false,
-      status: { sessionStatus: 'awaiting_clarification', questions: [{}], stale: false, approved: false } as never
+      folder: '/app',
+      status: { sessionStatus: 'awaiting_clarification', questions: [{}], stale: false, approved: false, activeFolder: '/app' } as never
     }), 'questions')
     assert.equal(panelMode({
       hasFolder: true,

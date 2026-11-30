@@ -134,7 +134,7 @@ function bindingDiagnostics(project: AnnotationProject, binding: AnnotationProje
     const mapped = parseServerPath(binding.path)
     const listed = mapped && screen?.queries.some((query) => query.id === mapped.queryId)
     if (!listed) {
-      diagnostics.push(issue('binding', `path-${binding.id}`, `${binding.role} ${binding.nodeId} is not mapped to a response on this screen.`, binding.id, 'Choose an API this screen loads, then a path in its response.'))
+      diagnostics.push(issue('binding', `path-${binding.id}`, `${binding.role} ${binding.nodeId} is not mapped to a response on this screen.`, binding.id, 'Choose an API this screen loads, then a path in its response.', 'warning'))
     }
   }
   if (binding.role === 'input' && !parseFormField(binding.path)) {

@@ -14,3 +14,15 @@ test('reports the package.json npm error instead of the log path', () => {
   assert.match(commandResultText(1, log), /Could not read package.json/)
   assert.equal(commandResultText(0, log), 'The command passed.')
 })
+
+test('keeps every TypeScript error from the build log', () => {
+  const log = [
+    'src/components/screens/Screen02Screen.tsx(6,47): error TS2345: Argument of type \'string\' is not assignable to parameter of type \'UseQueryOptions\'.',
+    'src/components/screens/Screen02Screen.tsx(18,18): error TS2345: Argument of type \'unknown\' is not assignable to parameter of type \'SetStateAction<null>\'.',
+    'npm error path /tmp/package.json'
+  ].join('\n')
+  const text = commandResultText(1, log)
+  assert.match(text, /UseQueryOptions/)
+  assert.match(text, /SetStateAction<null>/)
+  assert.match(text, /package.json/)
+})

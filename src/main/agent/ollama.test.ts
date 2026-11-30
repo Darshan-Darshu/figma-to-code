@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { IntentInput, VisionInput } from '../../shared/agent.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { chooseVisionModel, completeGenerationTurn, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
+import { chooseVisionModel, completeGenerationTurn, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
 
 const brief =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -218,6 +218,96 @@ describe('completeGenerationTurn', () => {
     assert.equal(named?.tool?.name, 'read_file')
     assert.equal(named?.tool?.input.path, 'src/lib/api/page.ts')
     assert.equal(parseGenerationTurn({ nope: true }), null)
+    const patch = parseGenerationTurn({ name: 'apply_patch', arguments: { path: 'src/App.tsx', search: 'useQuery(\'/page\')', replace: 'useQuery({ queryKey: [\'page\'], queryFn })' } })
+    assert.equal(patch?.tool?.name, 'apply_patch')
+    assert.equal(patch?.tool?.input.search, 'useQuery(\'/page\')')
+    assert.equal(parseGenerationTurn({ name: 'read_screen', input: {} })?.tool?.name, 'read_screen')
+    assert.equal(parseGenerationTurn({ name: 'browser_check', input: {} })?.tool?.name, 'browser_check')
+  })
+
+  it('assembles a file from tokens that keep arriving', async () => {
+    const content = JSON.stringify({ path: 'src/lib/api/invoices.ts', contents: 'export const invoices = []\n' })
+    const pieces = content.match(/.{1,5}/g) ?? []
+    const ndjson = `${pieces.map((piece) => JSON.stringify({ message: { content: piece }, done: false })).join('\n')}\n${JSON.stringify({ message: { content: '' }, done: true })}\n`
+    const bytes = new TextEncoder().encode(ndjson)
+    let request: { stream?: boolean; think?: boolean; keep_alive?: string; format?: string } = {}
+    const turn = await completeGenerationTurn(
+      [{ role: 'user', content: 'Write the invoices client.' }],
+      async (_url, init) => {
+        request = JSON.parse(String(init?.body))
+        let offset = 0
+        return new Response(new ReadableStream({
+          async pull(controller) {
+            if (offset >= bytes.length) {
+              controller.close()
+              return
+            }
+            await delay(5)
+            controller.enqueue(bytes.subarray(offset, Math.min(offset + 9, bytes.length)))
+            offset += 9
+          }
+        }))
+      },
+      { firstByteMs: 1_000, idleMs: 1_000, deadlineMs: 10_000 }
+    )
+    assert.equal(request.stream, true)
+    assert.equal(request.think, false)
+    assert.equal(request.keep_alive, '30m')
+    assert.equal(request.format, 'json')
+    assert.equal(turn.tool?.name, 'edit_file')
+    assert.equal(turn.tool?.input.path, 'src/lib/api/invoices.ts')
+    assert.equal(turn.tool?.input.contents, 'export const invoices = []\n')
+  })
+
+  it('stops a generation that sends nothing further', async () => {
+    const turn = await completeGenerationTurn(
+      [{ role: 'user', content: 'Write the invoices client.' }],
+      async (_url, init) => new Response(new ReadableStream({
+        start(controller) {
+          const stop = () => {
+            try { controller.close() } catch { /* already closed */ }
+          }
+          init?.signal?.addEventListener('abort', stop, { once: true })
+          setTimeout(stop, 200)
+        }
+      })),
+      { firstByteMs: 30, idleMs: 30, deadlineMs: 100 }
+    )
+    assert.equal(turn.timedOut, true)
+    assert.match(turn.message ?? '', /took too long/)
+  })
+
+  it('stops a generation that never finishes', async () => {
+    const encoder = new TextEncoder()
+    let open = true
+    const stop = setTimeout(() => {
+      open = false
+    }, 250)
+    try {
+      const turn = await completeGenerationTurn(
+        [{ role: 'user', content: 'Write the invoices client.' }],
+        async () => new Response(new ReadableStream({
+          async pull(controller) {
+            if (!open) {
+              controller.close()
+              return
+            }
+            await delay(5)
+            if (!open) {
+              controller.close()
+              return
+            }
+            controller.enqueue(encoder.encode(`${JSON.stringify({ message: { content: '{' }, done: false })}\n`))
+          }
+        })),
+        { firstByteMs: 1_000, idleMs: 1_000, deadlineMs: 70 }
+      )
+      assert.equal(turn.timedOut, true)
+      assert.match(turn.message ?? '', /took too long/)
+    } finally {
+      open = false
+      clearTimeout(stop)
+    }
   })
 })
 
@@ -230,10 +320,24 @@ describe('judgeScreenshot', () => {
         return jsonResponse({ message: { content: '{"match":true,"differences":[]}' } })
       })
       assert.deepEqual(judged, { ok: true, match: true, differences: [] })
+      let body = ''
+      const named = await judgeScreenshot({ screenshot: Buffer.from('a'), reference: Buffer.from('b'), regions: 'region-nav sidebar' }, async (_url, init) => {
+        body = String(init?.body)
+        return jsonResponse({ message: { content: '{"match":false,"differences":["Missing region-nav"]}' } })
+      })
+      assert.deepEqual(named, { ok: true, match: false, differences: ['Missing region-nav'] })
+      assert.match(body, /Spacing may differ/)
+      assert.match(body, /region-nav sidebar/)
       const broken = await judgeScreenshot({ screenshot: Buffer.from('a'), reference: Buffer.from('b') }, async () => {
         return jsonResponse({ message: { content: '{"nope":true}' } })
       })
       assert.deepEqual(broken, { ok: false, message: 'The screenshot could not be judged.' })
+      const described = await describeFrameImage(Buffer.from('frame'), async () => {
+        return jsonResponse({ message: { content: '{"description":"A form with Email and a Login button."}' } })
+      })
+      assert.deepEqual(described, { ok: true, text: 'A form with Email and a Login button.' })
+      const blank = await describeFrameImage(Buffer.from('frame'), async () => jsonResponse({ message: { content: '{"description":""}' } }))
+      assert.deepEqual(blank, { ok: false, message: 'The frame image could not be described.' })
     } finally {
       if (previous === undefined) delete process.env.OLLAMA_VISION_MODEL
       else process.env.OLLAMA_VISION_MODEL = previous
@@ -276,4 +380,8 @@ describe('retrieveDocuments', () => {
 
 function jsonResponse(body: unknown): Response {
   return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }

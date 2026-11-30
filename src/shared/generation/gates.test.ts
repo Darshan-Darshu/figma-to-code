@@ -8,9 +8,11 @@ describe('generation gates', () => {
   it('accepts a diagnostic that was already in the brief and rejects a new one', () => {
     const baseline = 'src/components/screens/LoginForm.tsx:1:1: old'
     assert.equal(diagnosticGate(baseline, baseline).passed, true)
-    const added = diagnosticGate(baseline, `${baseline}\nsrc/components/screens/LoginForm.tsx:2:1: new`)
+    const added = diagnosticGate(baseline, `${baseline}\nsrc/components/screens/LoginForm.tsx:2:1: new\n    setError(err)\nsrc/components/screens/LoginForm.tsx:4:1: TS2345 later`)
     assert.equal(added.passed, false)
     assert.match(added.detail, /new/)
+    assert.match(added.detail, /setError\(err\)/)
+    assert.match(added.detail, /TS2345 later/)
   })
 
   it('builds the login browser script from the spec', () => {
@@ -29,5 +31,14 @@ describe('generation gates', () => {
     assert.equal(parseScreenshotJudge({ match: false, differences: ['Spacing'] })?.match, false)
     assert.equal(parseScreenshotJudge({ differences: [] }), null)
     assert.equal(parseScreenshotJudge('nope'), null)
+  })
+
+  it('keeps eight short differences', () => {
+    const long = 'x'.repeat(250)
+    const parsed = parseScreenshotJudge({ match: false, differences: [long, ' two ', '3', '4', '5', '6', '7', '8', '9'] })
+    assert.equal(parsed?.differences.length, 8)
+    assert.equal(parsed?.differences[0]?.length, 200)
+    assert.equal(parsed?.differences[1], 'two')
+    assert.equal(parsed?.differences.includes('9'), false)
   })
 })

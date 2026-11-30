@@ -7,6 +7,7 @@ const { renderPlan } = require('./plan-view')
 function status() {
   return {
     approved: true,
+    approvedFolder: '/proj',
     framework: 'react',
     sessionStatus: 'approved',
     ok: true,
@@ -79,6 +80,7 @@ describe('plan view', () => {
   it('does not ask the panel to restore a previous selection', () => {
     const html = renderPlan({
       hasFolder: true,
+      folder: '/proj',
       running: false,
       planned: true,
       selected: 'planning/task-breakdown.md',
@@ -89,5 +91,22 @@ describe('plan view', () => {
     })
     assert.doesNotMatch(html, /restore-view/)
     assert.match(html, /class="row doc selected"/)
+  })
+
+  it('shows Plan when this folder is not the approved folder', () => {
+    const html = renderPlan({
+      hasFolder: true,
+      folder: '/projects/test-02',
+      running: false,
+      planned: false,
+      error: '',
+      selected: 'PROJECT_SPEC.md',
+      openQuestion: '',
+      docFiles: [],
+      outline: [],
+      status: { ...status(), approvedFolder: '/projects/test' }
+    })
+    assert.match(html, /data-action="plan"/)
+    assert.doesNotMatch(html, /data-action="generate"/)
   })
 })

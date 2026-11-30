@@ -39,6 +39,7 @@ async function perform(vscode, folder, input) {
     }
     return { ok: true, text: 'stopped' }
   }
+  if (input.action === 'preview') return openEditorPreview(vscode, folder, input.url)
   const ready = await ensurePage()
   if (!ready.ok) return ready
   if (input.action === 'open') {
@@ -163,11 +164,34 @@ function commandResultText(code, log) {
   const lines = String(log || '').split('\n').map((line) => line.trim()).filter(Boolean)
   const errors = lines.filter((line) => /error/i.test(line) && !/complete log of this run/i.test(line))
   const detailed = errors.filter((line) => line.replace(/^npm error(?: [a-z0-9]+)?/i, '').trim())
-  return detailed.sort((left, right) => score(right) - score(left))[0] || errors.at(-1) || lines.at(-1) || 'The command failed.'
+  const picked = (detailed.length > 0 ? detailed : errors).slice(0, 20)
+  return picked.join('\n') || lines.at(-1) || 'The command failed.'
 }
 
-function score(line) {
-  return line.length + (line.includes('package.json') ? 1000 : 0)
+async function openEditorPreview(vscode, folder, url) {
+  if (!(await portOpen(5173))) {
+    const started = await startApp(vscode, folder)
+    if (!started) return { ok: false, text: 'The dev server did not start.' }
+  }
+  const target = url || 'http://127.0.0.1:5173/'
+  const opened = await showEditorBrowser(vscode, target)
+  return opened ? { ok: true, text: `Opened ${target}` } : { ok: false, text: 'The editor browser is unavailable.' }
+}
+
+async function showEditorBrowser(vscode, url) {
+  if (!vscode.commands?.executeCommand) return false
+  const column = vscode.ViewColumn?.One ?? 1
+  try {
+    await vscode.commands.executeCommand('simpleBrowser.api.open', url, { viewColumn: column, preserveFocus: true })
+    return true
+  } catch {
+    try {
+      await vscode.commands.executeCommand('simpleBrowser.show', url)
+      return true
+    } catch {
+      return false
+    }
+  }
 }
 
 function portOpen(port) {

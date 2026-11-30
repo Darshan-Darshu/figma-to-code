@@ -16,6 +16,7 @@ function activate(context) {
     workspaceFolder,
     blueprintDir,
     runPlan,
+    planWritten,
     openFile: openProjectFile,
     openApp
   })
@@ -132,6 +133,11 @@ function openDoc(relative, line) {
 
 function undoPlan(folder) {
   if (!folder) return
+  const blueprint = blueprintDir()
+  if (blueprint) {
+    runPlan(['undo', '--blueprint', blueprint, '--target', folder])
+    return
+  }
   for (const relative of docFiles(folder)) {
     const file = path.resolve(folder, 'docs', relative)
     const root = path.resolve(folder, 'docs') + path.sep
@@ -159,9 +165,10 @@ function showPlan() {
 function runScaffold() {
   const blueprint = blueprintDir()
   const target = workspaceFolder()
-  const current = blueprint ? runPlan(['status', '--blueprint', blueprint]) : null
-  if (!blueprint || !target || !planWritten(target) || !current?.status?.approved) {
-    vscode.window.showErrorMessage(planWritten(target) ? (current?.status?.message || 'Approve the plan in the Generation view before creating the project.') : 'Plan with the agent before creating the project.')
+  const current = blueprint && target ? runPlan(['status', '--blueprint', blueprint, '--target', target]) : null
+  const approvedHere = current?.status?.approved && sameFolder(target, current.status.approvedFolder) && planWritten(target)
+  if (!blueprint || !target || !approvedHere) {
+    vscode.window.showErrorMessage(sameFolder(target, current?.status?.planningFolder) ? 'Approve the plan before generating.' : 'Plan this folder before generating.')
     return
   }
   terminal(`node ${cliArgs(['scaffold', '--blueprint', blueprint, '--target', target])}`)
@@ -310,6 +317,11 @@ function updateArgs(message) {
   if (message.screen) args.push('--screen', String(message.screen))
   if (message.requirement) args.push('--requirement', String(message.requirement))
   return args
+}
+
+function sameFolder(left, right) {
+  if (!left || !right) return false
+  return path.resolve(left) === path.resolve(right)
 }
 
 function planWritten(folder) {

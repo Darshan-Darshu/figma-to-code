@@ -32,6 +32,10 @@ export function createSession(fileKey: string, specRevision: number): PlanningSe
     pendingQuestions: [],
     answers: [],
     approval: 'pending',
+    approvedFolder: null,
+    planningFolder: null,
+    suspendedFolder: null,
+    activeFolder: null,
     stale: false,
     reviewNotes: [],
     codebaseSummary: null,
@@ -87,12 +91,20 @@ export function readSession(value: unknown): PlanningSession | null {
     pendingQuestions: value.pendingQuestions.filter(isQuestion),
     answers: value.answers.filter(isAnswer),
     approval: value.approval,
+    approvedFolder: readFolder(value.approvedFolder),
+    planningFolder: readFolder(value.planningFolder),
+    suspendedFolder: readFolder(value.suspendedFolder),
+    activeFolder: readFolder(value.activeFolder),
     stale: value.stale === true,
     reviewNotes: Array.isArray(value.reviewNotes) ? value.reviewNotes.filter((item): item is string => typeof item === 'string') : [],
     codebaseSummary: typeof value.codebaseSummary === 'string' ? value.codebaseSummary : null,
     enrichment: isRecord(value.enrichment) && value.enrichment.schemaVersion === 1 ? value.enrichment as unknown as PlanningSession['enrichment'] : null,
     usage: readUsage(value.usage)
   }
+}
+
+function readFolder(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null
 }
 
 function readFailure(value: unknown): PlanningSession['failedStage'] {

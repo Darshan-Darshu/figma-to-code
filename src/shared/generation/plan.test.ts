@@ -14,7 +14,10 @@ const LOGIN_IDS = [
   'login-submit',
   'error-frame',
   'success-navigation',
-  'login-checks'
+  'login-screen',
+  'login-checks',
+  'dashboard-screen',
+  'dashboard-checks'
 ]
 
 describe('compiled plan', () => {

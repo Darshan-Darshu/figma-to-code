@@ -60,6 +60,38 @@ export interface SpecQuery {
   requestMap: SpecMap[]
 }
 
+export interface SpecVisibleLabel {
+  text: string
+  path: string | null
+}
+
+export interface SpecRegionText {
+  text: string
+  fontSize: number | null
+  fontWeight: number | null
+  fill: string | null
+}
+
+export interface SpecRegionLayout {
+  direction: 'horizontal' | 'vertical'
+  gap: number
+  paddingTop: number
+  paddingRight: number
+  paddingBottom: number
+  paddingLeft: number
+}
+
+export type SpecRegionKind = 'sidebar' | 'header' | 'cards' | 'chart' | 'section'
+
+export interface SpecRegion {
+  className: string
+  name: string
+  kind: SpecRegionKind
+  fill: string | null
+  layout: SpecRegionLayout | null
+  texts: SpecRegionText[]
+}
+
 export interface SpecScreen {
   id: string
   name: string
@@ -68,6 +100,8 @@ export interface SpecScreen {
   fields: SpecField[]
   queries: SpecQuery[]
   actions: SpecAction[]
+  visibleText: SpecVisibleLabel[]
+  regions?: SpecRegion[]
 }
 
 export interface SpecOperation {
@@ -77,6 +111,7 @@ export interface SpecOperation {
   path: string
   parameters: { name: string; in: string; required: boolean }[]
   requestFields: string[]
+  responseFields: string[]
   successStatuses: string[]
   errorStatuses: string[]
 }
@@ -166,7 +201,7 @@ export interface CommandResult {
 export type RunCommand = (command: string, args: string[], cwd: string) => Promise<CommandResult>
 
 export interface ToolCall {
-  name: 'search_spec' | 'read_frame' | 'read_operation' | 'read_file' | 'edit_file' | 'shell' | 'diagnostics' | 'ask_user'
+  name: 'search_spec' | 'read_frame' | 'read_screen' | 'read_operation' | 'read_file' | 'edit_file' | 'apply_patch' | 'shell' | 'diagnostics' | 'browser_check' | 'ask_user'
   input: Record<string, string>
 }
 
@@ -174,6 +209,7 @@ export interface ModelTurn {
   message?: string
   tool?: ToolCall
   failed?: boolean
+  timedOut?: boolean
 }
 
 export type CompleteTurn = (messages: { role: 'system' | 'user' | 'assistant'; content: string }[]) => Promise<ModelTurn>
@@ -399,6 +435,10 @@ export interface PlanningSession {
   pendingQuestions: ClarificationQuestion[]
   answers: ClarificationAnswer[]
   approval: 'pending' | 'approved'
+  approvedFolder: string | null
+  planningFolder: string | null
+  suspendedFolder: string | null
+  activeFolder: string | null
   stale: boolean
   reviewNotes: string[]
   codebaseSummary: string | null

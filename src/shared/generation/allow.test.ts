@@ -28,5 +28,7 @@ describe('generation allowlist', () => {
     assert.match(reviewBrowser({ action: 'screenshot', path: 'src/a.png' }) ?? '', /Rejected/)
     assert.equal(reviewBrowser({ action: 'open', url: 'http://127.0.0.1:5173/login' }), null)
     assert.equal(reviewBrowser({ action: 'open', url: 'http://example.com' }), 'Rejected url.')
+    assert.equal(reviewBrowser({ action: 'preview', url: 'http://127.0.0.1:5173/login' }), null)
+    assert.equal(reviewBrowser({ action: 'preview', url: 'http://example.com' }), 'Rejected url.')
   })
 })

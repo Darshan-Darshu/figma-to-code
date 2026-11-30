@@ -2,13 +2,16 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { reactConfig } from './config.ts'
 import { loginGenerationInput } from './login-fixture.ts'
-import { readRunState, runGenerationSession, type GenerationRunState, type SessionIO } from './run.ts'
+import { knownRequestSource } from './request-client.ts'
+import { codingGuidance, nextStall, readRunState, runGenerationSession, type GenerationRunState, type SessionIO } from './run.ts'
 import { compileProjectSpec } from './spec.ts'
-import { compileTaskGraph } from './task-graph.ts'
+import { compileTaskGraph, pascalName, screenComponentFile, screenStyleFile } from './task-graph.ts'
 import type { GenerationEvent, ToolResult } from './protocol.ts'
 import type { CompleteTurn } from './types.ts'
 
 const FORM = 'src/components/screens/LoginForm.tsx'
+const ERROR_FILE = 'src/components/screens/LoginError.tsx'
+const SCREEN_FILE = 'src/components/screens/LoginScreen.tsx'
 const formSource = [
   'export function LoginForm() {',
   '  return <form>',
@@ -168,7 +171,7 @@ describe('runGenerationSession', () => {
       }
     })
     const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
-    assert.equal(result.state.verified.includes('login-form'), true)
+    assert.equal(result.state.written.includes('login-form'), true)
     assert.equal(files.get(FORM), formSource)
   })
 
@@ -187,7 +190,7 @@ describe('runGenerationSession', () => {
       }
     })
     const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
-    assert.equal(result.state.verified.includes('login-form'), true)
+    assert.equal(result.state.written.includes('login-form'), true)
     assert.equal(files.get(FORM), formSource)
   })
 
@@ -213,40 +216,42 @@ describe('runGenerationSession', () => {
     })
     const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
     assert.equal(installed, true)
-    assert.equal(result.state.verified.includes('login-form'), true)
+    assert.equal(result.state.written.includes('login-form'), true)
     assert.equal(box.events.some((event) => event.line === 'Installing react-router-dom.'), true)
   })
 
-  it('passes a diagnostic from the brief and fails a new one', async () => {
-    const baseline = `${FORM}:1:1: old`
+  it('writes the next file before the build and shows only the first error', async () => {
     const ready = loginSetup()
-    const kept = harness({
-      complete: script([{ tool: { name: 'edit_file', input: { path: FORM, contents: formSource } } }, { message: 'done' }]),
-      call: (name, input, files) => {
-        if (name === 'diagnostics') return ok(baseline)
+    const files = new Map<string, string>()
+    let diagnostics = 0
+    let shellsBeforeSecondWrite = 0
+    let wroteSecond = false
+    const box = harness({
+      complete: script([
+        { tool: { name: 'edit_file', input: { path: FORM, contents: 'not valid yet' } } },
+        { tool: { name: 'edit_file', input: { path: ERROR_FILE, contents: 'error' } } },
+        { message: 'done' }
+      ]),
+      call: (name, input) => {
+        if (name === 'diagnostics') diagnostics += 1
+        if (name === 'shell' && !wroteSecond) shellsBeforeSecondWrite += 1
+        if (name === 'edit_file' && input.path === ERROR_FILE) wroteSecond = true
+        if (name === 'shell' && input.args === 'run\nbuild') return fail(`${FORM}:1:1: new\n${ERROR_FILE}:2:1: later`)
         return sharedCall(name, input, files)
       }
     })
-    const passed = await runGenerationSession({ ...ready, state: passedScaffold(), io: kept.io })
-    assert.equal(passed.state.verified.includes('login-form'), true)
-
-    let reads = 0
-    const added = harness({
-      complete: script([{ tool: { name: 'edit_file', input: { path: FORM, contents: formSource } } }, { message: 'done' }]),
-      call: (name, input, files) => {
-        if (name === 'diagnostics') {
-          reads += 1
-          return ok(reads === 1 ? baseline : `${baseline}\n${FORM}:2:1: new`)
-        }
-        return sharedCall(name, input, files)
-      }
-    })
-    const failed = await runGenerationSession({ ...ready, state: passedScaffold(), io: added.io })
-    assert.equal(failed.state.verified.includes('login-form'), false)
-    assert.match(failed.message, /new/)
+    const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    assert.equal(wroteSecond, true)
+    assert.equal(shellsBeforeSecondWrite, 0)
+    assert.equal(diagnostics, 0)
+    assert.equal(files.get(FORM), 'not valid yet')
+    assert.equal(files.get(ERROR_FILE), 'error')
+    assert.match(result.message, /new/)
+    assert.doesNotMatch(result.message, /later/)
+    assert.equal(box.events.some((event) => event.label === 'Fixing'), true)
   })
 
-  it('blocks the graph after three attempts', async () => {
+  it('sticks when the same errors survive three edits', async () => {
     const ready = loginSetup()
     let turns = 0
     const box = harness({
@@ -257,9 +262,234 @@ describe('runGenerationSession', () => {
       }
     })
     const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    assert.equal(result.code, 2)
     assert.equal(result.state.blocked?.taskId, 'login-form')
     assert.equal(result.state.verified.includes('login-submit'), false)
-    assert.equal(box.events.filter((event) => event.label?.startsWith('Repair')).length, 4)
+    assert.equal(box.events.some((event) => event.mode === 'stuck'), true)
+    assert.equal(box.events.some((event) => event.label?.startsWith('Repair')), false)
+    assert.equal(result.state.transcript?.taskId, 'login-form')
+  })
+
+  it('patches the reported line and continues from the same messages', async () => {
+    const ready = loginSetup()
+    const broken = 'export function LoginForm(){ return <form><input name="emial" type="text" required /><input name="password" type="password" required /></form> }'
+    const files = new Map<string, string>()
+    const first = harness({
+      complete: script([{ tool: { name: 'edit_file', input: { path: FORM, contents: broken } } }, { message: 'done' }]),
+      call: (name, input) => sharedCall(name, input, files)
+    })
+    const stuck = await runGenerationSession({ ...ready, state: passedScaffold(), io: first.io })
+    assert.equal(stuck.code, 2)
+    assert.match(stuck.message, /email/)
+    let resumed = ''
+    const second = harness({
+      complete: async (messages) => {
+        const text = messages.map((message) => message.content).join('\n')
+        if (!resumed) resumed = text
+        if (text.includes('Continue')) {
+          return { tool: { name: 'apply_patch', input: { path: FORM, search: 'name="emial" type="text"', replace: 'name="email" type="email"' } } }
+        }
+        return { message: 'done' }
+      },
+      call: (name, input) => sharedCall(name, input, files)
+    })
+    const result = await runGenerationSession({ ...ready, state: stuck.state, io: second.io })
+    assert.match(resumed, /Continue/)
+    assert.match(resumed, /email is missing/)
+    assert.match(files.get(FORM) ?? '', /name="email"/)
+    assert.equal(result.state.phase, 'fix')
+    assert.equal(result.state.written.includes('login-form'), true)
+  })
+
+  it('shows the fixer the first build error and runs the build again before the next', async () => {
+    const ready = loginSetup()
+    const files = new Map<string, string>([[FORM, 'nope']])
+    let builds = 0
+    const seen: string[] = []
+    const box = harness({
+      complete: async (messages) => {
+        const text = messages.map((message) => message.content).join('\n')
+        seen.push(text)
+        if (seen.length === 1) return { tool: { name: 'edit_file', input: { path: FORM, contents: 'email required email' } } }
+        if (seen.length === 2) assert.ok(builds >= 2)
+        return { message: 'done' }
+      },
+      call: (name, input) => {
+        if (name === 'shell' && input.args === 'run\nbuild') {
+          builds += 1
+          if (builds === 1) return fail(`${FORM}:1:1: first build error\n${ERROR_FILE}:2:1: second build error`)
+          return ok('passed')
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.match(seen[0] ?? '', /first build error/)
+    assert.doesNotMatch(seen[0] ?? '', /second build error/)
+    assert.match(seen[1] ?? '', /password is missing/)
+    assert.doesNotMatch(seen[1] ?? '', /email is missing from the form/)
+    assert.doesNotMatch(seen[1] ?? '', /first build error/)
+    assert.doesNotMatch(seen[1] ?? '', /nope/)
+  })
+
+  it('keeps the end of a long build error', async () => {
+    const ready = loginSetup()
+    const head = 'HEAD_MARKER'
+    const diagnostic = `${FORM}:1:1: ${head}${'A'.repeat(6_000)}TAIL_MARKER`
+    const seen: string[] = []
+    const box = harness({
+      complete: async (messages) => {
+        seen.push(messages.filter((message) => message.role === 'user').map((message) => message.content).join('\n'))
+        return { message: 'done' }
+      },
+      call: (name, input) => (name === 'shell' && input.args === 'run\nbuild' ? fail(diagnostic) : sharedCall(name, input, new Map()))
+    })
+    await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    const observation = seen[0] ?? ''
+    assert.ok(observation.length <= 4_000)
+    assert.match(observation, /TAIL_MARKER/)
+    assert.doesNotMatch(observation, /HEAD_MARKER/)
+  })
+
+  it('shows the fixer every visual difference and the region list', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    const cssFile = 'src/components/screens/LoginScreen.css'
+    let prompt = ''
+    let regions = ''
+    const box = harness({
+      complete: async (messages) => {
+        prompt = messages.map((message) => message.content).join('\n')
+        return { tool: { name: 'edit_file', input: { path: cssFile, contents: '.region-email { color: #111111; }\n' } } }
+      },
+      frameImage: () => '/tmp/frame.png',
+      judge: async (_screenshot, _reference, named) => {
+        regions = named ?? ''
+        return { ok: true, match: false, differences: ['Spacing is wider.', 'The title is missing.'] }
+      },
+      call: (name, input) => sharedCall(name, input, files)
+    })
+    const result = await runGenerationSession({ ...ready, state: beforeChecks(ready.graph), io: box.io })
+    assert.match(regions, /region-email header/)
+    assert.match(prompt, /Spacing is wider/)
+    assert.match(prompt, /The title is missing/)
+    assert.match(prompt, /region-email/)
+    assert.match(files.get(cssFile) ?? '', /region-email/)
+    assert.equal(result.state.verified.includes('login-checks'), false)
+  })
+
+  it('reads the visible labels and the screenshot description', async () => {
+    const ready = loginSetup()
+    let evidence = ''
+    const box = harness({
+      complete: async (messages) => {
+        if (!messages.some((message) => message.role === 'assistant')) return { tool: { name: 'read_screen', input: {} } }
+        if (!evidence) evidence = messages.map((message) => message.content).join('\n')
+        return { message: 'done' }
+      },
+      frameTree: () => '[{"name":"Email"}]',
+      describeFrame: async () => 'A form with Email and Password.'
+    })
+    await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    assert.match(evidence, /Labels\n\nEmail\nPassword\nLogin/)
+    assert.doesNotMatch(evidence, /\[\{"name":"Email"\}\]/)
+    assert.match(evidence, /A form with Email and Password/)
+  })
+
+  it('puts the Figma labels in the screen prompt', async () => {
+    const ready = loginSetup()
+    let prompt = ''
+    const box = harness({
+      complete: async (messages) => {
+        if (!prompt) prompt = messages.map((message) => message.content).join('\n')
+        return { message: 'done' }
+      }
+    })
+    const state = passedScaffold()
+    state.verified = ready.graph.tasks.filter((task) => task.kind !== 'scaffold' && task.id !== 'login-screen' && task.id !== 'login-checks').map((task) => task.id)
+    await runGenerationSession({ ...ready, state, io: box.io })
+    assert.match(prompt, /Render the Figma frame 400x640 fill #ffffff/)
+    assert.match(prompt, /Visible labels: Email, Password, Login/)
+    assert.match(prompt, /Do not replace the screen with a loading message or JSON\.stringify of the response/)
+    assert.match(prompt, /Style the screen in its CSS file/)
+    assert.match(prompt, /region-email/)
+    assert.match(prompt, /Do not add a chart library/)
+  })
+
+  it('runs the browser only after the build and spec checks, and the screenshot only after the browser', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    let stage = 'build'
+    let browserCalls = 0
+    let judgeCalls = 0
+    const box = harness({
+      complete: async (messages) => {
+        const text = messages.map((message) => message.content).join('\n')
+        if (text.includes('build is broken')) {
+          assert.equal(browserCalls, 0)
+          assert.equal(judgeCalls, 0)
+          stage = 'spec'
+          files.set(FORM, '')
+          return { tool: { name: 'edit_file', input: { path: 'src/App.tsx', contents: 'export {}' } } }
+        }
+        if (text.includes('email is missing')) {
+          assert.equal(browserCalls, 0)
+          assert.equal(judgeCalls, 0)
+          stage = 'browser'
+          files.set(FORM, formSource)
+          return { tool: { name: 'edit_file', input: { path: FORM, contents: formSource } } }
+        }
+        if (text.includes('page did not match')) {
+          assert.equal(judgeCalls, 0)
+          stage = 'shot'
+          return { tool: { name: 'edit_file', input: { path: SCREEN_FILE, contents: files.get(SCREEN_FILE) ?? '' } } }
+        }
+        assert.match(text, /Spacing is wider/)
+        assert.match(text, /The title is missing/)
+        return { message: 'done' }
+      },
+      frameImage: () => '/tmp/frame.png',
+      judge: async () => {
+        judgeCalls += 1
+        return { ok: true, match: false, differences: ['Spacing is wider.', 'The title is missing.'] }
+      },
+      call: (name, input) => {
+        if (name === 'shell' && input.args === 'run\nbuild') return stage === 'build' ? fail('src/App.tsx:1:1: build is broken') : ok('passed')
+        if (name === 'browser') {
+          browserCalls += 1
+          if (stage !== 'shot') return fail('The page did not match.')
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.equal(judgeCalls > 0, true)
+    assert.match(result.message, /Spacing is wider/)
+    assert.match(result.message, /The title is missing/)
+  })
+
+  it('counts three unchanged edits and three refusals to edit', () => {
+    let state = { fingerprint: '', edits: 0, idle: 0 }
+    for (let index = 0; index < 2; index += 1) {
+      const next = nextStall(state, 'TS2345 setError', true)
+      state = next.state
+      assert.equal(next.stuck, false)
+    }
+    assert.equal(nextStall(state, 'TS2345 setError', true).stuck, true)
+    state = { fingerprint: '', edits: 0, idle: 0 }
+    for (let index = 0; index < 2; index += 1) {
+      const next = nextStall(state, 'TS2345 setError', false)
+      state = next.state
+      assert.equal(next.stuck, false)
+    }
+    assert.equal(nextStall(state, 'TS2345 setError', false).stuck, true)
+    assert.equal(nextStall({ fingerprint: 'TS2345 setError', edits: 2, idle: 0 }, 'UseQueryOptions', true).state.edits, 1)
+  })
+
+  it('tells a query screen to call useQuery', () => {
+    const query = { id: 'page', name: 'Page', route: '/page', frames: [], fields: [], actions: [], queries: [{ id: 'q', name: 'Page', operationId: 'op', method: 'GET', path: '/page', requestMap: [] }], visibleText: [] }
+    assert.match(codingGuidance(query), /useQuery\(\{ queryKey, queryFn \}\)/)
+    assert.match(codingGuidance({ ...query, queries: [] }), /Use fetch/)
   })
 
   it('asks the user without spending a repair attempt', async () => {
@@ -273,10 +503,10 @@ describe('runGenerationSession', () => {
     })
     box.onQuestion(() => box.reply('Use Email.'))
     const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
-    assert.equal(result.state.verified.includes('login-form'), true)
-    const verifiedAt = box.events.findIndex((event) => event.kind === 'task' && event.id === 'login-form' && event.state === 'verified')
+    assert.equal(result.state.written.includes('login-form'), true)
+    const writtenAt = box.events.findIndex((event) => event.kind === 'task' && event.id === 'login-form' && event.state === 'written')
     assert.equal(box.events.some((event) => event.kind === 'question' && event.text === 'Which label?'), true)
-    assert.equal(box.events.slice(0, verifiedAt).some((event) => event.label?.startsWith('Repair')), false)
+    assert.equal(writtenAt >= 0 && box.events.slice(0, writtenAt).some((event) => event.label?.startsWith('Repair')), false)
   })
 
   it('resumes after a verified task', async () => {
@@ -287,7 +517,8 @@ describe('runGenerationSession', () => {
     const result = await runGenerationSession({ ...ready, state, io: box.io })
     const active = box.events.filter((event) => event.kind === 'task' && event.state === 'active').map((event) => event.id)
     assert.equal(active[0], 'login-submit')
-    assert.equal(result.state.blocked?.taskId, 'login-submit')
+    assert.equal(result.state.written.includes('login-submit'), true)
+    assert.equal(result.state.blocked?.taskId === 'login-submit', false)
   })
 
   it('leaves the active task unverified when stopped', async () => {
@@ -308,6 +539,7 @@ describe('runGenerationSession', () => {
 
   it('fails a missing frame image without calling the judge', async () => {
     const ready = loginSetup()
+    const files = passingFiles(ready)
     let judged = false
     const box = harness({
       complete: async () => ({ message: 'done' }),
@@ -315,7 +547,8 @@ describe('runGenerationSession', () => {
       judge: async () => {
         judged = true
         return { ok: false, message: 'The screenshot could not be judged.' }
-      }
+      },
+      call: (name, input) => sharedCall(name, input, files)
     })
     const result = await runGenerationSession({ ...ready, state: beforeChecks(ready.graph), io: box.io })
     assert.equal(judged, false)
@@ -325,31 +558,35 @@ describe('runGenerationSession', () => {
 
   it('fails an unparseable judge response', async () => {
     const ready = loginSetup()
+    const files = passingFiles(ready)
     const box = harness({
       complete: async () => ({ message: 'done' }),
       frameImage: () => '/tmp/frame.png',
-      judge: async () => ({ ok: false, message: 'The screenshot could not be judged.' })
+      judge: async () => ({ ok: false, message: 'The screenshot could not be judged.' }),
+      call: (name, input) => sharedCall(name, input, files)
     })
     const result = await runGenerationSession({ ...ready, state: beforeChecks(ready.graph), io: box.io })
     assert.match(result.message, /The screenshot could not be judged/)
+    assert.equal(result.state.verified.includes('login-checks'), false)
   })
 
   it('repairs the file named by an export error', async () => {
     const ready = loginSetup()
-    const files = new Map<string, string>()
-      let fixed = false
-    let diagnosticsSeen = 0
+    const files = passingFiles(ready)
+    const untouched = files.get(FORM)
+    let fixed = false
     const box = harness({
-      complete: script([
-        { message: 'done' },
-        { tool: { name: 'edit_file', input: { path: 'src/lib/api/page.ts', contents: 'export function fetchPage() { return fetch("/page", { method: "GET" }) }\n' } } },
-        { message: 'done' }
-      ]),
+      complete: async (messages) => {
+        const text = messages.map((message) => message.content).join('\n')
+        if (text.includes('no exported member')) {
+          return { tool: { name: 'edit_file', input: { path: 'src/lib/api/page.ts', contents: 'export function fetchPage() { return fetch("/page", { method: "GET" }) }\n' } } }
+        }
+        return { message: 'done' }
+      },
       frameImage: () => '/tmp/frame.png',
       call: (name, input) => {
-        if (name === 'diagnostics') {
-          diagnosticsSeen += 1
-          return ok(fixed || diagnosticsSeen === 1 ? '' : `src/lib/api/page.ts:1:1: Module '"./page"' has no exported member 'fetchPage'.`)
+        if (name === 'shell' && input.args === 'run\nbuild') {
+          return fixed ? ok('passed') : fail(`src/lib/api/page.ts:1:1: Module './page' has no exported member 'fetchPage'.`)
         }
         if (name === 'edit_file' && input.path === 'src/lib/api/page.ts') fixed = true
         return sharedCall(name, input, files)
@@ -358,17 +595,19 @@ describe('runGenerationSession', () => {
     const result = await runGenerationSession({ ...ready, state: beforeChecks(ready.graph), io: box.io })
     assert.equal(fixed, true)
     assert.match(files.get('src/lib/api/page.ts') ?? '', /export function fetchPage/)
+    assert.equal(files.get(FORM), untouched)
     assert.equal(result.state.verified.includes('login-checks'), true)
   })
 
   it('writes the missing screen instead of asking the user', async () => {
     const ready = loginSetup()
-    const files = new Map<string, string>()
-    const screenFile = 'src/components/screens/LoginScreen.tsx'
+    const files = passingFiles(ready)
+    files.set(SCREEN_FILE, '')
+    const screen = 'import \'./LoginScreen.css\'\n<main data-screen="screen-login">Email Password Login <a href="/dashboard">Dashboard</a></main>'
     const box = harness({
       complete: script([
-        { tool: { name: 'ask_user', input: {} } },
-        { tool: { name: 'edit_file', input: { path: screenFile, contents: '<main data-screen="screen-login"></main>' } } },
+        { tool: { name: 'ask_user', input: { question: 'Which label?' } } },
+        { tool: { name: 'edit_file', input: { path: SCREEN_FILE, contents: screen } } },
         { message: 'done' }
       ]),
       frameImage: () => '/tmp/frame.png',
@@ -376,46 +615,544 @@ describe('runGenerationSession', () => {
     })
     const result = await runGenerationSession({ ...ready, state: beforeChecks(ready.graph), io: box.io })
     assert.equal(box.events.some((event) => event.kind === 'question'), false)
-    assert.equal(files.get(screenFile), '<main data-screen="screen-login"></main>')
+    assert.equal(files.get(SCREEN_FILE), screen)
     assert.equal(result.state.verified.includes('login-checks'), true)
   })
 
   it('verifies the task when git cannot commit', async () => {
     const ready = loginSetup()
+    const files = passingFiles(ready)
     const box = harness({
-      complete: script([{ tool: { name: 'edit_file', input: { path: FORM, contents: formSource } } }, { message: 'done' }]),
-      git: fail('No repository.')
+      complete: async () => {
+        throw new Error('The fixer ran after the project was valid.')
+      },
+      frameImage: () => '/tmp/frame.png',
+      git: fail('No repository.'),
+      call: (name, input) => sharedCall(name, input, files)
     })
-    const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    const result = await runGenerationSession({ ...ready, state: beforeChecks(ready.graph), io: box.io })
     assert.equal(result.state.verified.includes('login-form'), true)
     assert.equal(box.events.some((event) => event.line === 'No repository.'), true)
+  })
+
+  it('writes the fetch client when a request file does not typecheck', async () => {
+    const ready = loginSetup()
+    const task = ready.graph.tasks.find((item) => item.id === 'login-submit')
+    assert.ok(task)
+    const known = knownRequestSource(task, ready.spec)
+    assert.equal(known?.path, 'src/lib/api/auth.ts')
+    assert.match(known?.contents ?? '', /method: 'POST'/)
+    assert.match(known?.contents ?? '', /\/api\/auth\/login/)
+    let calls = 0
+    const files = new Map<string, string>()
+    const box = harness({
+      complete: async () => {
+        calls += 1
+        if (calls === 1) return { tool: { name: 'edit_file', input: { path: 'src/lib/api/auth.ts', contents: 'import { createApi } from "@reduxjs/toolkit/query/react"\n' } } }
+        return { message: 'Ollama took too long to respond.', failed: true, timedOut: true }
+      },
+      call: (name, input) => diagnoseAuth(name, input, files)
+    })
+    const result = await runGenerationSession({ ...ready, state: verifiedUntil(ready.graph, 'login-submit'), io: box.io })
+    assert.equal(result.state.written.includes('login-submit'), true)
+    assert.match(files.get('src/lib/api/auth.ts') ?? '', /fetch\('\/api\/auth\/login'/)
+    assert.doesNotMatch(files.get('src/lib/api/auth.ts') ?? '', /createApi/)
+    assert.equal(result.state.blocked?.taskId === 'login-submit', false)
+  })
+
+  it('finishes a request task without resending a long conversation', async () => {
+    const ready = loginSetup()
+    let calls = 0
+    const files = new Map<string, string>([['src/lib/api/auth.ts', 'import { createApi } from "@reduxjs/toolkit/query/react"\n']])
+    const prompts: string[] = []
+    const box = harness({
+      complete: async (messages) => {
+        calls += 1
+        prompts.push(messages.map((message) => message.content).join('\n'))
+        return { message: 'Ollama took too long to respond.', failed: true, timedOut: true }
+      },
+      call: (name, input) => diagnoseAuth(name, input, files)
+    })
+    const state = verifiedUntil(ready.graph, 'login-submit')
+    state.transcript = {
+      taskId: 'login-submit',
+      messages: Array.from({ length: 30 }, () => ({ role: 'user' as const, content: 'patch the file again' }))
+    }
+    const result = await runGenerationSession({ ...ready, state, io: box.io })
+    assert.equal(result.state.written.includes('login-submit'), true)
+    assert.match(files.get('src/lib/api/auth.ts') ?? '', /fetch\('\/api\/auth\/login'/)
+    assert.equal(prompts.some((prompt) => prompt.includes('patch the file again')), false)
+  })
+
+  it('stops after three missed patches', async () => {
+    const ready = loginSetup()
+    let calls = 0
+    const box = harness({
+      complete: async () => {
+        calls += 1
+        return { tool: { name: 'apply_patch', input: { path: FORM, search: 'missing snippet', replace: 'x' } } }
+      },
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) return fail(`${FORM}:1:1: the build failed`)
+        return sharedCall(name, input, new Map())
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.equal(calls, 3)
+    assert.equal(result.code, 2)
+    assert.match(result.message, /the build failed/)
+    assert.equal(box.events.some((event) => event.line?.includes('snippet was not found')), true)
+  })
+
+  it('writes the remaining screens when a file is missed', async () => {
+    const ready = loginSetup()
+    let earlyCheck = false
+    const files = new Map<string, string>()
+    const box = harness({
+      complete: async () => ({ message: 'done' }),
+      call: (name, input) => {
+        const checking = name === 'diagnostics' || name === 'browser' || (name === 'shell' && argsIsBuild(input.args))
+        const wroteDashboard = box.events.some((event) => event.kind === 'task' && event.id === 'dashboard-screen')
+        if (checking && !wroteDashboard) earlyCheck = true
+        return sharedCall(name, input, files)
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    assert.equal(earlyCheck, false)
+    assert.equal(result.state.missed.includes('login-form'), true)
+    assert.equal(result.state.written.includes('login-submit'), true)
+    assert.equal(result.state.phase, 'fix')
+    assert.match(files.get('src/lib/api/auth.ts') ?? '', /fetch\('\/api\/auth\/login'/)
+  })
+
+  it('stops after 24 different build errors', async () => {
+    const ready = loginSetup()
+    let calls = 0
+    let builds = 0
+    const box = harness({
+      complete: async () => {
+        calls += 1
+        return { tool: { name: 'edit_file', input: { path: 'src/App.tsx', contents: `export const n = ${calls}\n` } } }
+      },
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) {
+          builds += 1
+          return fail(`src/App.tsx:1:1: error ${builds}`)
+        }
+        return sharedCall(name, input, new Map())
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.equal(calls, 24)
+    assert.equal(result.code, 2)
+    assert.equal(result.state.phase, 'fix')
+  })
+
+  it('installs a missing package without calling the model', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    let installed = false
+    const box = harness({
+      complete: async () => {
+        throw new Error('The model ran during the package install.')
+      },
+      frameImage: () => '/tmp/frame.png',
+      call: (name, input) => {
+        if (name === 'shell' && input.args === 'install') {
+          installed = true
+          return ok('installed')
+        }
+        if (name === 'shell' && argsIsBuild(input.args)) {
+          return installed ? ok('passed') : fail('Failed to resolve import "react-router-dom" from "src/App.tsx".')
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.equal(installed, true)
+    assert.equal(box.events.some((event) => event.line === 'Installing react-router-dom.'), true)
+    assert.equal(result.state.verified.includes('login-form'), true)
+  })
+
+  it('rewrites a missing import to the exported function without calling the model', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    const page = "export function getPage(): Promise<Response> {\n  return fetch('/page', { method: 'GET' })\n}\n"
+    const screenFile = 'src/components/screens/Screen02Screen.tsx'
+    files.set('src/lib/api/page.ts', page)
+    files.set(screenFile, [
+      "import { useQuery } from '@tanstack/react-query';",
+      "import { fetchPage } from '../../lib/api/page';",
+      'const Screen02Screen = () => {',
+      "  const { data } = useQuery(['page'], fetchPage);",
+      '  return <div>{String(data)}</div>',
+      '}',
+      ''
+    ].join('\n'))
+    const box = harness({
+      complete: async () => {
+        throw new Error('The model ran before the known repair.')
+      },
+      frameImage: () => '/tmp/frame.png',
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) {
+          const current = files.get(screenFile) ?? ''
+          return current.includes('fetchPage')
+            ? fail(`${screenFile}:2:10: error TS2305: Module '"../../lib/api/page"' has no exported member 'fetchPage'.`)
+            : ok('passed')
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    const next = files.get(screenFile) ?? ''
+    assert.match(next, /import \{ getPage \} from '\.\.\/\.\.\/lib\/api\/page'/)
+    assert.match(next, /useQuery\(\{ queryKey: \['page'\], queryFn: getPage \}\)/)
+    assert.equal(next.includes('fetchPage'), false)
+    assert.equal(files.get('src/lib/api/page.ts'), page)
+  })
+
+  it('drops an unused query binding without calling the model', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    const screenFile = 'src/components/screens/Screen02Screen.tsx'
+    files.set(screenFile, [
+      "import { useQuery } from '@tanstack/react-query';",
+      "import { getPage } from '../../lib/api/page';",
+      'const Screen02Screen = () => {',
+      "  const { data } = useQuery({ queryKey: ['page'], queryFn: getPage });",
+      '  return <div data-screen="screen-47jzsk4m"></div>',
+      '}',
+      ''
+    ].join('\n'))
+    const box = harness({
+      complete: async () => {
+        throw new Error('The model ran before the known repair.')
+      },
+      frameImage: () => '/tmp/frame.png',
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) {
+          const current = files.get(screenFile) ?? ''
+          return current.includes('const { data }')
+            ? fail(`${screenFile}:4:11: error TS6133: 'data' is declared but its value is never read.`)
+            : ok('passed')
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    const next = files.get(screenFile) ?? ''
+    assert.match(next, /useQuery\(\{ queryKey: \['page'\], queryFn: getPage \}\)/)
+    assert.equal(next.includes('const { data }'), false)
+    assert.match(next, /data-screen="screen-47jzsk4m"/)
+  })
+
+  it('shows the model the module when it has no exported function', async () => {
+    const ready = loginSetup()
+    const files = new Map<string, string>([
+      ['src/components/screens/Screen02Screen.tsx', "import { fetchPage } from '../../lib/api/page';\nexport function Screen() { return fetchPage() }\n"],
+      ['src/lib/api/page.ts', 'export const ready = true\n']
+    ])
+    let prompt = ''
+    const box = harness({
+      complete: async (messages) => {
+        if (!prompt) prompt = messages.map((message) => message.content).join('\n')
+        return { message: 'done' }
+      },
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) {
+          return fail(`src/components/screens/Screen02Screen.tsx:1:10: error TS2305: Module '"../../lib/api/page"' has no exported member 'fetchPage'.`)
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.match(prompt, /src\/lib\/api\/page\.ts/)
+    assert.match(prompt, /export const ready = true/)
+    assert.match(files.get('src/components/screens/Screen02Screen.tsx') ?? '', /fetchPage/)
+  })
+
+  it('adds the missing click target and runs the browser again', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    const action = ready.spec.screens[0]?.actions.find((item) => item.call) ?? ready.spec.screens[0]?.actions[0]
+    assert.ok(action)
+    let clicks = 0
+    const box = harness({
+      complete: async () => {
+        throw new Error('The model ran before the missing control was added.')
+      },
+      frameImage: () => '/tmp/frame.png',
+      call: (name, input) => {
+        if (name === 'browser' && input.action === 'click') {
+          clicks += 1
+          const screen = files.get(SCREEN_FILE) ?? ''
+          if (!screen.includes(`data-action="${action.id}"`)) return fail('page.click: Timeout 15000ms exceeded.')
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    const screen = files.get(SCREEN_FILE) ?? ''
+    assert.match(screen, new RegExp(`<button type="button" data-action="${action.id}">${action.name}</button>`))
+    assert.equal(clicks >= 2, true)
+    assert.equal(box.events.some((event) => event.line?.includes(`Selector [data-action="${action.id}"]`)), true)
+  })
+
+  it('renders the screen at its route when the click target is not on the page', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    const screen = ready.spec.screens[0]
+    assert.ok(screen)
+    const action = screen.actions.find((item) => item.call) ?? screen.actions[0]
+    assert.ok(action)
+    const component = `${pascalName(screen.name)}Screen`
+    files.set(SCREEN_FILE, `import './LoginScreen.css'\n<main data-screen="${screen.id}">Email Password Login <a href="/dashboard">Dashboard</a><button type="button" data-action="${action.id}">${action.name}</button></main>`)
+    files.set('src/App.tsx', 'export default function App(){ return <h1>Get started</h1> }')
+    let clicks = 0
+    const box = harness({
+      complete: async () => {
+        throw new Error('The model ran before the route was mounted.')
+      },
+      frameImage: () => '/tmp/frame.png',
+      call: (name, input) => {
+        if (name === 'browser' && input.action === 'click') {
+          clicks += 1
+          const app = files.get('src/App.tsx') ?? ''
+          if (!app.includes(`path="${screen.route}"`) || !app.includes(`<${component}`)) return fail('page.click: Timeout 15000ms exceeded.')
+        }
+        return sharedCall(name, input, files)
+      }
+    })
+    await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    const app = files.get('src/App.tsx') ?? ''
+    assert.match(app, new RegExp(`path="${screen.route}"`))
+    assert.match(app, new RegExp(`<${component}`))
+    assert.equal(clicks >= 2, true)
+  })
+
+  it('keeps the original failure when Ollama returns no tool call', async () => {
+    const ready = loginSetup()
+    const box = harness({
+      complete: async () => ({ message: 'Ollama did not return a generation tool call.', failed: true }),
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) return fail(`${FORM}:1:1: the build failed`)
+        return sharedCall(name, input, new Map())
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.equal(result.code, 2)
+    assert.match(result.message, /the build failed/)
+    assert.equal(result.state.blocked?.reason?.includes('Ollama did not return'), false)
+  })
+
+  it('blocks when the model times out during a fix', async () => {
+    const ready = loginSetup()
+    const box = harness({
+      complete: async () => ({ message: 'Ollama took too long to respond.', failed: true, timedOut: true }),
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) return fail(`${FORM}:1:1: the build failed`)
+        return sharedCall(name, input, new Map())
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /took too long/)
+    assert.equal(result.state.blocked?.reason, 'Ollama took too long to respond.')
+  })
+
+  it('repairs only the file named by an unused import', async () => {
+    const ready = loginSetup()
+    const files = passingFiles(ready)
+    const form = files.get(FORM)
+    files.set('src/lib/api/page.ts', "import React from 'react'\nexport function fetchPage(){ return null }\n")
+    let repaired = false
+    const box = harness({
+      complete: async () => {
+        throw new Error('The model ran before the known repair.')
+      },
+      frameImage: () => '/tmp/frame.png',
+      call: (name, input) => {
+        if (name === 'shell' && argsIsBuild(input.args)) {
+          const current = files.get('src/lib/api/page.ts') ?? ''
+          return current.includes('React')
+            ? fail(`src/lib/api/page.ts:1:1: error TS6133: 'React' is declared but its value is never read.`)
+            : ok('passed')
+        }
+        if (name === 'edit_file' && input.path === 'src/lib/api/page.ts') repaired = true
+        return sharedCall(name, input, files)
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: runState({ phase: 'fix' }), io: box.io })
+    assert.equal(repaired, true)
+    assert.equal(files.get('src/lib/api/page.ts')?.includes('React'), false)
+    assert.equal(files.get(FORM), form)
+    assert.equal(result.state.verified.includes('login-checks'), true)
+  })
+
+  it('resumes the fix pass without rewriting the app', async () => {
+    const ready = loginSetup()
+    const files = new Map<string, string>([[FORM, formSource]])
+    const written = ready.graph.tasks.filter((task) => task.kind === 'ui' || task.kind === 'integration').map((task) => task.id)
+    let writes = 0
+    const first = harness({
+      complete: async () => ({ message: 'done' }),
+      call: (name, input) => {
+        if (name === 'edit_file') writes += 1
+        if (name === 'shell' && argsIsBuild(input.args)) return fail(`${FORM}:1:1: email is missing from the form.`)
+        return sharedCall(name, input, files)
+      }
+    })
+    const stuck = await runGenerationSession({ ...ready, state: runState({ phase: 'fix', written }), io: first.io })
+    assert.equal(stuck.code, 2)
+    assert.equal(stuck.state.phase, 'fix')
+    assert.equal(writes, 0)
+    const before = files.get(FORM)
+    let resumed = ''
+    const second = harness({
+      complete: async (messages) => {
+        if (!resumed) resumed = messages.map((message) => message.content).join('\n')
+        return { message: 'done' }
+      },
+      call: (name, input) => {
+        if (name === 'edit_file' && input.path === FORM && input.contents !== before) throw new Error('The resume rewrote the file.')
+        if (name === 'shell' && argsIsBuild(input.args)) return fail(`${FORM}:1:1: email is missing from the form.`)
+        return sharedCall(name, input, files)
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: stuck.state, io: second.io })
+    assert.match(resumed, /Continue/)
+    assert.equal(result.state.phase, 'fix')
+    assert.equal(files.get(FORM), before)
+    assert.equal(result.state.written.includes('login-form'), true)
+  })
+
+  it('asks the model once when a generation stops answering', async () => {
+    const ready = loginSetup()
+    let calls = 0
+    const box = harness({
+      complete: async () => {
+        calls += 1
+        return { message: 'Ollama took too long to respond.', failed: true, timedOut: true }
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    assert.equal(calls, 1)
+    assert.equal(result.state.blocked?.taskId, 'login-form')
+    assert.match(result.message, /took too long/)
+  })
+
+  it('asks the model again when a generation fails before it starts answering', async () => {
+    const ready = loginSetup()
+    let calls = 0
+    const box = harness({
+      complete: async () => {
+        calls += 1
+        return { message: 'Ollama is not running at http://127.0.0.1:11434.', failed: true }
+      }
+    })
+    const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    assert.equal(calls, 2)
+    assert.match(result.message, /not running/)
+  })
+
+  it('stops instead of blocking when the run is cancelled during the model call', async () => {
+    const ready = loginSetup()
+    let calls = 0
+    let cancel = () => undefined
+    const box = harness({
+      complete: async () => {
+        calls += 1
+        cancel()
+        return { message: 'Ollama took too long to respond.', failed: true, timedOut: true }
+      }
+    })
+    cancel = () => box.cancel()
+    const result = await runGenerationSession({ ...ready, state: passedScaffold(), io: box.io })
+    assert.equal(calls, 1)
+    assert.equal(result.code, 0)
+    assert.equal(result.message, 'Stopped.')
+    assert.equal(result.state.blocked, null)
   })
 
   it('reads an older generation state file', () => {
     const state = readRunState({ emptyBuild: true, verified: ['login-form'] })
     assert.equal(state.emptyBuild, true)
     assert.deepEqual(state.verified, ['login-form'])
+    assert.equal(state.phase, 'write')
+    assert.deepEqual(state.written, ['login-form'])
+    assert.deepEqual(state.missed, [])
     assert.deepEqual(state.scaffoldSteps, [])
     assert.equal(state.blocked, null)
   })
 })
+
+function passingFiles(ready: ReturnType<typeof loginSetup>): Map<string, string> {
+  const submit = ready.graph.tasks.find((task) => task.id === 'login-submit')
+  const known = submit ? knownRequestSource(submit, ready.spec) : null
+  const files = new Map<string, string>([
+    [FORM, formSource],
+    [known?.path ?? 'src/lib/api/auth.ts', known?.contents ?? ''],
+    [ERROR_FILE, 'export function LoginError(){ return <p>error</p> }']
+  ])
+  for (const screen of ready.spec.screens) {
+    const classes = (screen.regions ?? []).map((region) => region.className).join(' ')
+    const fill = screen.frames.find((frame) => frame.role === 'default')?.fill ?? ''
+    const labels = screen.visibleText.map((label) => label.text).join(' ')
+    const extra = screen.name === 'Login' ? '<a href="/dashboard">Dashboard</a>' : ''
+    files.set(screenComponentFile(screen.name), [
+      `import './${pascalName(screen.name)}Screen.css'`,
+      `<main data-screen="${screen.id}">${labels} ${extra} ${fill} ${classes}</main>`
+    ].join('\n'))
+    files.set(screenStyleFile(screen.name), `${fill ? `.screen { background: ${fill}; }\n` : ''}${classes}\n`)
+  }
+  return files
+}
 
 function loginSetup() {
   const spec = compileProjectSpec(loginGenerationInput())
   return { spec, config: reactConfig(spec.revision, 'approved'), graph: compileTaskGraph(spec) }
 }
 
+function runState(extra: Partial<GenerationRunState> = {}): GenerationRunState {
+  return {
+    emptyBuild: true,
+    verified: [],
+    written: [],
+    missed: [],
+    phase: 'write',
+    scaffoldSteps: [],
+    blocked: null,
+    transcript: null,
+    ...extra
+  }
+}
+
+function verifiedUntil(graph: ReturnType<typeof compileTaskGraph>, id: string): GenerationRunState {
+  const index = graph.tasks.findIndex((task) => task.id === id)
+  const verified = graph.tasks.slice(0, Math.max(index, 0)).filter((task) => task.kind !== 'scaffold').map((task) => task.id)
+  return runState({
+    verified,
+    written: [...verified],
+    scaffoldSteps: graph.tasks.filter((task) => task.kind === 'scaffold').map((task) => task.id)
+  })
+}
+
+function diagnoseAuth(name: string, input: Record<string, string>, files: Map<string, string>): ToolResult {
+  if (name === 'diagnostics') {
+    const text = files.get('src/lib/api/auth.ts') ?? ''
+    return text.includes('createApi') ? fail('src/lib/api/auth.ts:1:1: error TS1005: bad api client') : ok('')
+  }
+  return sharedCall(name, input, files)
+}
+
 function passedScaffold(): GenerationRunState {
-  return { emptyBuild: true, verified: [], scaffoldSteps: [], blocked: null }
+  return runState()
 }
 
 function beforeChecks(graph: ReturnType<typeof compileTaskGraph>): GenerationRunState {
-  return {
-    emptyBuild: true,
-    verified: graph.tasks.filter((task) => task.kind !== 'scaffold' && task.id !== 'login-checks').map((task) => task.id),
-    scaffoldSteps: [],
-    blocked: null
-  }
+  const verified = graph.tasks.filter((task) => task.kind !== 'scaffold' && task.id !== 'login-checks').map((task) => task.id)
+  return runState({ verified, written: [...verified], phase: 'fix' })
 }
 
 function script(turns: Parameters<CompleteTurn> extends never ? never : Awaited<ReturnType<CompleteTurn>>[]): CompleteTurn {
@@ -444,9 +1181,9 @@ function sharedCall(name: string, input: Record<string, string>, files: Map<stri
   if (name === 'diagnostics') return ok('')
   if (name === 'list_tree') return ok('src/main.tsx')
   if (name === 'read_file') return ok(files.get(input.path ?? '') ?? '')
-  if (name === 'edit_file') {
+  if (name === 'edit_file' || name === 'apply_patch') {
     files.set(input.path ?? '', input.contents ?? '')
-    return ok(`Wrote ${input.path}.`)
+    return ok(`${name === 'apply_patch' ? 'Patched' : 'Wrote'} ${input.path}.`)
   }
   if (name === 'ensure_dir') return ok('ok')
   if (name === 'git_commit') return ok('Committed.')
@@ -458,6 +1195,8 @@ function harness(options: {
   call?: (name: string, input: Record<string, string>, files: Map<string, string>) => ToolResult
   judge?: SessionIO['judge']
   frameImage?: SessionIO['frameImage']
+  frameTree?: SessionIO['frameTree']
+  describeFrame?: SessionIO['describeFrame']
   git?: ToolResult
 }): {
   io: SessionIO
@@ -485,6 +1224,8 @@ function harness(options: {
     complete: options.complete,
     judge: options.judge ?? (async () => ({ ok: true, match: true, differences: [] })),
     frameImage: options.frameImage ?? (() => null),
+    frameTree: options.frameTree ?? (() => ''),
+    describeFrame: options.describeFrame ?? (async () => 'Import the frame image again.'),
     cancelled: () => cancelled,
     takeAnswer() {
       const value = pending

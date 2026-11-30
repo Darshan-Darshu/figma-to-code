@@ -7,7 +7,7 @@ export const DEV_SERVER: ShellCommand = {
   args: ['run', 'dev', '--', '--host', '127.0.0.1', '--port', '5173', '--strictPort']
 }
 
-export const BROWSER_ACTIONS = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot'])
+export const BROWSER_ACTIONS = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot', 'preview'])
 
 export function safeRelative(relative: string): boolean {
   if (relative === '.') return true

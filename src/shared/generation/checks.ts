@@ -29,11 +29,28 @@ function checkOne(id: string, screen: SpecScreen | null, text: string, verifyCod
   if (id.endsWith('-fields') || id === 'login-fields') return fieldsCheck(id, screen, text)
   if (id.endsWith('-request') || id === 'login-request' || /-request-\d+$/.test(id) || id.endsWith('-query') || /-query-\d+$/.test(id)) return requestCheck(id, screen, text, operationId)
   if (id.endsWith('-error-frame') || id === 'error-frame') return includes(id, text.toLowerCase(), 'error', 'The error frame is missing from the file.')
+  if (id.endsWith('-layout')) return layoutCheck(id, screen, text)
   if (id.endsWith('-navigate') || id === 'navigate-success') {
     const route = screen.actions.flatMap((action) => action.onSuccess).find((step) => step.startsWith('navigate '))?.slice('navigate '.length) ?? ''
     return includes(id, text, route, 'The success route is missing from the file.')
   }
   return { id, passed: false, detail: `Unknown check ${id}.` }
+}
+
+function layoutCheck(id: string, screen: SpecScreen, text: string): CheckResult {
+  for (const label of screen.visibleText) {
+    if (!text.includes(label.text)) return { id, passed: false, detail: `${label.text} is missing from the screen.` }
+  }
+  const marker = `data-screen="${screen.id}"`
+  if (!text.includes(marker)) return { id, passed: false, detail: `The screen root is missing ${marker}.` }
+  if (/style=\{\{\s*\}\}/.test(text)) return { id, passed: false, detail: 'The screen has empty styles.' }
+  if (!/import\s+['"][^'"]+\.css['"]/.test(text)) return { id, passed: false, detail: 'The screen CSS file is not imported.' }
+  const frame = screen.frames.find((item) => item.role === 'default') ?? screen.frames[0]
+  if (frame?.fill && !text.includes(frame.fill)) return { id, passed: false, detail: `The frame fill ${frame.fill} is missing from the screen.` }
+  for (const region of screen.regions ?? []) {
+    if (!text.includes(region.className)) return { id, passed: false, detail: `${region.className} is missing from the screen.` }
+  }
+  return { id, passed: true, detail: 'The screen shows the Figma labels.' }
 }
 
 function fieldsCheck(id: string, screen: SpecScreen, text: string): CheckResult {

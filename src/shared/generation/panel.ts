@@ -1,4 +1,5 @@
 import type { CompileInput } from '../annotation/compile.js'
+import { sameFolder } from './folder-plan.js'
 import type { ClarificationAnswer, ClarificationQuestion, KnowledgeEntry, PlanEnrichment, PlanModel, PlanValidation, PlanningSession, PlanningStatus } from './types.js'
 
 export const PANEL_STAGES = [
@@ -37,6 +38,10 @@ export interface PlanPanelStatus {
   reviewNotes: string[]
   codebaseSummary: string
   warnings: string[]
+  approvedFolder: string | null
+  planningFolder: string | null
+  suspendedFolder: string | null
+  activeFolder: string | null
 }
 
 export function buildPlanStatus(input: CompileInput, model: PlanModel, validation: PlanValidation, session: PlanningSession | null, knowledge: KnowledgeEntry[], docFiles: string[], approved: boolean): PlanPanelStatus {
@@ -73,7 +78,11 @@ export function buildPlanStatus(input: CompileInput, model: PlanModel, validatio
     docFiles,
     reviewNotes: session?.reviewNotes ?? enrichment?.reviewNotes ?? [],
     codebaseSummary: session?.codebaseSummary ?? model.codebaseSummary ?? '',
-    warnings: input.project.screens.filter((screen) => !screen.route?.startsWith('/')).map((screen) => `${screen.name} has no route`)
+    warnings: input.project.screens.filter((screen) => !screen.route?.startsWith('/')).map((screen) => `${screen.name} has no route`),
+    approvedFolder: session?.approvedFolder ?? null,
+    planningFolder: session?.planningFolder ?? null,
+    suspendedFolder: session?.suspendedFolder ?? null,
+    activeFolder: session?.activeFolder ?? null
   }
 }
 
@@ -106,14 +115,15 @@ function stageRows(session: PlanningSession | null): PlanPanelStatus['stages'] {
 
 export type PanelMode = 'empty' | 'missing' | 'briefing' | 'questions' | 'running' | 'failed' | 'review' | 'approved' | 'stale'
 
-export function panelMode(input: { hasFolder: boolean; hasBlueprint: boolean; running: boolean; planned: boolean; status: PlanPanelStatus | null }): PanelMode {
+export function panelMode(input: { hasFolder: boolean; hasBlueprint: boolean; running: boolean; planned: boolean; failedHere?: boolean; folder?: string | null; status: PlanPanelStatus | null }): PanelMode {
   if (!input.hasFolder) return 'empty'
   if (!input.hasBlueprint || !input.status) return 'missing'
   if (input.running) return 'running'
   if (input.status.stale) return 'stale'
+  if (input.failedHere && !sameFolder(input.folder, input.status.approvedFolder)) return 'failed'
   if (input.status.sessionStatus === 'failed') return 'failed'
-  if (input.status.approved) return 'approved'
-  if (input.status.sessionStatus === 'awaiting_clarification' && input.status.questions.length > 0) return 'questions'
-  if (input.status.sessionStatus === 'awaiting_approval' || input.status.sessionStatus === 'needs_revision' || input.planned) return 'review'
+  if (input.status.approved && input.planned && sameFolder(input.folder, input.status.approvedFolder)) return 'approved'
+  if (sameFolder(input.folder, input.status.activeFolder) && input.status.sessionStatus === 'awaiting_clarification' && input.status.questions.length > 0) return 'questions'
+  if (sameFolder(input.folder, input.status.planningFolder) && input.planned && (input.status.sessionStatus === 'awaiting_approval' || input.status.sessionStatus === 'needs_revision')) return 'review'
   return 'briefing'
 }

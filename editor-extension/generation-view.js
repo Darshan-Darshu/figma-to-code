@@ -32,7 +32,7 @@ function applyGenerationEvent(state, event) {
   }
   if (event.kind === 'task') {
     next.tasks = next.tasks.map((task) => (task.id === event.id ? { ...task, state: event.state || task.state } : task))
-    if (event.state === 'active' || event.state === 'repairing' || event.state === 'blocked') next.selected = event.id || next.selected
+    if (event.state === 'active' || event.state === 'written' || event.state === 'repairing' || event.state === 'blocked') next.selected = event.id || next.selected
     return next
   }
   if (event.kind === 'trace') {
@@ -106,6 +106,7 @@ function questionCard(question) {
 function footer(state) {
   if (state.mode === 'running') return primary('Stop', 'stop')
   if (state.mode === 'needs_you') return primary('Continue', 'answer')
+  if (state.mode === 'stuck') return primary('Continue', 'continue')
   if (state.mode === 'blocked') return primary('Retry', 'retry')
   if (state.mode === 'verified') return primary('Open app', 'open-app')
   return primary('Generate', 'generate')
@@ -156,6 +157,7 @@ function layout(body) {
   .row { width: 100%; border: 0; border-bottom: 1px solid var(--vscode-widget-border); background: transparent; text-align: left; padding: 6px 2px; cursor: pointer; }
   .row:hover, .selected { background: var(--vscode-list-hoverBackground); }
   .mark { width: 8px; height: 8px; border-radius: 99px; background: var(--vscode-descriptionForeground); display: inline-block; }
+  .mark.written { background: var(--vscode-editorInfo-foreground, #3794ff); }
   .mark.verified { background: var(--vscode-testing-iconPassed, #3d7eff); }
   .mark.active, .mark.repairing { background: var(--vscode-focusBorder); }
   .mark.blocked { background: var(--vscode-editorError-foreground); }
