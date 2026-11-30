@@ -4,6 +4,22 @@ import { evaluateChecks } from './checks.ts'
 import type { GenerationTask, ProjectSpec, SpecScreen } from './types.ts'
 
 const FILE = 'src/components/screens/Screen02Screen.tsx'
+const TOKEN = 'src/lib/tokens/tokens.css'
+
+describe('design token check', () => {
+  it('rejects a placeholder that mentions the hex without the custom property', () => {
+    const task = tokenTask(['--color-091c61: #091c61;'])
+    const [check] = evaluateChecks(task, specFor([]), new Map([[TOKEN, '/* Design tokens are filled from the approved spec. #091c61; */\n']]), 0)
+    assert.equal(check?.passed, false)
+    assert.match(check?.detail ?? '', /--color-091c61: #091c61;/)
+  })
+
+  it('accepts a legacy fill criterion when the token file contains the hex', () => {
+    const task = tokenTask(['fill #091c61 on 5401:10221'])
+    const [check] = evaluateChecks(task, specFor([]), new Map([[TOKEN, ':root {\n  --color-091c61: #091c61;\n}\n']]), 0)
+    assert.equal(check?.passed, true)
+  })
+})
 
 describe('layout check', () => {
   it('fails a placeholder that omits the Figma labels', () => {
@@ -52,6 +68,22 @@ describe('layout check', () => {
     assert.equal(check?.passed, true)
   })
 })
+
+function tokenTask(criteria: string[]): GenerationTask {
+  return {
+    id: 'design-tokens',
+    title: 'Implement design tokens',
+    kind: 'ui',
+    phase: 'foundation',
+    dependsOn: [],
+    screenId: null,
+    operationIds: [],
+    files: [TOKEN],
+    checks: ['design-tokens'],
+    requirementIds: ['REQ-design-tokens'],
+    acceptanceCriteria: criteria
+  }
+}
 
 function layoutTask(): GenerationTask {
   return {

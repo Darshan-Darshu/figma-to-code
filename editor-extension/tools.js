@@ -1,7 +1,7 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { inside, reviewEdit, reviewGit, reviewShell } = require('./allow')
+const { inside, reviewAgentList, reviewAgentPath, reviewEdit, reviewGit, reviewShell } = require('./allow')
 const browser = require('./browser')
 const { placeScaffold } = require('./scaffold-copy')
 
@@ -15,19 +15,37 @@ function resetTools() {
 async function executeTool(vscode, folder, blueprint, request) {
   const input = request.input || {}
   try {
-    if (request.name === 'read_file') return readFile(folder, input.path)
-    if (request.name === 'list_tree') return listTree(folder, input.path || '.')
-    if (request.name === 'edit_file') return editFile(vscode, folder, input)
-    if (request.name === 'apply_patch') return applyPatch(vscode, folder, input)
-    if (request.name === 'diagnostics') return diagnostics(vscode, folder, input.paths)
-    if (request.name === 'shell') return runShell(vscode, folder, blueprint, input)
-    if (request.name === 'ensure_dir') return ensureDir(folder, input.path)
-    if (request.name === 'browser') return browser.act(vscode, folder, input)
-    if (request.name === 'git_commit') return commit(folder, input)
-    return { ok: false, text: 'Unknown tool.' }
+    if (request.name === 'read_file') return tag(readFile(folder, input.path))
+    if (request.name === 'list_tree') return tag(listTree(folder, input.path || '.'))
+    if (request.name === 'list_dir') return tag(listDir(folder, input.path || '.'))
+    if (request.name === 'grep_repo') return tag(grepRepo(folder, input.pattern, input.path || '.'))
+    if (request.name === 'glob_files') return tag(globFiles(folder, input.pattern))
+    if (request.name === 'write_file') return tag(await writeNewFile(vscode, folder, input))
+    if (request.name === 'edit_file' && input.scope === 'agent') return tag(await agentEdit(vscode, folder, input))
+    if (request.name === 'edit_file') return tag(await editFile(vscode, folder, input))
+    if (request.name === 'apply_patch') return tag(await applyPatch(vscode, folder, input))
+    if (request.name === 'run_command') return tag(await runShell(vscode, folder, blueprint, { ...input, role: 'model', ...splitCommand(input.command) }))
+    if (request.name === 'diagnostics') return tag(await diagnostics(vscode, folder, input.paths))
+    if (request.name === 'shell') return tag(await runShell(vscode, folder, blueprint, input))
+    if (request.name === 'ensure_dir') return tag(ensureDir(folder, input.path))
+    if (request.name === 'browser') return tag(await browser.act(vscode, folder, input))
+    if (request.name === 'git_commit') return tag(await commit(folder, input))
+    return tag({ ok: false, text: 'Unknown tool.' })
   } catch (error) {
-    return { ok: false, text: error instanceof Error ? error.message : 'The tool failed.' }
+    return { ok: false, text: error instanceof Error ? error.message : 'The tool failed.', code: 'crash' }
   }
+}
+
+function tag(result) {
+  if (!result) return { ok: false, text: 'The tool failed.', code: 'crash' }
+  if (result.code) return result
+  if (result.ok) return { ...result, code: 'ok' }
+  const text = String(result.text || '')
+  if (/timed out|timeout/i.test(text)) return { ...result, code: 'timeout' }
+  if (/more than once/i.test(text)) return { ...result, code: 'ambiguous' }
+  if (/not found/i.test(text)) return { ...result, code: 'not_found' }
+  if (/Rejected/.test(text)) return { ...result, code: 'rejected' }
+  return { ...result, code: 'failed' }
 }
 
 function readFile(folder, relative) {
@@ -215,4 +233,112 @@ function commit(folder, input) {
   return browser.gitCommit(folder, input)
 }
 
-module.exports = { executeTool, resetTools }
+function listDir(folder, relative) {
+  const rejection = reviewAgentList(folder, relative)
+  if (rejection) return { ok: false, text: rejection }
+  const dir = relative === '.' ? folder : path.resolve(folder, relative)
+  if (!fs.existsSync(dir)) return { ok: true, text: '' }
+  const names = fs.readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.name !== 'node_modules' && entry.name !== '.git')
+    .map((entry) => entry.isDirectory() ? `${entry.name}/` : entry.name)
+  return { ok: true, text: names.join('\n') }
+}
+
+function grepRepo(folder, pattern, relative) {
+  const rejection = reviewAgentList(folder, relative || '.')
+  if (rejection) return { ok: false, text: rejection }
+  if (!pattern) return { ok: false, text: 'The search needs a pattern.' }
+  let expression
+  try {
+    expression = new RegExp(pattern)
+  } catch {
+    expression = new RegExp(escapeRegExp(pattern))
+  }
+  const root = relative === '.' || !relative ? folder : path.resolve(folder, relative)
+  const lines = []
+  const walk = (current) => {
+    if (lines.length >= 30 || !fs.existsSync(current)) return
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'design') continue
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        continue
+      }
+      let text = ''
+      try {
+        text = fs.readFileSync(full, 'utf8')
+      } catch {
+        continue
+      }
+      const rel = path.relative(folder, full)
+      text.split('\n').forEach((line, index) => {
+        if (lines.length >= 30) return
+        if (expression.test(line)) lines.push(`${rel}:${index + 1}:${line}`)
+        expression.lastIndex = 0
+      })
+    }
+  }
+  walk(root)
+  return { ok: true, text: lines.join('\n') }
+}
+
+function globFiles(folder, pattern) {
+  if (!pattern || pattern.split(/[\\/]/).includes('..')) return { ok: false, text: `Rejected ${pattern || ''}.` }
+  const files = []
+  const walk = (current) => {
+    if (!fs.existsSync(current)) return
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue
+      const full = path.join(current, entry.name)
+      const rel = path.relative(folder, full)
+      if (entry.isDirectory()) walk(full)
+      else files.push(rel)
+    }
+  }
+  walk(folder)
+  const matched = files.filter((file) => globMatch(pattern, file)).slice(0, 200)
+  return { ok: true, text: matched.join('\n') }
+}
+
+function globMatch(pattern, file) {
+  const source = String(pattern).replace(/\\/g, '/')
+  const target = String(file).replace(/\\/g, '/')
+  const body = source
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '::D::')
+    .replace(/\*/g, '[^/]*')
+    .replace(/::D::\//g, '(?:.*/)?')
+    .replace(/::D::/g, '.*')
+  return new RegExp(`^${body}$`).test(target)
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function splitCommand(line) {
+  const parts = String(line || '').trim().split(/\s+/).filter(Boolean)
+  return { command: parts[0] || '', args: parts.slice(1).join('\n') }
+}
+
+async function writeNewFile(vscode, folder, input) {
+  const rejection = reviewAgentPath(folder, input.path)
+  if (rejection) return { ok: false, text: rejection }
+  const file = path.resolve(folder, input.path)
+  if (fs.existsSync(file)) return { ok: false, text: 'The file already exists. Use edit_file.', code: 'rejected' }
+  return editFile(vscode, folder, { path: input.path, contents: input.contents || '', allow: input.path })
+}
+
+async function agentEdit(vscode, folder, input) {
+  const rejection = reviewAgentPath(folder, input.path)
+  if (rejection) return { ok: false, text: rejection }
+  return applyPatch(vscode, folder, {
+    path: input.path,
+    search: input.old_string || input.search || '',
+    replace: input.new_string ?? input.replace ?? '',
+    allow: input.path
+  })
+}
+
+module.exports = { executeTool, globFiles, grepRepo, resetTools }

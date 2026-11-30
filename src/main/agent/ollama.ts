@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, RetrievedPassage, VisionInput, VisionOfferInput, VisionResult } from '../../shared/agent.js'
+import type { AgentMessage, AgentToolCall, AgentTurn, ToolDefinition } from '../../shared/generation/agent-tools.js'
 import type { ModelTurn, ToolCall } from '../../shared/generation/types.js'
 import { isIntentInput, isRetrieveInput, isVisionInput, notesForPrompt } from '../../shared/agent.js'
 import { parseVisionPicks } from '../../shared/annotation/agent/decide.js'
@@ -23,6 +24,8 @@ const GENERATION_FIRST_BYTE_MS = 180_000
 const GENERATION_IDLE_MS = 90_000
 const GENERATION_DEADLINE_MS = 900_000
 const DEFAULT_MODEL = 'qwen2.5:14b'
+export const GENERATION_MODEL = 'glm-4.7-flash'
+export const GENERATION_NUM_CTX = 32_768
 const VISION_FAMILIES = ['qwen3-vl', 'qwen2.5vl', 'llava', 'minicpm-v']
 const VISION_SKIP = 'Image matching skipped. Pull qwen3-vl:8b to enable it.'
 const IMAGE_SKIP = 'Image matching skipped. This frame has no rendered image.'
@@ -63,7 +66,7 @@ const SYSTEM = [
   'Do not return node ids, form paths, server paths, request maps, rules, or bindings.'
 ].join(' ')
 
-const GENERATION_TOOLS = new Set<ToolCall['name']>(['search_spec', 'read_frame', 'read_screen', 'read_operation', 'read_file', 'edit_file', 'apply_patch', 'shell', 'diagnostics', 'browser_check', 'ask_user'])
+const GENERATION_TOOLS = new Set<ToolCall['name']>(['search_spec', 'read_frame', 'read_screen', 'read_operation', 'read_contract', 'read_file', 'edit_file', 'apply_patch', 'shell', 'diagnostics', 'browser_check', 'ask_user'])
 
 export function parseGenerationTurn(value: unknown): ModelTurn | null {
   if (!isRecord(value)) return null
@@ -214,6 +217,154 @@ export async function completeGenerationTurn(
     clearTimeout(timer)
     wait.signal?.removeEventListener('abort', onParentAbort)
   }
+}
+
+export function parseAgentToolCalls(message: unknown): AgentToolCall[] {
+  if (!isRecord(message) || !Array.isArray(message.tool_calls)) return []
+  return message.tool_calls.flatMap((item, index) => {
+    if (!isRecord(item)) return []
+    const fn = isRecord(item.function) ? item.function : item
+    const name = typeof fn.name === 'string' ? fn.name : ''
+    if (!name) return []
+    return [{
+      id: typeof item.id === 'string' ? item.id : `call_${index + 1}`,
+      name,
+      arguments: stringArgs(fn.arguments)
+    }]
+  })
+}
+
+function stringArgs(value: unknown): Record<string, string> {
+  let source = value
+  if (typeof value === 'string') {
+    try {
+      source = JSON.parse(value) as unknown
+    } catch {
+      return {}
+    }
+  }
+  if (!isRecord(source)) return {}
+  const input: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(source)) {
+    if (typeof entry === 'string') input[key] = entry
+    else if (typeof entry === 'number' || typeof entry === 'boolean') input[key] = String(entry)
+  }
+  return input
+}
+
+function generationModel(): string {
+  return process.env.OLLAMA_GENERATION_MODEL?.trim() || GENERATION_MODEL
+}
+
+export async function completeAgentTurn(
+  messages: AgentMessage[],
+  tools: ToolDefinition[],
+  fetchImpl: typeof fetch = fetch,
+  wait: GenerationWait = {}
+): Promise<AgentTurn> {
+  const firstByteMs = wait.firstByteMs ?? GENERATION_FIRST_BYTE_MS
+  const idleMs = wait.idleMs ?? GENERATION_IDLE_MS
+  const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
+  const controller = new AbortController()
+  const started = Date.now()
+  let timer = setTimeout(() => controller.abort(), Math.min(firstByteMs, deadlineMs))
+  const onParentAbort = () => controller.abort()
+  wait.signal?.addEventListener('abort', onParentAbort, { once: true })
+  if (wait.signal?.aborted) controller.abort()
+  const bump = () => {
+    clearTimeout(timer)
+    const remaining = deadlineMs - (Date.now() - started)
+    if (remaining <= 0) {
+      controller.abort()
+      return
+    }
+    timer = setTimeout(() => controller.abort(), Math.min(idleMs, remaining))
+  }
+  try {
+    const response = await untilAbort(fetchImpl(ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: generationModel(),
+        stream: true,
+        think: false,
+        keep_alive: '30m',
+        messages: messages.map(ollamaMessage),
+        tools,
+        options: { num_ctx: GENERATION_NUM_CTX }
+      }),
+      signal: controller.signal
+    }), controller.signal)
+    if (!response.ok) return { content: '', toolCalls: [], message: await httpMessage(response), failed: true }
+    const parsed = await readAgentStream(response, controller.signal, bump)
+    if (!parsed) return { content: '', toolCalls: [], message: 'Ollama did not return a generation tool call.', failed: true }
+    return parsed
+  } catch (error) {
+    if (controller.signal.aborted) return { content: '', toolCalls: [], message: failureMessage(timeoutError()), failed: true, timedOut: true }
+    return { content: '', toolCalls: [], message: failureMessage(error), failed: true }
+  } finally {
+    clearTimeout(timer)
+    wait.signal?.removeEventListener('abort', onParentAbort)
+  }
+}
+
+function ollamaMessage(message: AgentMessage): Record<string, unknown> {
+  if (message.role === 'assistant' && message.toolCalls && message.toolCalls.length > 0) {
+    return {
+      role: 'assistant',
+      content: message.content,
+      tool_calls: message.toolCalls.map((call) => ({
+        id: call.id,
+        type: 'function',
+        function: { name: call.name, arguments: call.arguments }
+      }))
+    }
+  }
+  if (message.role === 'tool') {
+    return { role: 'tool', content: message.content, tool_name: message.name ?? '', ...(message.toolCallId ? { tool_call_id: message.toolCallId } : {}) }
+  }
+  return { role: message.role, content: message.content }
+}
+
+async function readAgentStream(response: Response, signal: AbortSignal, onBytes: () => void): Promise<AgentTurn | null> {
+  if (!response.body) return null
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let content = ''
+  let toolCalls: AgentToolCall[] = []
+  const take = (line: string) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    try {
+      const payload = JSON.parse(trimmed) as unknown
+      if (!isRecord(payload) || !isRecord(payload.message)) return
+      if (typeof payload.message.content === 'string') content += payload.message.content
+      const calls = parseAgentToolCalls(payload.message)
+      if (calls.length > 0) toolCalls = calls
+    } catch {
+      // A partial line is completed by the next chunk.
+    }
+  }
+  try {
+    while (!signal.aborted) {
+      const step = await untilAbort(reader.read(), signal, () => {
+        reader.cancel().catch(() => undefined)
+      })
+      if (step.done) break
+      onBytes()
+      buffer += decoder.decode(step.value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      for (const line of lines) take(line)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  buffer += decoder.decode()
+  if (buffer.trim()) take(buffer)
+  if (!content.trim() && toolCalls.length === 0) return null
+  return { content, toolCalls }
 }
 
 export async function judgeScreenshot(

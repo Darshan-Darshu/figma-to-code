@@ -84,7 +84,7 @@ class GenerationPanel {
     if (message.type === 'tool' && this.child) {
       const child = this.child
       void executeTool(this.host.vscode, this.host.workspaceFolder(), this.host.blueprintDir(), message).then((result) => {
-        child.result(message.id, result.ok === true, result.text || '')
+        child.result(message.id, result.ok === true, result.text || '', result.code || '')
       })
     }
   }
@@ -105,7 +105,7 @@ class GenerationPanel {
       return
     }
     if (this.state.mode === 'running' || this.state.mode === 'needs_you') {
-      this.state = applyGenerationEvent(this.state, { kind: 'status', mode: code === 0 ? 'verified' : 'blocked', label: code === 0 ? 'Verified' : 'Blocked' })
+      this.state = applyGenerationEvent(this.state, { kind: 'status', mode: code === 0 ? 'verified' : 'blocked', label: code === 0 ? 'Matched' : 'Blocked' })
       const detail = String(stderr || '').trim()
       if (detail) this.host.vscode.window.showErrorMessage(detail)
     }
@@ -154,9 +154,9 @@ function spawnRun(blueprint, folder, onLine, onClose) {
   child.on('error', (error) => onClose(1, error.message))
   child.on('close', (code) => onClose(code ?? 1, stderr))
   return {
-    result(id, ok, text) {
+    result(id, ok, text, code) {
       if (child.exitCode !== null || child.stdin.destroyed) return
-      child.stdin.write(`${JSON.stringify({ type: 'result', id, ok, text })}\n`)
+      child.stdin.write(`${JSON.stringify({ type: 'result', id, ok, text, ...(code ? { code } : {}) })}\n`)
     },
     cancel() {
       if (child.exitCode !== null || child.stdin.destroyed) return

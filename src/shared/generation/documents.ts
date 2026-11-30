@@ -165,8 +165,10 @@ function renderScreen(model: PlanModel, screen: SpecScreen): string {
 }
 
 function designText(model: PlanModel): string {
+  const criteria = model.requirements.find((item) => item.id === 'REQ-design-tokens')?.acceptanceCriteria ?? []
+  if (criteria.length > 0) return criteria.map((criterion) => `- ${criterion}`).join('\n')
   if (model.tokens.length === 0) return NONE
-  return model.tokens.map((token) => `- ${token.property} ${token.value} on ${token.nodeId}`).join('\n')
+  return model.tokens.map((token) => `- ${token.property} ${token.value}`).join('\n')
 }
 
 function requirementText(model: PlanModel): string {

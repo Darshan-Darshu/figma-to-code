@@ -1,9 +1,9 @@
 export type RunMode = 'idle' | 'running' | 'needs_you' | 'blocked' | 'stuck' | 'verified' | 'stopped'
 export type TaskVisualState = 'waiting' | 'active' | 'written' | 'repairing' | 'verified' | 'blocked'
-export type TraceTone = 'note' | 'edit' | 'check' | 'screenshot'
+export type TraceTone = 'note' | 'edit' | 'check' | 'screenshot' | 'thinking' | 'tool' | 'command' | 'measure'
 
 export interface GenerationEvent {
-  kind: 'status' | 'tasks' | 'task' | 'trace' | 'question'
+  kind: 'status' | 'tasks' | 'task' | 'trace' | 'question' | 'feed'
   mode?: RunMode
   label?: string
   tasks?: { id: string; title: string }[]
@@ -18,13 +18,16 @@ export interface GenerationEvent {
   text?: string
 }
 
+export type ToolCode = 'ok' | 'rejected' | 'not_found' | 'ambiguous' | 'timeout' | 'crash' | 'failed'
+
 export interface ToolResult {
   ok: boolean
   text: string
+  code?: ToolCode
 }
 
 export type InboundMessage =
-  | { type: 'result'; id: string; ok: boolean; text: string }
+  | { type: 'result'; id: string; ok: boolean; text: string; code?: ToolCode }
   | { type: 'cancel' }
   | { type: 'answer'; text: string }
 
@@ -36,7 +39,8 @@ export function parseInbound(line: string): InboundMessage | null {
     if (record.type === 'cancel') return { type: 'cancel' }
     if (record.type === 'answer' && typeof record.text === 'string') return { type: 'answer', text: record.text }
     if (record.type === 'result' && typeof record.id === 'string' && typeof record.ok === 'boolean') {
-      return { type: 'result', id: record.id, ok: record.ok, text: typeof record.text === 'string' ? record.text : '' }
+      const code = typeof record.code === 'string' ? record.code as ToolCode : undefined
+      return { type: 'result', id: record.id, ok: record.ok, text: typeof record.text === 'string' ? record.text : '', ...(code ? { code } : {}) }
     }
     return null
   } catch {

@@ -1,4 +1,6 @@
+// The `task` command verifies one named task. The generation run is the session in run.ts.
 import { evaluateChecks } from './checks.js'
+import { stylesheetForCriteria } from './token-css.js'
 import { generationAllowed } from './config.js'
 import type { CheckResult, CompleteTurn, GenerationConfig, GenerationTask, ProjectSpec, RunCommand, TaskContext, TaskGraph, ToolCall } from './types.js'
 
@@ -34,10 +36,18 @@ export async function runGenerationTask(input: {
   if (!task) return { status: 'failed', message: 'That generation task does not exist.', checks: [], files: [] }
   if (task.kind === 'scaffold') return { status: 'blocked', message: 'Scaffold tasks run in the terminal before the agent starts.', checks: [], files: [] }
   if (!input.emptyBuildPassed) return { status: 'blocked', message: 'The empty project check has not passed.', checks: [], files: [] }
-  const done = input.verified ?? new Set<string>()
+  const done = new Set(input.verified ?? [])
   for (const dependency of task.dependsOn) {
-    if (dependency === 'empty-build') continue
-    if (!done.has(dependency)) return { status: 'blocked', message: `Waiting for ${dependency}.`, checks: [], files: [] }
+    if (dependency === 'empty-build' || done.has(dependency)) continue
+    if (await writeTokenDependency(input.graph, dependency, input.spec, input.workspace)) {
+      done.add(dependency)
+      continue
+    }
+    return { status: 'blocked', message: `Waiting for ${dependency}.`, checks: [], files: [] }
+  }
+  if (task.checks.includes('design-tokens')) {
+    const written = await writeTokenTask(task, input.spec, input.workspace)
+    if (written) return written
   }
   const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
     { role: 'system', content: systemPrompt(task) },
@@ -71,6 +81,23 @@ export async function runGenerationTask(input: {
   }
   const checks = evaluateChecks(task, input.spec, await readFiles(input.workspace, task.files), verifyCode)
   return { status: 'failed', message: 'The agent stopped before the checks passed.', checks, files: written }
+}
+
+async function writeTokenDependency(graph: TaskGraph, id: string, spec: ProjectSpec, workspace: AgentWorkspace): Promise<boolean> {
+  const task = graph.tasks.find((item) => item.id === id)
+  if (!task?.checks.includes('design-tokens')) return false
+  const written = await writeTokenTask(task, spec, workspace)
+  return written?.status === 'verified'
+}
+
+async function writeTokenTask(task: GenerationTask, spec: ProjectSpec, workspace: AgentWorkspace): Promise<AgentResult | null> {
+  const contents = stylesheetForCriteria(task.acceptanceCriteria)
+  const file = task.files[0]
+  if (!contents || !file) return null
+  await workspace.write(file, contents)
+  const checks = evaluateChecks(task, spec, await readFiles(workspace, task.files), 0)
+  if (!checks.every((check) => check.passed)) return null
+  return { status: 'verified', message: 'The task checks passed.', checks, files: [file] }
 }
 
 function systemPrompt(task: GenerationTask): string {

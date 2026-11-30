@@ -7,12 +7,16 @@ export function evaluateChecks(task: GenerationTask, spec: ProjectSpec, files: R
 }
 
 function tokenCheck(id: string, text: string, criteria: string[]): CheckResult {
-  const missing = criteria.filter((criterion) => {
-    const value = criterion.split(' ')[1] ?? ''
-    return value.length === 0 || !text.includes(value)
-  })
+  const missing = criteria.filter((criterion) => !tokenSatisfied(text, criterion))
   const passed = criteria.length > 0 && missing.length === 0
   return { id, passed, detail: passed ? 'Design tokens are present.' : `Missing ${missing[0] ?? 'design token'}.` }
+}
+
+function tokenSatisfied(text: string, criterion: string): boolean {
+  const trimmed = criterion.trim()
+  if (trimmed.startsWith('--')) return text.includes(trimmed.endsWith(';') ? trimmed : `${trimmed};`)
+  const value = trimmed.split(' ')[1] ?? ''
+  return value.length > 0 && text.includes(value)
 }
 
 function checkOne(id: string, screen: SpecScreen | null, text: string, verifyCode: number | null, criteria: string[] = [], operationId?: string): CheckResult {
@@ -29,6 +33,10 @@ function checkOne(id: string, screen: SpecScreen | null, text: string, verifyCod
   if (id.endsWith('-fields') || id === 'login-fields') return fieldsCheck(id, screen, text)
   if (id.endsWith('-request') || id === 'login-request' || /-request-\d+$/.test(id) || id.endsWith('-query') || /-query-\d+$/.test(id)) return requestCheck(id, screen, text, operationId)
   if (id.endsWith('-error-frame') || id === 'error-frame') return includes(id, text.toLowerCase(), 'error', 'The error frame is missing from the file.')
+  if (id.includes('-section-region-')) {
+    const className = id.slice(id.lastIndexOf('region-'))
+    return includes(id, text, className, `${className} is missing from the section.`)
+  }
   if (id.endsWith('-layout')) return layoutCheck(id, screen, text)
   if (id.endsWith('-navigate') || id === 'navigate-success') {
     const route = screen.actions.flatMap((action) => action.onSuccess).find((step) => step.startsWith('navigate '))?.slice('navigate '.length) ?? ''

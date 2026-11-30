@@ -201,7 +201,7 @@ export interface CommandResult {
 export type RunCommand = (command: string, args: string[], cwd: string) => Promise<CommandResult>
 
 export interface ToolCall {
-  name: 'search_spec' | 'read_frame' | 'read_screen' | 'read_operation' | 'read_file' | 'edit_file' | 'apply_patch' | 'shell' | 'diagnostics' | 'browser_check' | 'ask_user'
+  name: 'search_spec' | 'read_frame' | 'read_screen' | 'read_operation' | 'read_contract' | 'read_file' | 'edit_file' | 'apply_patch' | 'shell' | 'diagnostics' | 'browser_check' | 'ask_user'
   input: Record<string, string>
 }
 
@@ -239,6 +239,11 @@ export interface DesignMappingNode {
   cornerRadius?: number
   opacity?: number
   imageRef?: string
+  fontFamily?: string
+  lineHeight?: number
+  letterSpacing?: number
+  componentName?: string
+  layout?: SpecRegionLayout
 }
 
 export interface DesignMapping {

@@ -29,13 +29,29 @@ function packageName(specifier) {
   return PACKAGE_NAME.test(name) ? name : null
 }
 
+const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design'])
+
 function reviewShell(role, command, args, config) {
+  if (destructiveCommand(command, args)) return 'Rejected command.'
   const line = [command, ...args].join(' ')
-  if (role === 'model') return line === commandText(config.verify) ? null : 'Only the project check command can run.'
+  if (role === 'model') return modelCommand(line, command, args, config)
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
   const allowed = [commandText(config.create), commandText(config.install), commandText(config.verify), DEV_LINE]
   if (config.packages && config.packages.length > 0) allowed.push(['npm', 'install', ...config.packages].join(' '))
   return allowed.includes(line) ? null : 'Rejected command.'
+}
+
+function modelCommand(line, command, args, config) {
+  if (line === commandText(config.verify) || line === 'npm test' || line === 'npm run test') return null
+  if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
+  return 'Only the project check command can run.'
+}
+
+function destructiveCommand(command, args) {
+  if (command === 'rm' || command === 'sudo') return true
+  if (command === 'git' && args[0] === 'reset' && args.includes('--hard')) return true
+  if (command === 'git' && args[0] === 'push' && (args.includes('--force') || args.includes('-f') || args.includes('--force-with-lease'))) return true
+  return false
 }
 
 function reviewEdit(root, relative, allow) {
@@ -44,8 +60,21 @@ function reviewEdit(root, relative, allow) {
   return null
 }
 
+function reviewAgentPath(root, relative) {
+  if (!inside(root, relative)) return `Rejected ${relative}.`
+  const normalized = String(relative).replace(/\\/g, '/')
+  if (normalized === '.figma-blueprint.json') return `Rejected ${relative}.`
+  if (normalized.split('/').some((part) => AGENT_BLOCKED.has(part))) return `Rejected ${relative}.`
+  return null
+}
+
+function reviewAgentList(root, relative) {
+  if (relative === '.' || relative === '') return null
+  return reviewAgentPath(root, relative)
+}
+
 function reviewBrowser(input) {
-  const actions = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot', 'preview'])
+  const actions = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot', 'preview', 'measure'])
   if (!actions.has(input.action || '')) return 'Rejected browser action.'
   if (input.url && !String(input.url).startsWith('http://127.0.0.1:5173')) return 'Rejected url.'
   if (input.path && (!safeRelative(input.path) || !String(input.path).startsWith('.generation/screenshots/'))) return `Rejected ${input.path}.`
@@ -59,4 +88,4 @@ function reviewGit(root, paths) {
   return null
 }
 
-module.exports = { DEV_LINE, inside, reviewBrowser, reviewEdit, reviewGit, reviewShell, safeRelative }
+module.exports = { DEV_LINE, inside, reviewAgentList, reviewAgentPath, reviewBrowser, reviewEdit, reviewGit, reviewShell, safeRelative }

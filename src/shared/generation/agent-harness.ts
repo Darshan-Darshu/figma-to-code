@@ -1,0 +1,495 @@
+import { commandText, REACT_TOKEN_FILE } from './adapter.js'
+import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
+import { contractPrompt, type DesignContract } from './design-contract.js'
+import { browserScript, lineChange, screenshotPath } from './gates.js'
+import { generationAllowed } from './config.js'
+import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
+import { declarationsFromContracts, renderTokenCss } from './token-css.js'
+import type { GenerationEvent, ToolResult } from './protocol.js'
+import {
+  CLOSURE_TEXT,
+  EXPLORE_NUDGE_TEXT,
+  MAX_ITERATIONS,
+  NO_EDIT_TEXT,
+  READ_ONLY_TOOLS,
+  STATIONARITY_NUDGE_TEXT,
+  agentTools,
+  closureOnly,
+  compactMessages,
+  explorationStreak,
+  iterationNudge,
+  splitCommand,
+  stationarityAction,
+  toolFingerprint,
+  truncateToolResult,
+  type AgentMessage,
+  type AgentToolCall,
+  type AgentTurn,
+  type ToolDefinition
+} from './agent-tools.js'
+import type { GenerationConfig, GenerationTask, ProjectSpec, TaskGraph } from './types.js'
+
+export interface AgentIO {
+  emit(event: GenerationEvent): void
+  call(name: string, input: Record<string, string>): Promise<ToolResult>
+  completeAgent(messages: AgentMessage[], tools: ToolDefinition[]): Promise<AgentTurn>
+  designContract(screenId: string): DesignContract | null
+  cancelled(): boolean
+}
+
+export interface AgentState {
+  emptyBuild: boolean
+  scaffoldSteps: string[]
+  blocked: { taskId: string; reason: string } | null
+  messages: AgentMessage[]
+  iteration: number
+  edits: number
+  builtEdits: number
+  matched: boolean
+}
+
+export function emptyAgentState(): AgentState {
+  return { emptyBuild: false, scaffoldSteps: [], blocked: null, messages: [], iteration: 0, edits: 0, builtEdits: 0, matched: false }
+}
+
+export function readAgentState(value: unknown): AgentState {
+  const record = value && typeof value === 'object' ? value as Record<string, unknown> : {}
+  const blocked = record.blocked && typeof record.blocked === 'object' ? record.blocked as Record<string, unknown> : null
+  return {
+    emptyBuild: record.emptyBuild === true,
+    scaffoldSteps: strings(record.scaffoldSteps),
+    blocked: blocked && typeof blocked.taskId === 'string' && typeof blocked.reason === 'string' ? { taskId: blocked.taskId, reason: blocked.reason } : null,
+    messages: readMessages(record.agentMessages),
+    iteration: typeof record.agentIteration === 'number' ? record.agentIteration : 0,
+    edits: typeof record.agentEdits === 'number' ? record.agentEdits : 0,
+    builtEdits: typeof record.agentBuiltEdits === 'number' ? record.agentBuiltEdits : 0,
+    matched: record.agentMatched === true
+  }
+}
+
+export function agentStateText(state: AgentState): string {
+  return `${JSON.stringify({
+    emptyBuild: state.emptyBuild,
+    verified: [],
+    written: [],
+    missed: [],
+    phase: 'write',
+    scaffoldSteps: state.scaffoldSteps,
+    blocked: state.blocked,
+    transcript: null,
+    units: {},
+    agentMessages: state.messages,
+    agentIteration: state.iteration,
+    agentEdits: state.edits,
+    agentBuiltEdits: state.builtEdits,
+    agentMatched: state.matched
+  }, null, 2)}\n`
+}
+
+export async function runAgentHarness(input: {
+  spec: ProjectSpec
+  config: GenerationConfig
+  graph: TaskGraph
+  state: AgentState
+  io: AgentIO
+  persist?: (state: AgentState) => Promise<void>
+}): Promise<{ code: number; message: string; state: AgentState }> {
+  const io = input.io
+  const state = copyState(input.state)
+  const save = async () => {
+    if (input.persist) await input.persist(state)
+  }
+  const finish = async (code: number, message: string, mode: 'blocked' | 'stopped' | 'verified', label: string) => {
+    await io.call('browser', { action: 'stop' }).catch(() => undefined)
+    io.emit({ kind: 'status', mode, label })
+    await save()
+    return { code, message, state }
+  }
+  const allowed = generationAllowed(input.spec, input.config)
+  if (!allowed.ok) return finish(1, allowed.message, 'blocked', 'Blocked')
+  if (state.matched) return finish(0, 'The screens match the design.', 'verified', 'Matched')
+
+  state.blocked = null
+  if (state.emptyBuild) {
+    for (const task of input.graph.tasks) {
+      if (task.kind === 'scaffold' && !state.scaffoldSteps.includes(task.id)) state.scaffoldSteps.push(task.id)
+    }
+  }
+  for (const task of input.graph.tasks.filter((item) => item.kind === 'scaffold')) {
+    if (state.scaffoldSteps.includes(task.id)) continue
+    io.emit({ kind: 'status', mode: 'running', label: 'Creating project' })
+    const step = await runScaffoldStep(task, input.config, io)
+    io.emit({ kind: 'feed', tone: 'note', line: step.detail })
+    if (!step.ok) {
+      state.blocked = { taskId: task.id, reason: step.detail }
+      return finish(1, step.detail, 'blocked', 'Blocked')
+    }
+    state.scaffoldSteps.push(task.id)
+    await save()
+  }
+  state.emptyBuild = true
+  await writeTokens(input.spec, io)
+  await save()
+
+  if (state.messages.length === 0) state.messages = openingMessages(input.spec, input.graph, io)
+  io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
+  const streak: string[] = []
+  const names: string[] = []
+
+  for (let iteration = state.iteration + 1; iteration <= MAX_ITERATIONS; iteration += 1) {
+    if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
+    const stationarity = stationarityAction(streak)
+    if (stationarity === 'stop') {
+      state.blocked = { taskId: 'agent', reason: 'The same tool call was repeated.' }
+      return finish(1, state.blocked.reason, 'blocked', 'Blocked')
+    }
+    const notes = [
+      stationarity === 'nudge' ? STATIONARITY_NUDGE_TEXT : '',
+      explorationStreak(names) ? EXPLORE_NUDGE_TEXT : '',
+      iterationNudge(iteration) ?? ''
+    ].filter(Boolean)
+    for (const note of notes) state.messages.push({ role: 'user', content: note })
+    const closure = closureOnly(iteration)
+    const tools = agentTools(closure)
+    let turn = await io.completeAgent(compactMessages(state.messages), tools)
+    if (turn.failed && !turn.timedOut) turn = await io.completeAgent(compactMessages(state.messages), tools)
+    if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
+    if (turn.failed) {
+      const message = turn.message || 'The model did not answer.'
+      state.blocked = { taskId: 'agent', reason: message }
+      return finish(1, message, 'blocked', 'Blocked')
+    }
+    if (turn.content.trim()) io.emit({ kind: 'feed', tone: 'thinking', line: turn.content.trim() })
+    if (turn.toolCalls.length === 0) {
+      state.messages.push({ role: 'assistant', content: turn.content })
+      state.messages.push({ role: 'user', content: 'Call a tool, or call attempt_completion when the screens are implemented.' })
+      state.iteration = iteration
+      await save()
+      continue
+    }
+    const outcome = await applyCalls(turn, closure, input, state, io, streak, names)
+    state.iteration = iteration
+    await save()
+    if (outcome.done) return outcome.result
+  }
+  state.blocked = { taskId: 'agent', reason: 'The iteration budget was used.' }
+  return finish(1, state.blocked.reason, 'blocked', 'Blocked')
+}
+
+async function applyCalls(
+  turn: AgentTurn,
+  closure: boolean,
+  input: { spec: ProjectSpec; config: GenerationConfig },
+  state: AgentState,
+  io: AgentIO,
+  streak: string[],
+  names: string[]
+): Promise<{ done: true; result: { code: number; message: string; state: AgentState } } | { done: false }> {
+  const calls = turn.toolCalls
+  state.messages.push({ role: 'assistant', content: turn.content, toolCalls: calls })
+  const readResults = new Map<number, ToolResult>()
+  await Promise.all(calls.map(async (call, index) => {
+    if (!READ_ONLY_TOOLS.has(call.name)) return
+    readResults.set(index, await executeCall(call, closure, input, state, io, streak, names))
+  }))
+  for (const [index, call] of calls.entries()) {
+    if (READ_ONLY_TOOLS.has(call.name)) {
+      remember(state, call, readResults.get(index) ?? { ok: false, text: 'The tool failed.' })
+      continue
+    }
+    if (call.name === 'attempt_completion') {
+      const result = await completeAttempt(call, input, state, io)
+      if (result) return { done: true, result }
+      continue
+    }
+    remember(state, call, await executeCall(call, closure, input, state, io, streak, names))
+  }
+  return { done: false }
+}
+
+async function completeAttempt(
+  call: AgentToolCall,
+  input: { spec: ProjectSpec; config: GenerationConfig },
+  state: AgentState,
+  io: AgentIO
+): Promise<{ code: number; message: string; state: AgentState } | null> {
+  if (state.edits === 0) {
+    remember(state, call, { ok: false, text: NO_EDIT_TEXT, code: 'rejected' })
+    return null
+  }
+  io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
+  const measured = await measureScreens(input.spec, input.config, io, state.builtEdits === state.edits && state.edits > 0)
+  if (!measured.ok) {
+    io.emit({ kind: 'feed', tone: 'measure', line: measured.issue })
+    remember(state, call, { ok: false, text: measured.issue, code: 'failed' })
+    io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
+    return null
+  }
+  state.matched = true
+  state.blocked = null
+  await io.call('browser', { action: 'stop' }).catch(() => undefined)
+  io.emit({ kind: 'status', mode: 'verified', label: 'Matched' })
+  return { code: 0, message: call.arguments.summary || 'The screens match the design.', state }
+}
+
+async function executeCall(
+  call: AgentToolCall,
+  closure: boolean,
+  input: { config: GenerationConfig },
+  state: AgentState,
+  io: AgentIO,
+  streak: string[],
+  names: string[]
+): Promise<ToolResult> {
+  if (closure && call.name !== 'attempt_completion') {
+    return { ok: false, text: CLOSURE_TEXT, code: 'rejected' }
+  }
+  const fingerprint = toolFingerprint(call)
+  streak.push(fingerprint)
+  names.push(call.name)
+  io.emit({ kind: 'feed', tone: 'tool', line: toolLine(call) })
+  if (call.name === 'edit_file' || call.name === 'write_file') {
+    const rejection = reviewAgentPath(call.arguments.path ?? '')
+    if (rejection) return { ok: false, text: rejection, code: 'rejected' }
+    const change = call.name === 'write_file'
+      ? { added: call.arguments.contents?.split('\n').length ?? 0, removed: 0 }
+      : lineChange(call.arguments.old_string ?? '', call.arguments.new_string ?? '')
+    const result = await dispatch(call, input.config, io)
+    if (result.ok) {
+      state.edits += 1
+      io.emit({ kind: 'feed', tone: 'edit', line: call.arguments.path ?? '', path: call.arguments.path ?? '', added: change.added, removed: change.removed })
+    }
+    return result
+  }
+  if (call.name === 'run_command') {
+    const parsed = splitCommand(call.arguments.command ?? '')
+    if (!parsed) return { ok: false, text: 'Rejected command.', code: 'rejected' }
+    const rejection = reviewShell('model', parsed.command, parsed.args, input.config)
+    if (rejection) return { ok: false, text: rejection, code: 'rejected' }
+    const result = await io.call('shell', { command: parsed.command, args: parsed.args.join('\n'), role: 'model' })
+    if (result.ok && commandText({ command: parsed.command, args: parsed.args }) === commandText(input.config.verify)) state.builtEdits = state.edits
+    const tail = result.text.split('\n').slice(-8).join('\n')
+    io.emit({ kind: 'feed', tone: 'command', line: `${call.arguments.command ?? ''}\n${tail}`.trim() })
+    return result
+  }
+  if (call.name === 'grep_repo' || call.name === 'list_dir') {
+    const rejection = reviewAgentList(call.arguments.path || '.')
+    if (rejection) return { ok: false, text: rejection, code: 'rejected' }
+  }
+  if (call.name === 'read_file' || call.name === 'glob_files') {
+    const target = call.name === 'glob_files' ? call.arguments.pattern ?? '' : call.arguments.path ?? ''
+    const rejection = call.name === 'glob_files' ? (target.includes('..') ? `Rejected ${target}.` : null) : reviewAgentPath(target)
+    if (rejection) return { ok: false, text: rejection, code: 'rejected' }
+  }
+  const result = await dispatch(call, input.config, io)
+  return { ...result, text: truncateToolResult(call.name, result.text) }
+}
+
+async function dispatch(call: AgentToolCall, _config: GenerationConfig, io: AgentIO): Promise<ToolResult> {
+  if (call.name === 'edit_file') {
+    return io.call('edit_file', {
+      scope: 'agent',
+      path: call.arguments.path ?? '',
+      old_string: call.arguments.old_string ?? '',
+      new_string: call.arguments.new_string ?? ''
+    })
+  }
+  if (call.name === 'write_file') {
+    return io.call('write_file', { path: call.arguments.path ?? '', contents: call.arguments.contents ?? '' })
+  }
+  if (call.name === 'grep_repo') return io.call('grep_repo', { pattern: call.arguments.pattern ?? '', path: call.arguments.path || '.' })
+  if (call.name === 'read_file') return io.call('read_file', { path: call.arguments.path ?? '' })
+  if (call.name === 'list_dir') return io.call('list_dir', { path: call.arguments.path || '.' })
+  if (call.name === 'glob_files') return io.call('glob_files', { pattern: call.arguments.pattern ?? '' })
+  return { ok: false, text: 'Unknown tool.', code: 'rejected' }
+}
+
+function remember(state: AgentState, call: AgentToolCall, result: ToolResult): void {
+  state.messages.push({ role: 'tool', name: call.name, toolCallId: call.id, content: truncateToolResult(call.name, result.text) })
+}
+
+async function measureScreens(spec: ProjectSpec, config: GenerationConfig, io: AgentIO, freshBuild: boolean): Promise<{ ok: true } | { ok: false; issue: string }> {
+  if (spec.screens.length === 0) return { ok: false, issue: 'The plan has no screens to measure.' }
+  if (!freshBuild) {
+    const built = await io.call('shell', { command: config.verify.command, args: config.verify.args.join('\n'), role: 'session' })
+    io.emit({ kind: 'feed', tone: 'command', line: `npm run build\n${built.text.split('\n').slice(-8).join('\n')}`.trim() })
+    if (!built.ok) return { ok: false, issue: built.text || 'The project check failed.' }
+  }
+  const started = await io.call('browser', { action: 'start' })
+  if (!started.ok) return { ok: false, issue: started.text || 'The dev server did not start.' }
+  for (const screen of spec.screens) {
+    for (const step of browserScript(screen)) {
+      if (step.action === 'screenshot') {
+        const frame = screen.frames.find((item) => item.role === 'default') ?? screen.frames[0]
+        const boxes = await io.call('browser', {
+          action: 'measure',
+          width: String(frame?.bounds?.width ?? 0),
+          height: String(frame?.bounds?.height ?? 0)
+        })
+        const shot = await io.call('browser', { action: 'screenshot', path: step.path ?? screenshotPath(screen.id) })
+        if (!shot.ok) return { ok: false, issue: shot.text || 'The screenshot could not be saved.' }
+        io.emit({ kind: 'feed', tone: 'screenshot', line: 'Screenshot', path: step.path ?? screenshotPath(screen.id) })
+        const contract = io.designContract(screen.id)
+        if (!contract) return { ok: false, issue: `${screen.name} has no design contract.` }
+        const measured = boxes.ok ? parseMeasurement(boxes.text) : null
+        if (!measured || measured.length === 0) return { ok: false, issue: `${screen.name} could not be measured.` }
+        const issue = compareMeasurement(contract.nodes, measured)[0]
+        if (issue) return { ok: false, issue: formatIssue(issue) }
+        continue
+      }
+      const result = await io.call('browser', {
+        action: step.action,
+        url: step.url ?? '',
+        selector: step.selector ?? '',
+        value: step.value ?? '',
+        path: step.path ?? ''
+      })
+      if (!result.ok) return { ok: false, issue: result.text || 'The browser action failed.' }
+    }
+  }
+  return { ok: true }
+}
+
+async function writeTokens(spec: ProjectSpec, io: AgentIO): Promise<void> {
+  const current = await io.call('read_file', { path: REACT_TOKEN_FILE })
+  if (current.ok && current.text.includes('--')) return
+  const contracts = spec.screens.flatMap((screen) => {
+    const contract = io.designContract(screen.id)
+    return contract ? [contract] : []
+  })
+  const css = renderTokenCss(declarationsFromContracts(contracts))
+  if (!css) return
+  await io.call('edit_file', { path: REACT_TOKEN_FILE, contents: css, allow: REACT_TOKEN_FILE })
+}
+
+function openingMessages(spec: ProjectSpec, graph: TaskGraph, io: AgentIO): AgentMessage[] {
+  const files = [...new Set(graph.tasks.flatMap((task) => task.files))]
+  const screens = spec.screens.map((screen) => {
+    const contract = io.designContract(screen.id)
+    return [screenContract(screen), contract ? contractPrompt(contract) : ''].filter(Boolean).join('\n\n')
+  })
+  return [
+    { role: 'system', content: systemPrompt() },
+    {
+      role: 'user',
+      content: [
+        'Implement this approved Figma plan as the Vite React TypeScript app.',
+        screens.join('\n\n'),
+        files.length > 0 ? `Files named by the plan:\n${files.join('\n')}` : '',
+        'Use data-screen, data-field, data-action, and data-node from the plan. Call attempt_completion when the screens are implemented.'
+      ].filter(Boolean).join('\n\n')
+    }
+  ]
+}
+
+function screenContract(screen: ProjectSpec['screens'][number]): string {
+  return `${screen.name} ${screen.route ?? ''} (${screen.id})`
+}
+
+function systemPrompt(): string {
+  return [
+    'You are a coding agent implementing one approved design.',
+    'Use the tools to search, read, and edit the project.',
+    'edit_file replaces one exact snippet and fails when that snippet is missing or appears more than once.',
+    'write_file creates a file that does not exist.',
+    'run_command may run npm run build, npm test, or npm install of one package.',
+    'Call attempt_completion only after the screens are implemented.',
+    'You do not measure the screens and you do not start the dev server.'
+  ].join(' ')
+}
+
+function toolLine(call: AgentToolCall): string {
+  if (call.name === 'grep_repo') return `grep ${call.arguments.pattern ?? ''}`
+  if (call.name === 'glob_files') return `glob ${call.arguments.pattern ?? ''}`
+  if (call.name === 'run_command') return call.arguments.command ?? 'run_command'
+  if (call.name === 'attempt_completion') return 'attempt_completion'
+  return `${call.name} ${call.arguments.path ?? ''}`.trim()
+}
+
+async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, io: AgentIO): Promise<{ ok: boolean; detail: string }> {
+  if (task.id === 'create-project') {
+    const listed = await io.call('list_tree', { path: '.' })
+    if (!listed.ok) return { ok: false, detail: listed.text || 'The project folder could not be read.' }
+    const entries = new Set(listed.text.split('\n').map((item) => item.trim()).filter((item) => item && item !== 'generation-state.json' && item !== '.figma-blueprint.json' && item !== '.generation'))
+    if (entries.has('package.json') && (entries.has('vite.config.ts') || entries.has('vite.config.js'))) {
+      return { ok: true, detail: 'The React project is already in this folder.' }
+    }
+    return shellStep(io, config.create)
+  }
+  if (task.id === 'install-packages') {
+    const installed = await shellStep(io, config.install)
+    if (!installed.ok) return installed
+    if (config.packages.length === 0) return { ok: true, detail: 'Packages installed.' }
+    return shellStep(io, { command: 'npm', args: ['install', ...config.packages] })
+  }
+  if (task.id === 'write-structure') {
+    for (const directory of config.directories) {
+      const made = await io.call('ensure_dir', { path: directory })
+      if (!made.ok) return { ok: false, detail: made.text || `Rejected folder ${directory}.` }
+    }
+    return { ok: true, detail: 'Wrote the project folders.' }
+  }
+  if (task.id === 'write-config') {
+    for (const file of config.configFiles) {
+      const wrote = await io.call('edit_file', { path: file.path, contents: file.contents, allow: file.path })
+      if (!wrote.ok) return { ok: false, detail: wrote.text || `Rejected config file ${file.path}.` }
+    }
+    return { ok: true, detail: 'Wrote the config files.' }
+  }
+  if (task.id === 'empty-build') {
+    const built = await shellStep(io, config.verify)
+    if (built.ok || !/native binding|optional dependencies/i.test(built.detail)) return built
+    const installed = await shellStep(io, config.install)
+    if (!installed.ok) return installed
+    return shellStep(io, config.verify)
+  }
+  return shellStep(io, config.verify)
+}
+
+async function shellStep(io: AgentIO, command: { command: string; args: string[] }): Promise<{ ok: boolean; detail: string }> {
+  const result = await io.call('shell', { command: command.command, args: command.args.join('\n'), role: 'session' })
+  if (!result.ok) return { ok: false, detail: result.text || 'The command failed.' }
+  return { ok: true, detail: result.text || 'The command passed.' }
+}
+
+function copyState(state: AgentState): AgentState {
+  return {
+    emptyBuild: state.emptyBuild,
+    scaffoldSteps: [...state.scaffoldSteps],
+    blocked: state.blocked ? { ...state.blocked } : null,
+    messages: state.messages.map((message) => ({ ...message, toolCalls: message.toolCalls?.map((call) => ({ ...call, arguments: { ...call.arguments } })) })),
+    iteration: state.iteration,
+    edits: state.edits,
+    builtEdits: state.builtEdits,
+    matched: state.matched
+  }
+}
+
+function readMessages(value: unknown): AgentMessage[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!item || typeof item !== 'object') return []
+    const record = item as Record<string, unknown>
+    if (record.role !== 'system' && record.role !== 'user' && record.role !== 'assistant' && record.role !== 'tool') return []
+    if (typeof record.content !== 'string') return []
+    const message: AgentMessage = { role: record.role, content: record.content }
+    if (typeof record.name === 'string') message.name = record.name
+    if (typeof record.toolCallId === 'string') message.toolCallId = record.toolCallId
+    if (Array.isArray(record.toolCalls)) {
+      message.toolCalls = record.toolCalls.flatMap((call) => {
+        if (!call || typeof call !== 'object') return []
+        const toolCall = call as Record<string, unknown>
+        if (typeof toolCall.id !== 'string' || typeof toolCall.name !== 'string') return []
+        const args = toolCall.arguments && typeof toolCall.arguments === 'object' ? toolCall.arguments as Record<string, unknown> : {}
+        const input: Record<string, string> = {}
+        for (const [key, entry] of Object.entries(args)) if (typeof entry === 'string') input[key] = entry
+        return [{ id: toolCall.id, name: toolCall.name, arguments: input }]
+      })
+    }
+    return [message]
+  })
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}

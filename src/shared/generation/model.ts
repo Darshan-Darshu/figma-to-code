@@ -2,16 +2,19 @@ import { projectDiagnostics } from '../annotation/readiness.js'
 import type { CatalogOperation, NodeBinding, RuleEffect } from '../annotation/types.js'
 import type { DesignNode } from '../design.js'
 import { adapterFor, commandText, REACT_CREATE, REACT_DIRECTORIES, REACT_INSTALL, REACT_TOKEN_FILE, REACT_VERIFY } from './adapter.js'
+import { compileDesignContract } from './design-contract.js'
+import { declarationsFromContracts, declarationsFromTokens } from './token-css.js'
 import { reactConfig } from './config.js'
 import { compileProjectSpec } from './spec.js'
 import { compileTaskGraph } from './task-graph.js'
-import type { ApiContract, CompileInput, DesignMapping, DesignMappingNode, DesignToken, GenerationConfig, PlanModel, PlanUnknown, Requirement, RequirementSource, SpecCall, SpecField, SpecScreen } from './types.js'
+import type { ApiContract, CompileInput, DesignMapping, DesignMappingNode, DesignToken, GenerationConfig, PlanModel, PlanUnknown, ProjectSpec, Requirement, RequirementSource, SpecCall, SpecField, SpecScreen } from './types.js'
 
 export function compilePlanModel(input: CompileInput, status: GenerationConfig['status'] = 'draft'): PlanModel {
   const spec = compileProjectSpec(input)
   const plan = input.project.plan ?? { framework: null, assumptions: [], extraCriteria: [], links: [] }
   const mapping = designMapping(input, spec)
   const tokens = designTokens(mapping.nodes)
+  const declarations = tokenDeclarations(input, spec, tokens)
   const apis = { schemaVersion: 1 as const, operations: spec.operations.map((operation) => apiContract(input, operation.id, operation)) }
   const components = componentRegistry(input, spec)
   const unknowns = [
@@ -22,7 +25,7 @@ export function compilePlanModel(input: CompileInput, status: GenerationConfig['
     ...screenRequirements(input, spec),
     ...documentRequirements(input),
     ...adapterRequirements(plan.framework),
-    ...tokenRequirements(tokens),
+    ...tokenRequirements(declarations, tokens),
     ...componentRequirements(components.components)
   ], plan.extraCriteria).sort((left, right) => left.id.localeCompare(right.id))
   const graph = compileTaskGraph(spec, {
@@ -105,18 +108,51 @@ function mappingNode(node: DesignNode): DesignMappingNode {
   if (node.cornerRadius != null) mapped.cornerRadius = node.cornerRadius
   if (node.opacity != null) mapped.opacity = node.opacity
   if (node.imageRef) mapped.imageRef = node.imageRef
+  const layout = node.inspect?.layout
+  if (layout) {
+    mapped.layout = {
+      direction: layout.direction,
+      gap: layout.gap,
+      paddingTop: layout.paddingTop,
+      paddingRight: layout.paddingRight,
+      paddingBottom: layout.paddingBottom,
+      paddingLeft: layout.paddingLeft
+    }
+  }
+  if (node.inspect?.fontFamily) mapped.fontFamily = node.inspect.fontFamily
+  if (node.inspect?.lineHeight != null) mapped.lineHeight = node.inspect.lineHeight
+  if (node.inspect?.letterSpacing != null) mapped.letterSpacing = node.inspect.letterSpacing
+  if (node.inspect?.componentName) mapped.componentName = node.inspect.componentName
   return mapped
 }
 
 function designTokens(nodes: DesignMappingNode[]): DesignToken[] {
   const tokens: DesignToken[] = []
+  const seen = new Set<string>()
+  const add = (nodeId: string, property: DesignToken['property'], value: string) => {
+    const key = `${property} ${value}`
+    if (seen.has(key)) return
+    seen.add(key)
+    tokens.push({ nodeId, property, value })
+  }
   for (const node of nodes) {
-    if (node.fill) tokens.push({ nodeId: node.nodeId, property: 'fill', value: node.fill })
-    if (node.fontSize != null) tokens.push({ nodeId: node.nodeId, property: 'fontSize', value: String(node.fontSize) })
-    if (node.fontWeight != null) tokens.push({ nodeId: node.nodeId, property: 'fontWeight', value: String(node.fontWeight) })
-    if (node.cornerRadius != null) tokens.push({ nodeId: node.nodeId, property: 'cornerRadius', value: String(node.cornerRadius) })
+    if (node.fill) add(node.nodeId, 'fill', node.fill)
+    if (node.fontSize != null) add(node.nodeId, 'fontSize', String(node.fontSize))
+    if (node.fontWeight != null) add(node.nodeId, 'fontWeight', String(node.fontWeight))
+    if (node.cornerRadius != null) add(node.nodeId, 'cornerRadius', String(node.cornerRadius))
   }
   return tokens
+}
+
+function tokenDeclarations(input: CompileInput, spec: ProjectSpec, tokens: DesignToken[]): string[] {
+  const contracts = []
+  for (const screen of spec.screens) {
+    for (const frame of screen.frames) {
+      const contract = compileDesignContract(input.design?.nodes, frame.nodeId, screen.id, input.design?.styles ?? [])
+      if (contract) contracts.push(contract)
+    }
+  }
+  return [...new Set([...declarationsFromContracts(contracts), ...declarationsFromTokens(tokens)])]
 }
 
 function apiContract(input: CompileInput, id: string, operation: { name: string; method: string; path: string; parameters: { name: string; in: string; required: boolean }[]; requestFields: string[]; successStatuses: string[]; errorStatuses: string[] }): ApiContract {
@@ -307,14 +343,14 @@ function requirement(id: string, title: string, criterion: string, source: Requi
   return { id, title, description: title, sources: [source], acceptanceCriteria: criteria, screenId: null }
 }
 
-function tokenRequirements(tokens: DesignToken[]): Requirement[] {
-  if (tokens.length === 0) return []
+function tokenRequirements(declarations: string[], tokens: DesignToken[]): Requirement[] {
+  if (declarations.length === 0) return []
   return [{
     id: 'REQ-design-tokens',
     title: 'Design tokens',
-    description: 'Colors and type recorded on the referenced layers.',
+    description: 'Colors, type, space, radius, and shadow from the design contract.',
     sources: [...new Set(tokens.map((token) => token.nodeId))].map((id) => ({ type: 'figma_node' as const, id })),
-    acceptanceCriteria: tokens.map((token) => `${token.property} ${token.value} on ${token.nodeId}`),
+    acceptanceCriteria: declarations,
     screenId: null
   }]
 }

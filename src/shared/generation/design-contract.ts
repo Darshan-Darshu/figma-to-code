@@ -1,0 +1,249 @@
+import type { DesignNode, FileStyle } from '../design.js'
+
+export interface ContractBox {
+  nodeId: string
+  name: string
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface ContractType {
+  fontFamily: string | null
+  fontSize: number | null
+  fontWeight: number | null
+  lineHeight: number | null
+  letterSpacing: number | null
+}
+
+export interface ContractLayout {
+  direction: 'horizontal' | 'vertical'
+  gap: number
+  paddingTop: number
+  paddingRight: number
+  paddingBottom: number
+  paddingLeft: number
+  primaryAlign: string
+  counterAlign: string
+}
+
+export interface ContractNode {
+  nodeId: string
+  name: string
+  className: string
+  kind: 'frame' | 'section' | 'text' | 'component' | 'image'
+  box: ContractBox
+  fill: string | null
+  typeStyle: ContractType | null
+  layout: ContractLayout | null
+  componentName: string | null
+  variants: { name: string; value: string }[]
+  asset: { kind: 'image' | 'svg'; width: number; height: number } | null
+  positioned: boolean
+  radius: number | null
+  shadows: string[]
+}
+
+export interface DesignContract {
+  screenId: string
+  frame: { nodeId: string; width: number; height: number; fill: string | null }
+  tokens: {
+    colors: string[]
+    type: ContractType[]
+    space: number[]
+    radii: number[]
+    shadows: string[]
+  }
+  nodes: ContractNode[]
+  sections: ContractNode[]
+}
+
+export function compileDesignContract(
+  nodes: Record<string, DesignNode> | undefined,
+  rootId: string,
+  screenId: string,
+  styles: FileStyle[] = []
+): DesignContract | null {
+  const root = rootId ? nodes?.[rootId] : undefined
+  const bounds = root?.bounds
+  if (!nodes || !root || !bounds || bounds.width <= 0 || bounds.height <= 0) return null
+  const collected: ContractNode[] = []
+  const walk = (id: string, inFlow: boolean) => {
+    const node = nodes[id]
+    if (!node || node.visible === false || !node.bounds) return
+    collected.push(toNode(node, bounds, id !== rootId && !inFlow))
+    const childrenInFlow = Boolean(node.inspect?.layout)
+    for (const child of node.childIds ?? []) walk(child, childrenInFlow)
+  }
+  walk(rootId, true)
+  const childIds = new Set(root.childIds ?? [])
+  const sections = collected.filter((node) => childIds.has(node.nodeId))
+  return {
+    screenId,
+    frame: { nodeId: root.id, width: bounds.width, height: bounds.height, fill: root.fill },
+    tokens: tokensFrom(collected, styles),
+    nodes: collected,
+    sections
+  }
+}
+
+export function contractPrompt(contract: DesignContract, focusClass = ''): string {
+  const focus = focusClass ? contract.sections.filter((section) => section.className === focusClass) : contract.sections
+  const listed = focus.length > 0 ? focus : contract.sections
+  const lines = [
+    `Frame ${contract.frame.width}x${contract.frame.height}${contract.frame.fill ? ` fill ${contract.frame.fill}` : ''}.`,
+    `Colors: ${contract.tokens.colors.join(', ') || 'none'}.`,
+    `Type sizes: ${contract.tokens.type.map((style) => style.fontSize).filter((size) => size != null).join(', ') || 'none'}.`,
+    `Space: ${contract.tokens.space.join(', ') || 'none'}.`,
+    `Radii: ${contract.tokens.radii.join(', ') || 'none'}.`,
+    `Shadows: ${contract.tokens.shadows.join(', ') || 'none'}.`
+  ]
+  if (focusClass && listed.length > 0) lines.push('Implement this section before the later ones.')
+  else if (contract.sections.length > 1) lines.push('Implement the first section, then the next.')
+  for (const node of listed) lines.push(nodeLine(node))
+  lines.push('Use the custom properties in src/lib/tokens/tokens.css for color, type, space, radius, and shadow.')
+  lines.push('Use flex when the node has auto-layout. Position a node only when the contract says it is positioned.')
+  lines.push('Put data-node on each contract node, using its node id.')
+  return lines.join('\n')
+}
+
+export function sectionClassOf(taskId: string): string {
+  const marker = '-section-region-'
+  const index = taskId.lastIndexOf(marker)
+  if (index < 0) return ''
+  return `region-${taskId.slice(index + marker.length)}`
+}
+
+function toNode(node: DesignNode, frame: { x: number; y: number }, positioned: boolean): ContractNode {
+  const layout = node.inspect?.layout
+  const typeStyle = typeOf(node)
+  return {
+    nodeId: node.id,
+    name: node.name,
+    className: className(node.name),
+    kind: kindOf(node),
+    box: {
+      nodeId: node.id,
+      name: node.name,
+      x: (node.bounds?.x ?? frame.x) - frame.x,
+      y: (node.bounds?.y ?? frame.y) - frame.y,
+      width: node.bounds?.width ?? 0,
+      height: node.bounds?.height ?? 0
+    },
+    fill: node.fill,
+    typeStyle,
+    layout: layout
+      ? {
+        direction: layout.direction,
+        gap: layout.gap,
+        paddingTop: layout.paddingTop,
+        paddingRight: layout.paddingRight,
+        paddingBottom: layout.paddingBottom,
+        paddingLeft: layout.paddingLeft,
+        primaryAlign: layout.primaryAlign,
+        counterAlign: layout.counterAlign
+      }
+      : null,
+    componentName: node.inspect?.componentName ?? null,
+    variants: node.inspect?.variants ?? [],
+    asset: assetOf(node),
+    positioned,
+    radius: node.cornerRadius,
+    shadows: (node.inspect?.effects ?? []).flatMap((effect) => effect.type === 'shadow' ? [`${effect.offsetX} ${effect.offsetY} ${effect.blur} ${effect.spread}`] : [])
+  }
+}
+
+function kindOf(node: DesignNode): ContractNode['kind'] {
+  if (node.imageRef || node.type === 'IMAGE' || node.svgUrl) return 'image'
+  if (node.inspect?.componentName || node.type === 'INSTANCE') return 'component'
+  if (node.text) return 'text'
+  if ((node.childIds ?? []).length > 0) return 'frame'
+  return 'section'
+}
+
+function typeOf(node: DesignNode): ContractType | null {
+  const inspect = node.inspect
+  if (node.fontSize == null && node.fontWeight == null && !inspect?.fontFamily && inspect?.lineHeight == null && inspect?.letterSpacing == null) return null
+  return {
+    fontFamily: inspect?.fontFamily ?? null,
+    fontSize: node.fontSize,
+    fontWeight: node.fontWeight,
+    lineHeight: inspect?.lineHeight ?? null,
+    letterSpacing: inspect?.letterSpacing ?? null
+  }
+}
+
+function assetOf(node: DesignNode): ContractNode['asset'] {
+  if (!node.bounds) return null
+  if (node.svgUrl) return { kind: 'svg', width: node.bounds.width, height: node.bounds.height }
+  if (node.imageRef || node.type === 'IMAGE') return { kind: 'image', width: node.bounds.width, height: node.bounds.height }
+  return null
+}
+
+function tokensFrom(nodes: ContractNode[], styles: FileStyle[]): DesignContract['tokens'] {
+  const colors = new Set<string>()
+  const type = new Map<string, ContractType>()
+  const space = new Set<number>()
+  const radii = new Set<number>()
+  const shadows = new Set<string>()
+  for (const node of nodes) {
+    if (node.fill) colors.add(node.fill.toLowerCase())
+    if (node.typeStyle) type.set(typeKey(node.typeStyle), node.typeStyle)
+    if (node.layout) {
+      for (const value of [node.layout.gap, node.layout.paddingTop, node.layout.paddingRight, node.layout.paddingBottom, node.layout.paddingLeft]) {
+        if (value > 0) space.add(value)
+      }
+    }
+    if (node.radius != null && node.radius > 0) radii.add(node.radius)
+    for (const shadow of node.shadows) shadows.add(shadow)
+  }
+  for (const style of styles) {
+    if (style.kind === 'color') {
+      for (const paint of style.paints) {
+        if (paint.type === 'solid') colors.add(paint.color.toLowerCase())
+      }
+    }
+    if (style.kind === 'text') {
+      const face: ContractType = {
+        fontFamily: style.fontFamily,
+        fontSize: style.fontSize,
+        fontWeight: style.fontWeight,
+        lineHeight: style.lineHeight,
+        letterSpacing: style.letterSpacing
+      }
+      type.set(typeKey(face), face)
+    }
+    if (style.kind === 'effect') {
+      for (const effect of style.effects) {
+        if (effect.type === 'shadow') shadows.add(`${effect.offsetX} ${effect.offsetY} ${effect.blur} ${effect.spread}`)
+      }
+    }
+  }
+  return {
+    colors: [...colors].sort(),
+    type: [...type.values()],
+    space: [...space].sort((left, right) => left - right),
+    radii: [...radii].sort((left, right) => left - right),
+    shadows: [...shadows].sort()
+  }
+}
+
+function typeKey(style: ContractType): string {
+  return [style.fontFamily ?? '', style.fontSize ?? '', style.fontWeight ?? '', style.lineHeight ?? '', style.letterSpacing ?? ''].join('|')
+}
+
+function className(name: string): string {
+  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'region'
+  return `region-${base}`
+}
+
+function nodeLine(node: ContractNode): string {
+  const layout = node.layout
+    ? ` layout ${node.layout.direction} gap ${node.layout.gap} padding ${node.layout.paddingTop} ${node.layout.paddingRight} ${node.layout.paddingBottom} ${node.layout.paddingLeft}`
+    : ''
+  const placed = node.positioned ? ' positioned' : ''
+  const type = node.typeStyle?.fontSize != null ? ` type ${node.typeStyle.fontSize}` : ''
+  const fill = node.fill ? ` fill ${node.fill}` : ''
+  return `${node.className} ${node.kind} "${node.name}" data-node="${node.nodeId}" ${node.box.width}x${node.box.height} at ${node.box.x},${node.box.y}${fill}${type}${layout}${placed}.`
+}

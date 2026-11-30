@@ -28,6 +28,8 @@ describe('compileTaskGraph', () => {
       'login-submit',
       'error-frame',
       'success-navigation',
+      'login-section-region-password',
+      'login-section-region-login',
       'login-screen',
       'login-checks',
       'dashboard-screen',

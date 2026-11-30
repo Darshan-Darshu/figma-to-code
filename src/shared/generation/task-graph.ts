@@ -25,14 +25,16 @@ export function compileTaskGraph(spec: ProjectSpec, options: TaskGraphOptions = 
     )
   }
   const anchor = tasks[tasks.length - 1]?.id ?? ''
-  if (useAdapter && (options.tokens?.length ?? 0) > 0) {
+  const hasTokens = (options.tokens?.length ?? 0) > 0 || (requirements ?? []).some((item) => item.id === 'REQ-design-tokens' && item.acceptanceCriteria.length > 0)
+  let previous = anchor
+  if (useAdapter && hasTokens) {
     tasks.push(task('design-tokens', 'Implement design tokens', 'ui', 'foundation', anchor ? [anchor] : [], {
       files: [REACT_TOKEN_FILE],
       checks: ['design-tokens'],
       ...cite(requirements, ['REQ-design-tokens'])
     }))
+    previous = 'design-tokens'
   }
-  let previous = anchor
   for (const screen of spec.screens) {
     const pieces = screenTasks(screen, previous, useAdapter, requirements, links)
     tasks.push(...pieces)
@@ -128,6 +130,17 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
       ...cited
     }))
     previous = ids.navigate
+  }
+  for (const region of screen.regions ?? []) {
+    if (region.kind !== 'section' && region.kind !== 'cards' && region.kind !== 'chart') continue
+    const id = `${slugOf(screen.name)}-section-${region.className}`
+    pieces.push(task(id, `${screen.name} ${region.name}`, 'ui', 'screen', depend(), {
+      screenId: screen.id,
+      files: useAdapter ? [sectionComponentFile(screen.name, region.className)] : [],
+      checks: [id],
+      ...cited
+    }))
+    previous = id
   }
   pieces.push(task(ids.screen, `${screen.name} screen`, 'ui', 'screen', depend(), {
     screenId: screen.id,
@@ -254,6 +267,10 @@ export function pascalName(value: string): string {
 
 export function screenComponentFile(name: string): string {
   return `src/components/screens/${pascalName(name)}Screen.tsx`
+}
+
+export function sectionComponentFile(screenName: string, className: string): string {
+  return `src/components/screens/${pascalName(screenName)}${pascalName(className)}.tsx`
 }
 
 export function screenStyleFile(name: string): string {

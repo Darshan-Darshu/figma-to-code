@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { IntentInput, VisionInput } from '../../shared/agent.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { chooseVisionModel, completeGenerationTurn, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
+import { chooseVisionModel, completeAgentTurn, completeGenerationTurn, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAgentToolCalls, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
 
 const brief =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -308,6 +308,28 @@ describe('completeGenerationTurn', () => {
       open = false
       clearTimeout(stop)
     }
+  })
+})
+
+describe('completeAgentTurn', () => {
+  it('sends native tools to glm-4.7-flash and reads tool_calls', async () => {
+    let request: { model?: string; format?: string; options?: { num_ctx?: number }; tools?: { function: { name: string } }[] } = {}
+    const turn = await completeAgentTurn(
+      [{ role: 'user', content: 'Implement the login screen.' }],
+      [{ type: 'function', function: { name: 'read_file', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Path.' } }, required: ['path'] } } }],
+      async (_url, init) => {
+        request = JSON.parse(String(init?.body))
+        return jsonResponse({ message: { content: 'Looking.', tool_calls: [{ function: { name: 'read_file', arguments: { path: 'src/App.tsx' } } }] } })
+      }
+    )
+    assert.equal(request.model, 'glm-4.7-flash')
+    assert.equal(request.options?.num_ctx, 32768)
+    assert.equal(request.format, undefined)
+    assert.equal(request.tools?.[0]?.function.name, 'read_file')
+    assert.equal(turn.content, 'Looking.')
+    assert.equal(turn.toolCalls[0]?.name, 'read_file')
+    assert.equal(turn.toolCalls[0]?.arguments.path, 'src/App.tsx')
+    assert.equal(parseAgentToolCalls({ tool_calls: [{ function: { name: 'read_file', arguments: '{"path":"src/main.ts"}' } }] })[0]?.arguments.path, 'src/main.ts')
   })
 })
 

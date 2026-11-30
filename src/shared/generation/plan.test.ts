@@ -14,6 +14,8 @@ const LOGIN_IDS = [
   'login-submit',
   'error-frame',
   'success-navigation',
+  'login-section-region-password',
+  'login-section-region-login',
   'login-screen',
   'login-checks',
   'dashboard-screen',
@@ -28,6 +30,11 @@ describe('compiled plan', () => {
     assert.equal(bundle.validation.ok, true, bundle.validation.message)
     assert.deepEqual(bundle.graph.tasks.map((task) => task.id).filter((id) => id !== 'design-tokens'), LOGIN_IDS)
     assert.equal(bundle.graph.tasks.some((task) => task.id === 'design-tokens'), true)
+    const tokens = bundle.graph.tasks.find((task) => task.id === 'design-tokens')
+    assert.match(tokens?.acceptanceCriteria.join('\n') ?? '', /--color-ffffff: #ffffff;/)
+    assert.match(tokens?.acceptanceCriteria.join('\n') ?? '', /--font-size-16: 16px;/)
+    assert.equal(tokens?.acceptanceCriteria.some((criterion) => criterion.includes(' on ')), false)
+    assert.deepEqual(bundle.graph.tasks.find((task) => task.id === 'login-form')?.dependsOn, ['design-tokens'])
     const login = bundle.model.requirements.find((item) => item.acceptanceCriteria.some((criterion) => criterion.includes('/api/auth/login')))
     assert.ok(login)
     const criteria = login.acceptanceCriteria.join('\n')

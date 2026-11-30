@@ -111,6 +111,8 @@ describe('runGenerationTask', () => {
       ]],
       ['error-frame', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginError.tsx', contents: errorSource } } }]],
       ['success-navigation', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginScreen.tsx', contents: screenSource } } }]],
+      ['login-section-region-password', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginRegionPassword.tsx', contents: 'export function Password(){ return <section className="region-password" /> }' } } }]],
+      ['login-section-region-login', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginRegionLogin.tsx', contents: 'export function LoginButton(){ return <section className="region-login" /> }' } } }]],
       ['login-screen', [{ tool: { name: 'edit_file', input: { path: 'src/components/screens/LoginScreen.tsx', contents: layoutSource } } }]],
       ['login-checks', [{ message: 'done' }]]
     ]

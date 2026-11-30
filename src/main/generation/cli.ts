@@ -4,10 +4,13 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import readline from 'node:readline'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { completeGenerationTurn, completeJson, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
+import { completeAgentTurn, completeGenerationTurn, completeJson, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
+import { agentStateText, readAgentState, runAgentHarness, type AgentIO } from '../../shared/generation/agent-harness.js'
 import { parseInbound, type ToolResult } from '../../shared/generation/protocol.js'
+import { compileDesignContract } from '../../shared/generation/design-contract.js'
 import { frameSubtreeText } from '../../shared/generation/model.js'
-import { readRunState, runGenerationSession, stateText, type GenerationRunState, type SessionIO } from '../../shared/generation/run.js'
+import { pixelDifference } from '../../shared/generation/pixels.js'
+import { readRunState, stateText, type GenerationRunState, type SessionIO } from '../../shared/generation/run.js'
 import { runGenerationTask, type AgentWorkspace } from '../../shared/generation/agent-loop.js'
 import { contextDocuments } from '../../shared/generation/plan-draft.js'
 import { runScaffold } from '../../shared/generation/scaffold.js'
@@ -27,7 +30,7 @@ interface CliDeps {
   run?: RunCommand
   complete?: CompleteTurn
   completePlan?: CompleteJson
-  sessionIo?: SessionIO
+  sessionIo?: SessionIO & AgentIO
 }
 
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
@@ -513,25 +516,22 @@ async function runSessionCommand(
     process.stderr.write(`${gate.message}\n`)
     return 1
   }
-  const contexts: Record<string, TaskContext | undefined> = {}
-  for (const task of stored.graph.tasks) contexts[task.id] = await readContext(blueprint, task.id)
   const io = deps.sessionIo ?? stdioSession(deps.complete ?? completeGenerationTurn, blueprint, target, stored.spec)
-  const result = await runGenerationSession({
+  const result = await runAgentHarness({
     spec: stored.spec,
     config: stored.config,
     graph: stored.graph,
-    state: await readRunFile(target),
-    contexts,
+    state: await readAgentFile(target),
     io,
     persist: async (next) => {
-      await writeFile(path.join(target, 'generation-state.json'), stateText(next))
+      await writeFile(path.join(target, 'generation-state.json'), agentStateText(next))
     }
   })
   process.stderr.write(`${result.message}\n`)
   return result.code
 }
 
-function stdioSession(complete: CompleteTurn, blueprint: string, target: string, spec: ProjectSpec): SessionIO {
+function stdioSession(complete: CompleteTurn, blueprint: string, target: string, spec: ProjectSpec): SessionIO & AgentIO {
   const pending = new Map<string, (result: ToolResult) => void>()
   let seq = 0
   let cancelled = false
@@ -559,7 +559,7 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
     const message = parseInbound(line)
     if (!message) return
     if (message.type === 'result') {
-      pending.get(message.id)?.({ ok: message.ok, text: message.text })
+      pending.get(message.id)?.({ ok: message.ok, text: message.text, ...(message.code ? { code: message.code } : {}) })
       pending.delete(message.id)
     } else if (message.type === 'cancel') {
       cancelled = true
@@ -588,6 +588,14 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
         if (activeModel === controller) activeModel = null
       })
     },
+    completeAgent(messages, tools) {
+      if (cancelled) return Promise.resolve({ content: '', toolCalls: [], message: 'Stopped.', failed: true })
+      const controller = new AbortController()
+      activeModel = controller
+      return completeAgentTurn(messages, tools, fetch, { signal: controller.signal }).finally(() => {
+        if (activeModel === controller) activeModel = null
+      })
+    },
     async judge(screenshot, reference, regions) {
       try {
         return await judgeScreenshot({ screenshot: await readFile(path.resolve(target, screenshot)), reference: await readFile(reference), regions })
@@ -611,6 +619,19 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
         return 'The frame image could not be described.'
       }
     },
+    designContract(screenId) {
+      const screen = spec.screens.find((item) => item.id === screenId)
+      const root = screen?.frames.find((frame) => frame.role === 'default') ?? screen?.frames[0]
+      if (!screen || !root) return null
+      return compileDesignContract(nodes() ?? undefined, root.nodeId, screenId)
+    },
+    async pixels(screenshot, reference) {
+      try {
+        return pixelDifference(await readFile(path.resolve(target, screenshot)), await readFile(reference))
+      } catch {
+        return null
+      }
+    },
     cancelled: () => cancelled,
     takeAnswer() {
       const value = answer
@@ -623,6 +644,14 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
         waiting = resolve
       })
     }
+  }
+}
+
+async function readAgentFile(target: string) {
+  try {
+    return readAgentState(JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8')))
+  } catch {
+    return readAgentState(null)
   }
 }
 

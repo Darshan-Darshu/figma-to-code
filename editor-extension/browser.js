@@ -69,7 +69,40 @@ async function perform(vscode, folder, input) {
     await page.screenshot({ path: file })
     return { ok: true, text: input.path }
   }
+  if (input.action === 'measure') return measurePage(input)
   return { ok: false, text: 'Rejected browser action.' }
+}
+
+async function measurePage(input) {
+  const width = Number(input.width)
+  const height = Number(input.height)
+  if (width > 0 && height > 0) await page.setViewportSize({ width: Math.round(width), height: Math.round(height) })
+  await page.evaluate(async () => {
+    if (document.fonts?.ready) await document.fonts.ready
+    const style = document.createElement('style')
+    style.setAttribute('data-generation-measure', 'true')
+    style.textContent = '*,*::before,*::after{animation:none !important;transition:none !important;caret-color:transparent !important}'
+    document.head.appendChild(style)
+  }).catch(() => undefined)
+  const text = await page.evaluate(() => JSON.stringify([...document.querySelectorAll('[data-node]')].map((element) => {
+    const rect = element.getBoundingClientRect()
+    const style = getComputedStyle(element)
+    return {
+      nodeId: element.getAttribute('data-node'),
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      fontSize: style.fontSize,
+      color: style.color,
+      paddingTop: style.paddingTop,
+      paddingRight: style.paddingRight,
+      paddingBottom: style.paddingBottom,
+      paddingLeft: style.paddingLeft,
+      gap: style.gap
+    }
+  })))
+  return { ok: true, text, code: 'ok' }
 }
 
 function runTerminal(vscode, cwd, name, command, args, logsDir) {

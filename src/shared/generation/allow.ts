@@ -7,7 +7,7 @@ export const DEV_SERVER: ShellCommand = {
   args: ['run', 'dev', '--', '--host', '127.0.0.1', '--port', '5173', '--strictPort']
 }
 
-export const BROWSER_ACTIONS = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot', 'preview'])
+export const BROWSER_ACTIONS = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot', 'preview', 'measure'])
 
 export function safeRelative(relative: string): boolean {
   if (relative === '.') return true
@@ -15,10 +15,24 @@ export function safeRelative(relative: string): boolean {
   return true
 }
 
+const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design'])
+
 export function reviewEdit(relative: string, allow: readonly string[]): string | null {
   if (!safeRelative(relative) || relative === '.') return `Rejected ${relative}.`
   if (!allow.includes(relative)) return `Rejected ${relative}.`
   return null
+}
+
+export function reviewAgentPath(relative: string): string | null {
+  if (!safeRelative(relative) || relative === '.') return `Rejected ${relative}.`
+  if (relative === '.figma-blueprint.json') return `Rejected ${relative}.`
+  if (relative.split(/[\\/]/).some((part) => AGENT_BLOCKED.has(part))) return `Rejected ${relative}.`
+  return null
+}
+
+export function reviewAgentList(relative: string): string | null {
+  if (relative === '.' || relative === '') return null
+  return reviewAgentPath(relative)
 }
 
 export function reviewRead(relative: string): string | null {
@@ -46,11 +60,25 @@ export function missingPackages(text: string): string[] {
 }
 
 export function reviewShell(role: 'model' | 'session', command: string, args: readonly string[], config: GenerationConfig): string | null {
+  if (destructiveCommand(command, args)) return 'Rejected command.'
   const line = [command, ...args].join(' ')
-  if (role === 'model') return line === commandText(config.verify) ? null : 'Only the project check command can run.'
+  if (role === 'model') return modelCommand(line, command, args, config)
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
   const allowed = sessionCommands(config)
   return allowed.includes(line) ? null : 'Rejected command.'
+}
+
+function modelCommand(line: string, command: string, args: readonly string[], config: GenerationConfig): string | null {
+  if (line === commandText(config.verify) || line === 'npm test' || line === 'npm run test') return null
+  if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
+  return 'Only the project check command can run.'
+}
+
+function destructiveCommand(command: string, args: readonly string[]): boolean {
+  if (command === 'rm' || command === 'sudo') return true
+  if (command === 'git' && args[0] === 'reset' && args.includes('--hard')) return true
+  if (command === 'git' && args[0] === 'push' && (args.includes('--force') || args.includes('-f') || args.includes('--force-with-lease'))) return true
+  return false
 }
 
 export function sessionCommands(config: GenerationConfig): string[] {

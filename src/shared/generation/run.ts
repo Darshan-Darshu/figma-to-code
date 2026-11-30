@@ -3,12 +3,18 @@ import { summarizeCodebase } from './codebase.js'
 import { generationAllowed } from './config.js'
 import { evaluateChecks } from './checks.js'
 import { browserScript, firstProblemText, lineChange, screenshotPath } from './gates.js'
+import { contractPrompt, sectionClassOf, type DesignContract } from './design-contract.js'
+import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
 import { patchContents } from './patch.js'
+import { renderPrompt } from './prompt-budget.js'
 import { missingMemberImport, repairAppRoutes, repairKnownIssues, repairMissingControl } from './repair.js'
+import { knownUiSources } from './known-ui.js'
 import { knownRequestSource } from './request-client.js'
+import { stylesheetForCriteria } from './token-css.js'
 import { regionBrief, regionNames } from './regions.js'
+import { classifyToolResult, rememberRejection } from './tool-result.js'
 import { pascalName, screenComponentFile, screenStyleFile } from './task-graph.js'
-import type { GenerationEvent, ToolResult } from './protocol.js'
+import type { GenerationEvent, ToolCode, ToolResult } from './protocol.js'
 import type { CheckResult, CompleteTurn, GenerationConfig, GenerationTask, ModelTurn, ProjectSpec, SpecScreen, TaskContext, TaskGraph } from './types.js'
 
 export const WRITE_TURN_LIMIT = 8
@@ -28,6 +34,15 @@ export interface StallState {
   attempts: number
 }
 
+export type UnitState = 'pending' | 'implementing' | 'gate_failed' | 'measuring' | 'correcting' | 'passed' | 'stuck' | 'blocked'
+
+export interface UnitRecord {
+  state: UnitState
+  rejections: string[]
+}
+
+const UNIT_STATES = new Set<UnitState>(['pending', 'implementing', 'gate_failed', 'measuring', 'correcting', 'passed', 'stuck', 'blocked'])
+
 export interface GenerationRunState {
   emptyBuild: boolean
   verified: string[]
@@ -37,6 +52,7 @@ export interface GenerationRunState {
   scaffoldSteps: string[]
   blocked: { taskId: string; reason: string } | null
   transcript: { taskId: string; messages: ChatMessage[] } | null
+  units: Record<string, UnitRecord>
 }
 
 export interface SessionIO {
@@ -47,6 +63,8 @@ export interface SessionIO {
   frameImage(screenId: string): string | null
   frameTree(screenId: string): string
   describeFrame(screenId: string): Promise<string>
+  designContract?(screenId: string): DesignContract | null
+  pixels?(screenshotPath: string, referencePath: string): Promise<number | null>
   cancelled(): boolean
   takeAnswer(): string
   waitForAnswer(): Promise<void>
@@ -63,7 +81,7 @@ function reactProjectReady(entries: Set<string>): boolean {
 }
 
 export function emptyRunState(): GenerationRunState {
-  return { emptyBuild: false, verified: [], written: [], missed: [], phase: 'write', scaffoldSteps: [], blocked: null, transcript: null }
+  return { emptyBuild: false, verified: [], written: [], missed: [], phase: 'write', scaffoldSteps: [], blocked: null, transcript: null, units: {} }
 }
 
 export function nextStall(state: StallState, failure: string, edited: boolean): { state: StallState; stuck: boolean } {
@@ -90,7 +108,8 @@ export function readRunState(value: unknown): GenerationRunState {
     phase: record.phase === 'fix' ? 'fix' : 'write',
     scaffoldSteps: strings(record.scaffoldSteps),
     blocked: parsed && typeof parsed.taskId === 'string' && typeof parsed.reason === 'string' ? { taskId: parsed.taskId, reason: parsed.reason } : null,
-    transcript: readTranscript(record.transcript)
+    transcript: readTranscript(record.transcript),
+    units: readUnits(record.units)
   }
 }
 
@@ -303,16 +322,28 @@ async function writeAllTasks(
     }
     if (outcome.status === 'missed') {
       if (!state.missed.includes(task.id)) state.missed.push(task.id)
-      state.blocked = null
+      state.blocked = { taskId: task.id, reason: outcome.message }
+      setUnit(state, task.id, 'blocked')
       io.emit({ kind: 'trace', taskId: task.id, tone: 'note', line: outcome.message })
       io.emit({ kind: 'task', id: task.id, state: 'blocked' })
+      io.emit({ kind: 'status', mode: 'blocked', label: 'Blocked' })
       await save()
-      continue
+      if (state.written.length === 0) return finish(1, outcome.message)
+      state.phase = 'fix'
+      return null
     }
     if (!state.written.includes(task.id)) state.written.push(task.id)
     state.blocked = null
+    setUnit(state, task.id, 'implementing')
     io.emit({ kind: 'task', id: task.id, state: 'written' })
     await save()
+    const owned = await failureOnTask(task, input, io)
+    if (owned) {
+      state.phase = 'fix'
+      setUnit(state, task.id, 'gate_failed')
+      await save()
+      return null
+    }
   }
   state.phase = 'fix'
   state.blocked = null
@@ -329,12 +360,12 @@ async function runWriteTask(
   io.emit({ kind: 'task', id: task.id, state: 'active' })
   io.emit({ kind: 'status', mode: 'running', label: `Writing ${task.title}` })
   if (await writeKnownFile(task, input.spec, input.config, io)) return { status: 'written', message: '' }
-  if (await taskFilesReady(task, input.config, io)) return { status: 'written', message: '' }
+  if (await taskFilesReady(task, input.spec, input.config, io)) return { status: 'written', message: '' }
   const summary = await writeSummary(task, input.config, io)
   const screen = input.spec.screens.find((item) => item.id === task.screenId) ?? null
   let messages: ChatMessage[] = [
     { role: 'system', content: writeSystemPrompt(task, input.spec) },
-    { role: 'user', content: userPrompt(task, input.spec, screen, input.contexts?.[task.id], summary, '') }
+    { role: 'user', content: userPrompt(task, input.spec, screen, input.contexts?.[task.id], summary, '', contractText(screen, task, io)) }
   ]
   for (let turn = 0; turn < WRITE_TURN_LIMIT; turn += 1) {
     if (io.cancelled()) return { status: 'cancelled', message: 'Stopped.' }
@@ -366,11 +397,11 @@ async function runWriteTask(
     }
     if (response.tool) {
       const applied = await applyWriteTool(response.tool, task, input, io, planned)
-      if (applied.edited && (await taskFilesReady(task, input.config, io))) return { status: 'written', message: '' }
+      if (applied.edited && (await taskFilesReady(task, input.spec, input.config, io))) return { status: 'written', message: '' }
       messages = promptWindow(messages, response, applied.text)
       continue
     }
-    if (await taskFilesReady(task, input.config, io)) return { status: 'written', message: '' }
+    if (await taskFilesReady(task, input.spec, input.config, io)) return { status: 'written', message: '' }
     const missing = await missingTaskFiles(task, input.config, io)
     messages = promptWindow(messages, response, `Write the missing files: ${missing.join(', ') || task.files.join(', ')}.`)
   }
@@ -389,12 +420,13 @@ async function fixProject(
   let started = false
   let resumeTask = state.transcript?.taskId ?? ''
   let lastMessages: ChatMessage[] = []
+  let rejections: string[] = []
   for (let cycle = 0; cycle < FIX_CYCLE_LIMIT; cycle += 1) {
     if (io.cancelled()) {
       io.emit({ kind: 'status', mode: 'stopped', label: 'Stopped' })
       return finish(0, 'Stopped.')
     }
-    const failure = await selectFailure(input, io)
+    const failure = await selectFailure(input, io, state)
     if (!failure) return verifyProject(input, state, io, finish)
     if (started) {
       const decision = nextStall(stall, failure.message, acted)
@@ -404,8 +436,14 @@ async function fixProject(
     started = true
     acted = false
     io.emit({ kind: 'status', mode: 'running', label: 'Fixing' })
+    setUnit(state, failure.taskId, 'correcting', rejections)
     io.emit({ kind: 'task', id: failure.taskId, state: 'repairing' })
     io.emit({ kind: 'trace', taskId: failure.taskId, tone: 'check', line: failure.message })
+    const owner = input.graph.tasks.find((item) => item.id === failure.taskId)
+    if (owner && await writeKnownFile(owner, input.spec, input.config, io, failure.message)) {
+      acted = true
+      continue
+    }
     const packageName = missingPackages(failure.message)[0]
     if (packageName) {
       const owner = input.graph.tasks.find((task) => task.id === failure.taskId) ?? input.graph.tasks.find((task) => task.kind !== 'scaffold')
@@ -440,7 +478,7 @@ async function fixProject(
     const screen = screenForFailure(input, failure)
     const messages: ChatMessage[] = [
       { role: 'system', content: fixSystemPrompt(failure.files, failure.visual === true) },
-      { role: 'user', content: fixPrompt(failure, bodies, resume, failure.visual && screen ? regionBrief(screen) : '') }
+      { role: 'user', content: fixPrompt(failure, bodies, resume, failure.visual && screen ? regionBrief(screen) : '', rejections) }
     ]
     lastMessages = messages
     let response = await io.complete(messages)
@@ -473,9 +511,13 @@ async function fixProject(
     }
     const applied = await writeEditedFile(tool, failure.files, failure.taskId, input.config, io, planned)
     acted = applied.edited
-    if (!applied.edited) io.emit({ kind: 'trace', taskId: failure.taskId, tone: 'note', line: applied.text })
+    if (!applied.edited) {
+      rejections = rememberRejection(rejections, `${applied.code}: ${applied.text}`)
+      setUnit(state, failure.taskId, 'correcting', rejections)
+      io.emit({ kind: 'trace', taskId: failure.taskId, tone: 'note', line: applied.text })
+    }
   }
-  const failure = await selectFailure(input, io)
+  const failure = await selectFailure(input, io, state)
   if (!failure) return verifyProject(input, state, io, finish)
   return stuckFix(state, io, failure, lastMessages, finish)
 }
@@ -488,6 +530,7 @@ async function stuckFix(
   finish: Finish
 ): Promise<SessionResult> {
   state.phase = 'fix'
+  setUnit(state, failure.taskId, 'stuck')
   state.blocked = { taskId: failure.taskId, reason: failure.message }
   state.transcript = { taskId: failure.taskId, messages: messages.length > 0 ? messages.map((message) => ({ ...message })) : [{ role: 'user', content: failure.message }] }
   io.emit({ kind: 'trace', taskId: failure.taskId, tone: 'check', line: failure.message })
@@ -506,6 +549,7 @@ async function verifyProject(
     if (task.kind === 'scaffold') continue
     const note = await commitTask(task.files, task.title, input.config, io)
     if (note) io.emit({ kind: 'trace', taskId: task.id, tone: 'note', line: note })
+    setUnit(state, task.id, 'passed')
     if (!state.verified.includes(task.id)) state.verified.push(task.id)
     io.emit({ kind: 'task', id: task.id, state: 'verified' })
   }
@@ -518,7 +562,8 @@ async function verifyProject(
 
 async function selectFailure(
   input: { spec: ProjectSpec; config: GenerationConfig; graph: TaskGraph },
-  io: SessionIO
+  io: SessionIO,
+  state?: GenerationRunState
 ): Promise<SelectedFailure | null> {
   const build = await sessionCall(io, 'shell', { command: input.config.verify.command, args: input.config.verify.args.join('\n'), role: 'session' }, input.config)
   if (!build.ok) {
@@ -532,22 +577,51 @@ async function selectFailure(
     const failed = evaluateChecks(task, input.spec, files, 0).find((check) => !check.passed)
     if (failed) return { taskId: task.id, message: failed.detail, files: [...task.files] }
   }
-  const passed: { task: GenerationTask; screen: SpecScreen }[] = []
+  const passed: { task: GenerationTask; screen: SpecScreen; measured: string }[] = []
   for (const task of input.graph.tasks) {
     if (task.kind !== 'verify') continue
     const browser = await runBrowser(task, input.spec, io, input.config)
     if (!browser.check.passed || !browser.screen) {
       return { taskId: task.id, message: browser.check.detail, files: browserFiles(task, input.spec) }
     }
-    passed.push({ task, screen: browser.screen })
+    passed.push({ task, screen: browser.screen, measured: browser.measured })
   }
   for (const browser of passed) {
-    const visual = await runVisual(browser.screen, io)
+    if (state) setUnit(state, browser.task.id, 'measuring')
+    const visual = await runVisual(browser.screen, io, browser.measured)
     if (!visual.passed) {
       return { taskId: browser.task.id, message: visual.detail, files: visualFiles(browser.task, input.spec), visual: true }
     }
   }
   return null
+}
+
+async function failureOnTask(
+  task: GenerationTask,
+  input: { spec: ProjectSpec; config: GenerationConfig },
+  io: SessionIO
+): Promise<SelectedFailure | null> {
+  if (task.files.length === 0 || task.checks.length === 0) return null
+  const diagnostics = await sessionCall(io, 'diagnostics', { paths: task.files.join('\n') }, input.config)
+  if (diagnostics.ok && diagnostics.text.trim()) {
+    const message = firstProblemText(diagnostics.text) ?? firstPlainLine(diagnostics.text)
+    if (message && ownsFailure(task, message)) return { taskId: task.id, message, files: [...task.files] }
+  }
+  const build = await sessionCall(io, 'shell', { command: input.config.verify.command, args: input.config.verify.args.join('\n'), role: 'session' }, input.config)
+  if (!build.ok) {
+    const message = firstProblemText(build.text) ?? (firstPlainLine(build.text) || 'The project check failed.')
+    if (ownsFailure(task, message)) return { taskId: task.id, message, files: [...task.files] }
+  }
+  const files = await readTaskFiles(task, input.config, io)
+  const failed = evaluateChecks(task, input.spec, files, 0).find((check) => !check.passed)
+  if (!failed) return null
+  return { taskId: task.id, message: failed.detail, files: [...task.files] }
+}
+
+function ownsFailure(task: GenerationTask, message: string): boolean {
+  const files = filesInFailure(message)
+  if (files.length === 0) return true
+  return files.some((file) => task.files.includes(file))
 }
 
 async function repairOneFile(
@@ -640,16 +714,43 @@ function resolveRelative(fromFile: string, specifier: string): string | null {
   return resolved && safeRelative(resolved) ? resolved : null
 }
 
-async function writeKnownFile(task: GenerationTask, spec: ProjectSpec, config: GenerationConfig, io: SessionIO): Promise<boolean> {
-  const known = knownRequestSource(task, spec)
-  if (!known) return false
-  const before = await sessionCall(io, 'read_file', { path: known.path }, config)
-  const current = before.ok ? before.text : ''
-  const wrote = await sessionCall(io, 'edit_file', { path: known.path, contents: known.contents, allow: known.path }, config, [known.path])
-  if (!wrote.ok) return false
-  const diff = lineChange(current, known.contents)
-  io.emit({ kind: 'trace', taskId: task.id, tone: 'edit', line: known.path, path: known.path, added: diff.added, removed: diff.removed })
-  io.emit({ kind: 'trace', taskId: task.id, tone: 'note', line: `Wrote ${known.path} with ${known.label}.` })
+async function writeKnownFile(task: GenerationTask, spec: ProjectSpec, config: GenerationConfig, io: SessionIO, failureMessage = ''): Promise<boolean> {
+  const sources = knownSources(task, spec)
+  const ui = sources.length === 0 && specMiss(failureMessage) ? knownUiSources(task, spec) : []
+  if (ui.length > 0 && !(await filesAreBlank(ui, config, io))) return false
+  const chosen = sources.length > 0 ? sources : ui
+  if (chosen.length === 0) return false
+  for (const known of chosen) {
+    const before = await sessionCall(io, 'read_file', { path: known.path }, config)
+    const current = before.ok ? before.text : ''
+    const wrote = await sessionCall(io, 'edit_file', { path: known.path, contents: known.contents, allow: known.path }, config, [known.path])
+    if (!wrote.ok) return false
+    const diff = lineChange(current, known.contents)
+    io.emit({ kind: 'trace', taskId: task.id, tone: 'edit', line: known.path, path: known.path, added: diff.added, removed: diff.removed })
+    io.emit({ kind: 'trace', taskId: task.id, tone: 'note', line: `Wrote ${known.path} with ${known.label}.` })
+  }
+  return true
+}
+
+function knownSources(task: GenerationTask, spec: ProjectSpec): { path: string; contents: string; label: string }[] {
+  const request = knownRequestSource(task, spec)
+  if (request) return [request]
+  const token = knownTokenFile(task)
+  if (token) return [token]
+  const section = knownSectionFile(task)
+  if (section) return [section]
+  return []
+}
+
+function specMiss(message: string): boolean {
+  return message.includes(' is missing') || message.includes('The component file is empty.') || message.includes('The screen has no fields.') || message.includes('The screen CSS file is not imported.') || message.includes('The screen has empty styles.')
+}
+
+async function filesAreBlank(sources: { path: string }[], config: GenerationConfig, io: SessionIO): Promise<boolean> {
+  for (const source of sources) {
+    const read = await sessionCall(io, 'read_file', { path: source.path }, config)
+    if (read.ok && read.text.trim()) return false
+  }
   return true
 }
 
@@ -666,6 +767,7 @@ async function applyWriteTool(
   if (tool.name === 'read_operation') {
     return { text: JSON.stringify(input.spec.operations.find((operation) => operation.id === (tool.input.operationId ?? task.operationIds[0] ?? '')) ?? null), edited: false }
   }
+  if (tool.name === 'read_contract') return { text: contractText(input.spec.screens.find((item) => item.id === (tool.input.screenId || task.screenId)) ?? null, task, io) || 'This screen has no design contract.', edited: false }
   if (tool.name === 'read_file') {
     const file = tool.input.path ?? ''
     const rejection = reviewEdit(file, task.files)
@@ -684,25 +786,28 @@ async function writeEditedFile(
   config: GenerationConfig,
   io: SessionIO,
   planned: ReadonlySet<string>
-): Promise<{ text: string; edited: boolean }> {
+): Promise<{ text: string; edited: boolean; code: ToolCode }> {
   const file = tool.input.path ?? ''
   const rejection = reviewEdit(file, allowed)
-  if (rejection) return { text: rejection, edited: false }
+  if (rejection) return { text: rejection, edited: false, code: 'rejected' }
   const before = await sessionCall(io, 'read_file', { path: file }, config)
   const current = before.ok ? before.text : ''
+  if (tool.name === 'edit_file' && current.trim()) {
+    return { text: 'This file already exists. Patch it with apply_patch.', edited: false, code: 'rejected' }
+  }
   let contents = tool.input.contents ?? ''
   if (tool.name === 'apply_patch') {
     const patched = patchContents(current, tool.input.search ?? '', tool.input.replace ?? '')
-    if (!patched.ok) return { text: patched.text, edited: false }
+    if (!patched.ok) return { text: patched.text, edited: false, code: classifyToolResult({ ok: false, text: patched.text }).code ?? 'failed' }
     contents = patched.contents
   }
   const importProblem = await missingImport(file, contents, io, config, planned)
-  if (importProblem) return { text: importProblem, edited: false }
+  if (importProblem) return { text: importProblem, edited: false, code: 'rejected' }
   const wrote = await sessionCall(io, tool.name, { path: file, contents, search: tool.input.search ?? '', replace: tool.input.replace ?? '', allow: allowed.join('\n') }, config, allowed)
-  if (!wrote.ok) return { text: wrote.text || rejectionMessage(file), edited: false }
+  if (!wrote.ok) return { text: wrote.text || rejectionMessage(file), edited: false, code: wrote.code ?? 'failed' }
   const diff = lineChange(current, contents)
   io.emit({ kind: 'trace', taskId, tone: 'edit', line: file, path: file, added: diff.added, removed: diff.removed })
-  return { text: `Wrote ${file}.`, edited: true }
+  return { text: `Wrote ${file}.`, edited: true, code: 'ok' }
 }
 
 async function writeSummary(task: GenerationTask, config: GenerationConfig, io: SessionIO): Promise<string> {
@@ -716,9 +821,32 @@ async function writeSummary(task: GenerationTask, config: GenerationConfig, io: 
   return [summary, names].filter(Boolean).join('\n') || 'Read the workspace.'
 }
 
-async function taskFilesReady(task: GenerationTask, config: GenerationConfig, io: SessionIO): Promise<boolean> {
+function knownTokenFile(task: GenerationTask): { path: string; contents: string; label: string } | null {
+  if (!task.checks.includes('design-tokens')) return null
+  const contents = stylesheetForCriteria(task.acceptanceCriteria)
+  const path = task.files[0]
+  if (!contents || !path) return null
+  return { path, contents, label: 'design tokens' }
+}
+
+function knownSectionFile(task: GenerationTask): { path: string; contents: string; label: string } | null {
+  const className = sectionClassOf(task.id)
+  const path = task.files.length === 1 ? task.files[0] : ''
+  if (!className || !path.endsWith('.tsx')) return null
+  if (!task.checks.some((id) => id.includes('-section-region-'))) return null
+  return {
+    path,
+    contents: `export function Section() {\n  return <section className="${className}" />\n}\n`,
+    label: className
+  }
+}
+
+async function taskFilesReady(task: GenerationTask, spec: ProjectSpec, config: GenerationConfig, io: SessionIO): Promise<boolean> {
   if (task.files.length === 0) return false
-  return (await missingTaskFiles(task, config, io)).length === 0
+  if ((await missingTaskFiles(task, config, io)).length > 0) return false
+  if (!task.checks.includes('design-tokens')) return true
+  const files = await readTaskFiles(task, config, io)
+  return evaluateChecks(task, spec, files, 0).every((check) => check.passed)
 }
 
 async function missingTaskFiles(task: GenerationTask, config: GenerationConfig, io: SessionIO): Promise<string[]> {
@@ -777,6 +905,7 @@ function fixSystemPrompt(files: string[], visual: boolean): string {
   const shared = [
     'Return one JSON object and nothing else.',
     `Return one edit_file or apply_patch for one of these files: ${files.join(', ') || 'the named file'}.`,
+    'Use apply_patch when the file already has text. Use edit_file only to create a file.',
     'Do not edit any other file.'
   ]
   if (visual) {
@@ -789,21 +918,27 @@ function fixSystemPrompt(files: string[], visual: boolean): string {
   return ['Fix only the reported error.', ...shared].join(' ')
 }
 
-function fixPrompt(failure: SelectedFailure, bodies: string[], resume: boolean, regions = ''): string {
+function fixPrompt(failure: SelectedFailure, bodies: string[], resume: boolean, regions = '', rejections: string[] = []): string {
   const files = failure.files.map((file, index) => `File ${file}:\n${bodies[index] ?? ''}`).join('\n\n')
-  const head = resume ? 'Continue.\n\n' : ''
+  const shown = failure.visual ? firstPlainLine(failure.message) : failure.message
   const brief = regions ? `\n\nRegions:\n${regions}` : ''
   const report = failure.visual
-    ? `The browser screenshot is missing these parts of the Figma frame:\n${failure.message}${brief}\n\nAdd the missing regions in the screen CSS and markup. Keep the data attributes and the API calls.`
-    : `The checks failed:\n${failure.message}\n\nPatch this error. Do not change anything else.`
-  return tail(`${head}${files}\n\n${report}`, OBSERVATION_LIMIT)
+    ? `The measured screen does not match the Figma frame:\n${shown}${brief}\n\nCorrect this issue in the screen CSS and markup. Keep the data attributes and the API calls.`
+    : `The checks failed:\n${shown}\n\nPatch this error. Do not change anything else.`
+  return renderPrompt([
+    { id: 'error', priority: 100, text: report, truncate: 'tail' },
+    { id: 'resume', priority: 95, text: resume ? 'Continue.' : '', truncate: 'drop' },
+    { id: 'rejections', priority: 80, text: rejections.length > 0 ? `Rejected attempts:\n${rejections.join('\n')}` : '', truncate: 'drop' },
+    { id: 'files', priority: 70, text: files, truncate: 'tail' }
+  ], OBSERVATION_LIMIT).text
 }
 
 function writeSystemPrompt(task: GenerationTask, spec: ProjectSpec): string {
   const screen = spec.screens.find((item) => item.id === task.screenId) ?? null
   return [
     'Return one JSON object and nothing else.',
-    'Tools are search_spec, read_frame, read_screen, read_operation, read_file, edit_file, apply_patch, and ask_user.',
+    'Tools are search_spec, read_frame, read_screen, read_operation, read_contract, read_file, edit_file, apply_patch, and ask_user.',
+    'Use apply_patch when the file already has text. Use edit_file only to create a file.',
     'Call read_screen before the first write.',
     'To create a file, return {"path":"the file","contents":"the full file"}.',
     'To change a file, return {"name":"apply_patch","input":{"path":"the file","search":"the exact text","replace":"the new text"}}.',
@@ -863,36 +998,57 @@ async function runBrowser(
   spec: ProjectSpec,
   io: SessionIO,
   config: GenerationConfig
-): Promise<{ check: CheckResult; screen: SpecScreen | null }> {
+): Promise<{ check: CheckResult; screen: SpecScreen | null; measured: string }> {
   const screen = spec.screens.find((item) => item.id === task.screenId) ?? null
-  if (!screen) return { check: { id: 'browser', passed: false, detail: 'The task has no screen.' }, screen: null }
+  if (!screen) return { check: { id: 'browser', passed: false, detail: 'The task has no screen.' }, screen: null, measured: '' }
   const started = await sessionCall(io, 'browser', { action: 'start' }, config)
-  if (!started.ok) return { check: { id: 'browser', passed: false, detail: started.text || 'The dev server did not start.' }, screen }
+  if (!started.ok) return { check: { id: 'browser', passed: false, detail: started.text || 'The dev server did not start.' }, screen, measured: '' }
+  let measured = ''
   for (const step of browserScript(screen)) {
     if (step.action === 'screenshot') {
+      const frame = screen.frames.find((item) => item.role === 'default') ?? screen.frames[0]
+      const boxes = await sessionCall(io, 'browser', {
+        action: 'measure',
+        width: String(frame?.bounds?.width ?? 0),
+        height: String(frame?.bounds?.height ?? 0)
+      }, config)
+      if (boxes.ok) measured = boxes.text
       const shot = await sessionCall(io, 'browser', { action: 'screenshot', path: step.path ?? screenshotPath(screen.id) }, config)
-      if (!shot.ok) return { check: { id: 'browser', passed: false, detail: shot.text || 'The screenshot could not be saved.' }, screen }
+      if (!shot.ok) return { check: { id: 'browser', passed: false, detail: shot.text || 'The screenshot could not be saved.' }, screen, measured }
       continue
     }
     const result = await sessionCall(io, 'browser', browserInput(step), config)
     if (!result.ok) {
       const detail = result.text || 'The browser action failed.'
       const selector = step.selector ? ` Selector ${step.selector}.` : ''
-      return { check: { id: 'browser', passed: false, detail: `${detail}${selector}` }, screen }
+      return { check: { id: 'browser', passed: false, detail: `${detail}${selector}` }, screen, measured }
     }
     if (step.expect && !result.text.includes(step.expect)) {
       const detail = step.action === 'visible'
         ? `The screen marker ${step.selector} was not visible.`
         : `Expected ${step.expect}.`
-      return { check: { id: 'browser', passed: false, detail }, screen }
+      return { check: { id: 'browser', passed: false, detail }, screen, measured }
     }
   }
-  return { check: { id: 'browser', passed: true, detail: 'The browser action matched the spec.' }, screen }
+  return { check: { id: 'browser', passed: true, detail: 'The browser action matched the spec.' }, screen, measured }
 }
 
-async function runVisual(screen: SpecScreen, io: SessionIO): Promise<CheckResult> {
+async function runVisual(screen: SpecScreen, io: SessionIO, measuredText = ''): Promise<CheckResult> {
+  const contract = io.designContract?.(screen.id) ?? null
+  const measured = parseMeasurement(measuredText)
   const reference = io.frameImage(screen.id)
   const shot = screenshotPath(screen.id)
+  if (contract && measured && measured.length > 0) {
+    const issues = compareMeasurement(contract.nodes, measured)
+    const first = issues[0]
+    if (first) return { id: 'screenshot', passed: false, detail: formatIssue(first) }
+    if (!reference) return { id: 'screenshot', passed: false, detail: 'Import the frame image again.' }
+    const diff = io.pixels ? await io.pixels(shot, reference) : null
+    if (diff === 0 || diff === null) return { id: 'screenshot', passed: true, detail: 'The measured layout matches the design contract.' }
+    const judged = await io.judge(shot, reference, regionNames(screen))
+    if (judged.ok && !judged.match && judged.differences[0]) return { id: 'screenshot', passed: false, detail: judged.differences[0] }
+    return { id: 'screenshot', passed: false, detail: 'The screenshot differs from the Figma frame.' }
+  }
   if (!reference) return { id: 'screenshot', passed: false, detail: 'Import the frame image again.' }
   const judged = await io.judge(shot, reference, regionNames(screen))
   if (!judged.ok) return { id: 'screenshot', passed: false, detail: judged.message || 'The screenshot could not be judged.' }
@@ -915,8 +1071,8 @@ async function sessionCall(
   allow: readonly string[] = []
 ): Promise<ToolResult> {
   const rejection = reviewSession(name, values, config, allow)
-  if (rejection) return { ok: false, text: rejection }
-  return io.call(name, values)
+  if (rejection) return classifyToolResult({ ok: false, text: rejection })
+  return classifyToolResult(await io.call(name, values))
 }
 
 function reviewSession(name: string, values: Record<string, string>, config: GenerationConfig, allow: readonly string[]): string | null {
@@ -951,8 +1107,11 @@ export function codingGuidance(screen: SpecScreen | null): string {
   return 'Use fetch in the named file. Do not import a project file that does not exist.'
 }
 
-function userPrompt(task: GenerationTask, spec: ProjectSpec, screen: SpecScreen | null, context: TaskContext | undefined, summary: string, failure: string): string {
+function userPrompt(task: GenerationTask, spec: ProjectSpec, screen: SpecScreen | null, context: TaskContext | undefined, summary: string, failure: string, contract = ''): string {
   const parts = [screen ? `Generate ${task.title} for ${screen.name} ${screen.route ?? ''}.` : `Generate ${task.title}.`, summary]
+  const focus = sectionClassOf(task.id)
+  const region = focus ? screen?.regions?.find((item) => item.className === focus) : undefined
+  if (region) parts.push(`Implement only the ${region.name} section. Put class ${region.className} on its root.`)
   if (screen) parts.push(JSON.stringify({ id: screen.id, route: screen.route, fields: screen.fields, actions: screen.actions, frames: screen.frames, visibleText: screen.visibleText }))
   const layout = layoutBrief(task, spec, screen)
   if (layout) parts.push(layout)
@@ -960,12 +1119,23 @@ function userPrompt(task: GenerationTask, spec: ProjectSpec, screen: SpecScreen 
   if (calls.length > 0) parts.push(`The file must contain ${calls.join(' and ')}. ${codingGuidance(screen)}`)
   if (context) parts.push(JSON.stringify(context))
   if (!screen && !context) parts.push(task.files.join(', '))
+  if (task.checks.includes('design-tokens') && task.acceptanceCriteria.length > 0) {
+    parts.push('Write these custom properties in the token file.')
+    parts.push(task.acceptanceCriteria.join('\n'))
+  }
   if (failure) parts.push(`The previous attempt failed:\n${failure}`)
   if (failure.includes('Cannot find module')) parts.push('Remove the missing import. Keep the fetch call in this file.')
   if (/no exported member|TS2614|TS2305/.test(failure)) parts.push('The import does not match the export. Change the import to the export that exists, or add the missing export in the file named by the error. The checks run again after the edit.')
   if (task.kind === 'verify' && failure) parts.push(screenRepairOrder(task, spec))
   if (spec.screens.length === 0) parts.push('No screen is ready.')
+  if (contract) parts.push(contract)
   return parts.filter(Boolean).join('\n\n')
+}
+
+function contractText(screen: SpecScreen | null, task: GenerationTask, io: SessionIO): string {
+  if (!screen) return ''
+  const contract = io.designContract?.(screen.id)
+  return contract ? contractPrompt(contract, sectionClassOf(task.id)) : ''
 }
 
 function layoutBrief(task: GenerationTask, spec: ProjectSpec, screen: SpecScreen | null): string {
@@ -1106,7 +1276,7 @@ function scaffoldDone(state: GenerationRunState, taskId: string): boolean {
 
 function dependencyDone(state: GenerationRunState, graph: TaskGraph, id: string): boolean {
   if (id === 'empty-build') return state.emptyBuild || state.scaffoldSteps.includes('empty-build')
-  if (state.verified.includes(id) || state.written.includes(id) || state.missed.includes(id) || state.scaffoldSteps.includes(id)) return true
+  if (state.verified.includes(id) || state.written.includes(id) || state.scaffoldSteps.includes(id)) return true
   const task = graph.tasks.find((item) => item.id === id)
   if (!task) return false
   if (task.kind === 'scaffold') return state.emptyBuild
@@ -1123,8 +1293,25 @@ function copyState(state: GenerationRunState): GenerationRunState {
     phase: state.phase === 'fix' ? 'fix' : 'write',
     scaffoldSteps: [...state.scaffoldSteps],
     blocked: state.blocked ? { ...state.blocked } : null,
-    transcript: state.transcript ? { taskId: state.transcript.taskId, messages: state.transcript.messages.map((message) => ({ ...message })) } : null
+    transcript: state.transcript ? { taskId: state.transcript.taskId, messages: state.transcript.messages.map((message) => ({ ...message })) } : null,
+    units: Object.fromEntries(Object.entries(state.units ?? {}).map(([id, unit]) => [id, { state: unit.state, rejections: [...unit.rejections] }]))
   }
+}
+
+function setUnit(state: GenerationRunState, taskId: string, unitState: UnitState, rejections = state.units[taskId]?.rejections ?? []): void {
+  state.units[taskId] = { state: unitState, rejections: [...rejections] }
+}
+
+function readUnits(value: unknown): Record<string, UnitRecord> {
+  if (!value || typeof value !== 'object') return {}
+  const units: Record<string, UnitRecord> = {}
+  for (const [id, item] of Object.entries(value as Record<string, unknown>)) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    if (typeof record.state !== 'string' || !UNIT_STATES.has(record.state as UnitState)) continue
+    units[id] = { state: record.state as UnitState, rejections: strings(record.rejections) }
+  }
+  return units
 }
 
 function readTranscript(value: unknown): GenerationRunState['transcript'] {
