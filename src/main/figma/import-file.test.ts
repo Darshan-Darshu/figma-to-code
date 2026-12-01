@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { describe, it } from 'node:test'
+import type { ImportProgress } from '../../shared/design.ts'
+import { importDesign, loadDesignStructure } from './import-file.ts'
+
+describe('importDesign', () => {
+  it('batches frame requests, reports frame progress, and reuses cached renders', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-import-'))
+    const frames = Array.from({ length: 8 }, (_, index) => ({
+      id: `2:${index}`, name: `Frame ${index}`, type: 'FRAME',
+      absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 }
+    }))
+    const page = { id: '1:1', name: 'Page', type: 'CANVAS', children: frames }
+    const batches: string[][] = []
+    const progress: ImportProgress[] = []
+    let downloading = 0
+    let peakDownloads = 0
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      if (url.hostname === 'cdn.example') {
+        downloading += 1
+        peakDownloads = Math.max(peakDownloads, downloading)
+        return new Response(new ReadableStream({
+          start(controller) {
+            setImmediate(() => {
+              downloading -= 1
+              controller.enqueue(new TextEncoder().encode('image bytes'))
+              controller.close()
+            })
+          }
+        }))
+      }
+      if (url.pathname.includes('/images/')) {
+        const ids = url.searchParams.get('ids')!.split(',')
+        batches.push(ids)
+        return Response.json({ images: Object.fromEntries(ids.map((id) => [id, `https://cdn.example/${id}.png`])) })
+      }
+      if (url.pathname.endsWith('/nodes')) return Response.json({ nodes: { '1:1': { document: page } } })
+      return Response.json({ name: 'Demo', version: '42', document: {
+        id: '0:0', name: 'Document', type: 'DOCUMENT', children: [{ ...page, children: [] }]
+      } })
+    }
+    try {
+      const options = {
+        url: 'https://www.figma.com/design/FileKey/Demo', token: 'token',
+        fileKey: 'FileKey', cacheDir, fetchImpl,
+        onProgress: (event: ImportProgress) => progress.push(event)
+      }
+      const file = await importDesign(options)
+      assert.deepEqual(batches, [['2:0', '2:1', '2:2', '2:3', '2:4', '2:5'], ['2:6', '2:7']])
+      assert.equal(peakDownloads, 4)
+      assert.deepEqual(progress.map((event) => event.completedFrames), [0, 1, 2, 3, 4, 5, 6, 7, 8, 8])
+      assert.equal(progress[0]?.completedPages, 0)
+      assert.equal(progress.at(-1)?.completedPages, 1)
+      assert.equal(progress.at(-1)?.totalFrames, 8)
+      assert.ok(frames.every((frame) => file.nodes[frame.id]?.imageUrl))
+      await importDesign(options)
+      assert.equal(batches.length, 2)
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true })
+    }
+  })
+
+  it('fetches metadata and complete pages in metadata order at the same version', async () => {
+    const pages = [
+      { id: '1:1', name: 'First', type: 'CANVAS' },
+      { id: '1:2', name: 'Second', type: 'CANVAS' }
+    ]
+    const requests: URL[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      requests.push(url)
+      if (!url.pathname.endsWith('/nodes')) {
+        assert.equal(url.searchParams.get('depth'), '1')
+        return Response.json({ name: 'Demo', version: '42', document: {
+          id: '0:0', name: 'Document', type: 'DOCUMENT', children: pages
+        } })
+      }
+      assert.equal(url.searchParams.get('version'), '42')
+      assert.equal(url.searchParams.has('depth'), false)
+      const page = pages.find((item) => item.id === url.searchParams.get('ids'))!
+      return Response.json({ nodes: { [page.id]: {
+        document: { ...page, children: [{ id: `${page.id}:child`, name: 'Nested text', type: 'TEXT', characters: 'Hello' }] }
+      } } })
+    }
+    const file = await importDesign({
+      url: 'https://www.figma.com/design/AbCdEf123456/Demo', token: 'token',
+      fileKey: 'AbCdEf123456', cacheDir: '/tmp/figma-cache', fetchImpl,
+      onProgress: () => undefined
+    })
+    assert.deepEqual(requests.map((url) => url.searchParams.get('ids')), [null, '1:1', '1:2'])
+    assert.deepEqual(file.pages.map((page) => page.id), ['1:1', '1:2'])
+    assert.equal(file.nodes['1:1:child']?.text, 'Hello')
+    assert.equal(file.nodes['1:2:child']?.text, 'Hello')
+    assert.equal(file.version, '42')
+  })
+
+  it('loads at most two page structures concurrently without starting image renders', async () => {
+    const pages = Array.from({ length: 5 }, (_, index) => ({ id: `1:${index}`, name: `Page ${index}`, type: 'CANVAS' }))
+    let active = 0
+    let peak = 0
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      assert.ok(!url.pathname.includes('/images/'))
+      if (!url.pathname.endsWith('/nodes')) return Response.json({ name: 'Demo', version: '42', document: {
+        id: '0:0', name: 'Document', type: 'DOCUMENT', children: pages
+      } })
+      active += 1
+      peak = Math.max(peak, active)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      active -= 1
+      const page = pages.find((item) => item.id === url.searchParams.get('ids'))!
+      return Response.json({ nodes: { [page.id]: { document: page } } })
+    }
+    const file = await loadDesignStructure({
+      url: 'https://www.figma.com/design/FileKey/Demo', token: 'token', fileKey: 'FileKey',
+      cacheDir: '/tmp/figma-cache', fetchImpl, onProgress: () => undefined
+    })
+    assert.equal(peak, 2)
+    assert.deepEqual(file.pages.map((page) => page.id), pages.map((page) => page.id))
+    assert.equal(file.structureComplete, true)
+  })
+
+  it('rejects missing or mismatched pages instead of silently importing partial content', async () => {
+    for (const nodes of [{}, { '1:1': { document: { id: 'wrong', name: 'Wrong', type: 'CANVAS' } } }]) {
+      const fetchImpl: typeof fetch = async (input) => {
+        if (new URL(String(input)).pathname.endsWith('/nodes')) return Response.json({ nodes })
+        return Response.json({ name: 'Demo', version: '42', document: {
+          id: '0:0', name: 'Document', type: 'DOCUMENT',
+          children: [{ id: '1:1', name: 'First', type: 'CANVAS' }]
+        } })
+      }
+      await assert.rejects(() => importDesign({
+        url: 'https://www.figma.com/design/AbCdEf123456/Demo', token: 'token',
+        fileKey: 'AbCdEf123456', cacheDir: '/tmp/figma-cache', fetchImpl,
+        onProgress: () => undefined
+      }), /Import stopped to avoid missing content/)
+    }
+  })
+
+  it('reports which required fields are missing from the Figma file response', async () => {
+    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify({ document: {} }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    })
+
+    await assert.rejects(
+      () => importDesign({
+        url: 'https://www.figma.com/design/AbCdEf123456/Demo',
+        token: 'token',
+        fileKey: 'AbCdEf123456',
+        cacheDir: '/tmp/figma-cache',
+        fetchImpl,
+        onProgress: () => undefined
+      }),
+      /missing name and version\. Received fields: document\./
+    )
+  })
+})

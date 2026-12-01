@@ -40,6 +40,7 @@ export interface DesignFile {
   nodes: Record<string, DesignNode>
   warnings: string[]
   styles?: FileStyle[]
+  structureComplete?: boolean
 }
 
 export type DesignPaint =
@@ -124,10 +125,18 @@ export interface RenderNodesInput {
 export type RenderNodesResult = { ok: true; updates: ImageUpdate[] } | { ok: false; message: string }
 
 export interface ImportProgress {
+  jobId?: string
+  version?: string
+  phase?: 'loading' | 'ready' | 'rendering' | 'complete' | 'paused' | 'failed' | 'cancelled'
+  message?: string
   fileKey: string
   pageId: string
   completedPages: number
   totalPages: number
+  currentPage?: number
+  pageName?: string
+  completedFrames?: number
+  totalFrames?: number
   updates: ImageUpdate[]
   styles?: FileStyle[]
 }
@@ -135,6 +144,7 @@ export interface ImportProgress {
 export interface ImportSuccess {
   ok: true
   file: DesignFile
+  jobId?: string
 }
 
 export interface ImportFailure {
@@ -159,5 +169,5 @@ export interface RecentProject {
 }
 
 export type OpenRecentResult =
-  | { ok: true; file: DesignFile }
+  | { ok: true; file: DesignFile; jobId?: string }
   | { ok: false; message: string }

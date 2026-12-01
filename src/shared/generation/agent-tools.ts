@@ -211,10 +211,10 @@ function summarizePrefix(messages: AgentMessage[]): AgentMessage[] {
   const start = tailStart(messages)
   if (start <= 0) return messages
   const head = messages.slice(0, start)
-  const dropped = head.filter((message) => message.role !== 'system')
+  const pinned = head.filter((message) => message.role === 'system' || (message.role === 'user' && message.name === 'design_context'))
+  const dropped = head.filter((message) => !pinned.includes(message))
   if (dropped.length === 0) return messages
-  const systems = head.filter((message) => message.role === 'system')
-  return [...systems, { role: 'user', content: summaryText(dropped, messages) }, ...messages.slice(start)]
+  return [...pinned, { role: 'user', content: summaryText(dropped, messages) }, ...messages.slice(start)]
 }
 
 function tailStart(messages: AgentMessage[]): number {

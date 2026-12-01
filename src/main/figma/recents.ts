@@ -1,10 +1,41 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import type { DesignFile, DesignNode, OpenRecentResult, RecentProject } from '../../shared/design.js'
+import { createLimiter } from './work-queue.js'
 
 const FILE_KEY = /^[A-Za-z0-9]+$/
 const MAX_RECENTS = 30
 const OPEN_FAILED = 'This project could not be opened. Import it again.'
+const designWrites = new Map<string, ReturnType<typeof createLimiter>>()
+const indexWrite = createLimiter(1)
+
+export function createDesignCheckpoint(save: () => Promise<void>, intervalMs = 2000) {
+  let dirty = false
+  let lastWrite = 0
+  let writing: Promise<void> | null = null
+  const flush = async (): Promise<void> => {
+    if (writing) {
+      await writing
+      if (dirty) await flush()
+      return
+    }
+    if (!dirty) return
+    dirty = false
+    writing = Promise.resolve().then(save).then(() => { lastWrite = Date.now() }).catch((error: unknown) => {
+      dirty = true
+      throw error
+    }).finally(() => { writing = null })
+    await writing
+  }
+  return {
+    async mark(): Promise<void> {
+      dirty = true
+      if (Date.now() - lastWrite >= intervalMs) await flush()
+    },
+    flush
+  }
+}
 
 export async function listRecents(cacheDir: string): Promise<RecentProject[]> {
   return readIndex(cacheDir)
@@ -25,8 +56,10 @@ export async function rememberProject(
     openedAt,
     thumbnailUrl: thumbnailUrl(file)
   }
-  const current = (await readIndex(cacheDir)).filter((project) => project.fileKey !== file.fileKey)
-  await writeIndex(cacheDir, [entry, ...current].slice(0, MAX_RECENTS))
+  await indexWrite(async () => {
+    const current = (await readIndex(cacheDir)).filter((project) => project.fileKey !== file.fileKey)
+    await writeIndex(cacheDir, [entry, ...current].slice(0, MAX_RECENTS))
+  })
 }
 
 export async function openRecent(cacheDir: string, fileKey: string): Promise<OpenRecentResult> {
@@ -78,8 +111,23 @@ async function readDesign(cacheDir: string, fileKey: string): Promise<DesignFile
 async function writeDesign(cacheDir: string, file: DesignFile): Promise<void> {
   const filePath = designPath(cacheDir, file.fileKey)
   if (!filePath) throw new Error('This project could not be saved.')
+  let write = designWrites.get(filePath)
+  if (!write) {
+    write = createLimiter(1)
+    designWrites.set(filePath, write)
+  }
+  await write(() => atomicWrite(filePath, JSON.stringify(file)))
+}
+
+async function atomicWrite(filePath: string, content: string): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true })
-  await fs.writeFile(filePath, JSON.stringify(file))
+  const temporary = `${filePath}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(temporary, content)
+    await fs.rename(temporary, filePath)
+  } finally {
+    await fs.rm(temporary, { force: true })
+  }
 }
 
 async function readIndex(cacheDir: string): Promise<RecentProject[]> {
@@ -93,8 +141,7 @@ async function readIndex(cacheDir: string): Promise<RecentProject[]> {
 }
 
 async function writeIndex(cacheDir: string, projects: RecentProject[]): Promise<void> {
-  await fs.mkdir(cacheDir, { recursive: true })
-  await fs.writeFile(indexPath(cacheDir), JSON.stringify(projects))
+  await atomicWrite(indexPath(cacheDir), JSON.stringify(projects))
 }
 
 function designPath(cacheDir: string, fileKey: string): string | null {

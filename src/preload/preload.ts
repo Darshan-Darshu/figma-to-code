@@ -22,7 +22,10 @@ contextBridge.exposeInMainWorld('api', {
   projectFolder: (fileKey: string): Promise<{ projectDir: string | null }> => ipcRenderer.invoke('generation:project-folder', fileKey),
   chooseProjectFolder: (fileKey: string): Promise<{ ok: true; projectDir: string } | { ok: false; message: string }> => ipcRenderer.invoke('generation:choose-folder', fileKey),
   generationState: (fileKey: string): Promise<{ emptyBuild: boolean; verified: string[] }> => ipcRenderer.invoke('generation:state', fileKey),
-  cancelImport: (): Promise<void> => ipcRenderer.invoke('figma:cancel-import'),
+  cancelImport: (jobId?: string): Promise<void> => ipcRenderer.invoke('figma:cancel-import', jobId),
+  startImportImages: (jobId: string): Promise<boolean> => ipcRenderer.invoke('figma:start-images', jobId),
+  pauseImportImages: (jobId: string): Promise<void> => ipcRenderer.invoke('figma:pause-images', jobId),
+  prioritizeImportPage: (jobId: string, pageId: string): Promise<void> => ipcRenderer.invoke('figma:prioritize-page', jobId, pageId),
   onImportProgress: (callback: (progress: ImportProgress) => void): void => {
     ipcRenderer.on('figma:progress', (_event, progress: ImportProgress) => {
       callback(progress)

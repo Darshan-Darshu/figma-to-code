@@ -23,7 +23,10 @@ declare global {
       projectFolder(fileKey: string): Promise<{ projectDir: string | null }>
       chooseProjectFolder(fileKey: string): Promise<{ ok: true; projectDir: string } | { ok: false; message: string }>
       generationState(fileKey: string): Promise<{ emptyBuild: boolean; verified: string[] }>
-      cancelImport(): Promise<void>
+      cancelImport(jobId?: string): Promise<void>
+      startImportImages(jobId: string): Promise<boolean>
+      pauseImportImages(jobId: string): Promise<void>
+      prioritizeImportPage(jobId: string, pageId: string): Promise<void>
       onImportProgress(callback: (progress: ImportProgress) => void): void
       onRateLimit(callback: (message: string) => void): void
     }

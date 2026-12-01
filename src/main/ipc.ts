@@ -1,4 +1,4 @@
-import { BrowserWindow, dialog, ipcMain } from 'electron/main'
+import { app, BrowserWindow, dialog, ipcMain, webContents } from 'electron/main'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ImportInput, ImportResult, OpenRecentResult, RecentProject, RenderNodesResult } from '../shared/design.js'
@@ -11,21 +11,66 @@ import type { GenerationRequest, GenerationResponse } from '../shared/generation
 import { matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './agent/ollama.js'
 import { prepareGeneration, readGenerationState } from './generation/prepare.js'
 import { readProjectFolder, saveProjectFolder } from './generation/project-folder.js'
-import { FigmaApiError, RATE_LIMIT_MESSAGE, withFigmaRequestContext } from './figma/client.js'
+import { FigmaApiError, RATE_LIMIT_MESSAGE } from './figma/client.js'
 import { readEditsFile, readSpecFile, writeEditsFile } from './figma/edits.js'
 import { saveAnnotationProject } from './figma/spec-store.js'
-import { attachCachedImages, cacheDirectory, exportNodeAssets, importDesign, loadFileStyles, pageNeedsPaint, paintMissingPages, renderCachedPngs } from './figma/import-file.js'
-import { listRecents, openRecent, readStoredDesign, rememberProject, saveDesignFile } from './figma/recents.js'
+import { cacheDirectory, exportNodeAssets, renderCachedPngs } from './figma/import-file.js'
+import { ImportJobManager } from './figma/import-jobs.js'
+import { listRecents, readStoredDesign, saveDesignFile } from './figma/recents.js'
 import { FigmaUrlError, parseFigmaFileUrl } from './figma/parse-url.js'
 import { loadFigmaToken, saveFigmaToken } from './figma/token-store.js'
 
-let activeImport: AbortController | null = null
-
 export function registerFigmaIpc(userData: string): void {
   const cacheDir = cacheDirectory(userData)
+  const jobs = new ImportJobManager(cacheDir, (owner, progress) => {
+    const sender = webContents.fromId(owner)
+    if (sender && !sender.isDestroyed()) sender.send('figma:progress', progress)
+  })
+  const viewRequests = new Map<number, number>()
+  const nextRequest = (owner: number): number => {
+    const request = (viewRequests.get(owner) ?? 0) + 1
+    viewRequests.set(owner, request)
+    return request
+  }
+  const watched = new Set<number>()
+  const watch = (owner: number): void => {
+    const sender = webContents.fromId(owner)
+    if (!sender || watched.has(owner)) return
+    watched.add(owner)
+    sender.once('destroyed', () => {
+      watched.delete(owner)
+      viewRequests.delete(owner)
+      void jobs.cancel(owner)
+    })
+    sender.on('render-process-gone', () => { void jobs.cancel(owner) })
+    sender.on('did-start-navigation', (_event, _url, _inPlace, isMainFrame) => {
+      if (isMainFrame) {
+        nextRequest(owner)
+        void jobs.cancel(owner)
+      }
+    })
+  }
+  let stopping = false
+  app.on('before-quit', (event) => {
+    if (stopping) return
+    event.preventDefault()
+    void jobs.stopAll().finally(() => { stopping = true; app.quit() })
+  })
 
-  ipcMain.handle('figma:cancel-import', () => {
-    activeImport?.abort()
+  ipcMain.handle('figma:cancel-import', (event, jobId?: unknown) => {
+    if (typeof jobId !== 'string') nextRequest(event.sender.id)
+    return jobs.cancel(event.sender.id, typeof jobId === 'string' ? jobId : undefined)
+  })
+
+  ipcMain.handle('figma:start-images', (event, jobId: unknown) =>
+    typeof jobId === 'string' && jobs.start(event.sender.id, jobId))
+
+  ipcMain.handle('figma:pause-images', (event, jobId: unknown) => {
+    if (typeof jobId === 'string') return jobs.pause(event.sender.id, jobId)
+  })
+
+  ipcMain.handle('figma:prioritize-page', (event, jobId: unknown, pageId: unknown) => {
+    if (typeof jobId === 'string' && typeof pageId === 'string') jobs.prioritize(event.sender.id, jobId, pageId)
   })
 
   ipcMain.handle('figma:import', async (event, input: unknown): Promise<ImportResult> => {
@@ -44,47 +89,19 @@ export function registerFigmaIpc(userData: string): void {
       return { ok: false, error: 'bad-url', message }
     }
 
-    const abort = new AbortController()
-    activeImport = abort
+    const request = nextRequest(event.sender.id)
     try {
-      let writes = Promise.resolve()
-      const file = await withFigmaRequestContext(
-        {
-          signal: abort.signal,
-          onRateLimit() {
-            if (!event.sender.isDestroyed()) event.sender.send('figma:rate-limit', RATE_LIMIT_MESSAGE)
-          }
-        },
-        () =>
-          importDesign({
-            url: input.url,
-            token: input.token.trim(),
-            fileKey,
-            cacheDir,
-            persist: (design) => {
-              writes = writes.then(() => saveDesignFile(cacheDir, design)).catch(() => undefined)
-              return writes
-            },
-            onProgress: (progress) => {
-              if (!event.sender.isDestroyed()) event.sender.send('figma:progress', progress)
-            }
-          })
-      )
-      try {
-        await saveFigmaToken(input.token.trim())
-        const published = writes.then(() => rememberProject(cacheDir, file, input.url.trim()))
-        writes = published.then(() => undefined)
-        await published
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'The Figma token could not be saved.'
-        return { ok: false, error: 'figma', message }
+      watch(event.sender.id)
+      const loaded = await jobs.load(event.sender.id, fileKey, { url: input.url.trim(), token: input.token.trim() })
+      if (viewRequests.get(event.sender.id) !== request) {
+        await jobs.cancel(event.sender.id, loaded.jobId)
+        return { ok: false, error: 'cancelled', message: 'Import cancelled.' }
       }
-      return { ok: true, file }
+      await saveFigmaToken(input.token.trim())
+      return { ok: true, ...loaded }
     } catch (error) {
-      if (abort.signal.aborted) return { ok: false, error: 'cancelled', message: 'Import cancelled.' }
+      if (error instanceof Error && error.name === 'AbortError') return { ok: false, error: 'cancelled', message: 'Import cancelled.' }
       return failureFrom(error)
-    } finally {
-      if (activeImport === abort) activeImport = null
     }
   })
 
@@ -94,44 +111,24 @@ export function registerFigmaIpc(userData: string): void {
     if (typeof fileKey !== 'string' || !fileKey) {
       return { ok: false, message: 'This project could not be opened. Import it again.' }
     }
-    const opened = await openRecent(cacheDir, fileKey)
-    if (!opened.ok) return opened
-
-    const imagesLinked = await attachCachedImages(opened.file, cacheDir)
-    if (imagesLinked) await saveDesignFile(cacheDir, opened.file).catch(() => undefined)
-    const token = await loadFigmaToken()
-    if (token && opened.file.pages.some((page) => pageNeedsPaint(opened.file, page.id))) {
-      void paintMissingPages(opened.file, {
-        url: '',
-        token,
-        fileKey: opened.file.fileKey,
-        cacheDir,
-        persist: (design) => saveDesignFile(cacheDir, design),
-        onProgress: (progress) => {
-          if (!event.sender.isDestroyed()) event.sender.send('figma:progress', progress)
-        }
-      }).catch(() => undefined)
+    const request = nextRequest(event.sender.id)
+    try {
+      watch(event.sender.id)
+      await jobs.cancel(event.sender.id)
+      const file = await readStoredDesign(cacheDir, fileKey)
+      if (!file) return { ok: false, message: 'This project could not be opened. Import it again.' }
+      const token = await loadFigmaToken()
+      const recent = (await listRecents(cacheDir)).find((project) => project.fileKey === fileKey)
+      if (viewRequests.get(event.sender.id) !== request) return { ok: false, message: 'Project opening cancelled.' }
+      const loaded = await jobs.adopt(event.sender.id, file, token ?? '', recent?.url ?? '')
+      if (viewRequests.get(event.sender.id) !== request) {
+        await jobs.cancel(event.sender.id, loaded.jobId)
+        return { ok: false, message: 'Project opening cancelled.' }
+      }
+      return { ok: true, ...loaded }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'This project could not be opened.' }
     }
-    if (token && (opened.file.styles?.length ?? 0) === 0) {
-      void loadFileStyles(opened.file.fileKey, token)
-        .then(async (styles) => {
-          if (!styles || styles.length === 0) return
-          opened.file.styles = styles
-          await saveDesignFile(cacheDir, opened.file).catch(() => undefined)
-          if (!event.sender.isDestroyed()) {
-            event.sender.send('figma:progress', {
-              fileKey: opened.file.fileKey,
-              pageId: opened.file.pages[0]?.id ?? '',
-              completedPages: opened.file.pages.length,
-              totalPages: opened.file.pages.length,
-              updates: [],
-              styles
-            })
-          }
-        })
-        .catch(() => undefined)
-    }
-    return opened
   })
 
   ipcMain.handle('figma:load-edits', async (_event, fileKey: unknown): Promise<EditLoad> => {
@@ -182,10 +179,20 @@ export function registerFigmaIpc(userData: string): void {
     }
   })
 
-  ipcMain.handle('figma:render-nodes', async (_event, input: unknown): Promise<RenderNodesResult> => {
+  ipcMain.handle('figma:render-nodes', async (event, input: unknown): Promise<RenderNodesResult> => {
     if (!isRenderNodesInput(input)) return { ok: false, message: 'These layers could not be rendered.' }
     const nodeIds = [...new Set(input.nodeIds)]
     if (nodeIds.length === 0) return { ok: true, updates: [] }
+    try {
+      const managed = await jobs.withAssets(event.sender.id, input.fileKey, async (design) => {
+        const token = await loadFigmaToken()
+        if (!token) throw new Error('Import the file again to save a token for image export.')
+        return renderCachedPngs(design, nodeIds, { token, cacheDir })
+      })
+      if (managed) return { ok: true, updates: managed }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'These layers could not be rendered.' }
+    }
     const design = await readStoredDesign(cacheDir, input.fileKey)
     if (!design) return { ok: false, message: 'Import the file again before editing this layer.' }
     const token = await loadFigmaToken()
@@ -234,15 +241,24 @@ export function registerFigmaIpc(userData: string): void {
     return saveProjectFolder(path.join(userData, 'generation'), fileKey, folder)
   })
 
-  ipcMain.handle('generation:prepare', async (_event, input: unknown): Promise<GenerationResponse> => {
+  ipcMain.handle('generation:prepare', async (event, input: unknown): Promise<GenerationResponse> => {
     if (!isGenerationRequest(input)) return { ok: false, message: 'The generation plan could not be prepared.' }
+    let request = input
+    if (isRecord(input.design) && typeof input.design.fileKey === 'string') {
+      try {
+        const design = await jobs.finish(event.sender.id, input.design.fileKey)
+        if (design) request = { ...input, design }
+      } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : 'Images are still loading.' }
+      }
+    }
     const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
     return prepareGeneration({
       root: path.join(userData, 'generation'),
       projectRoot,
       extensionPath: path.join(projectRoot, 'editor-extension'),
       cacheDir,
-      request: input
+      request
     })
   })
 
@@ -251,9 +267,20 @@ export function registerFigmaIpc(userData: string): void {
     return retrieveDocuments(input)
   })
 
-  ipcMain.handle('figma:export-node', async (_event, input: unknown): Promise<ExportNodeResult> => {
+  ipcMain.handle('figma:export-node', async (event, input: unknown): Promise<ExportNodeResult> => {
     if (!isRecord(input) || typeof input.fileKey !== 'string' || typeof input.nodeId !== 'string' || !input.nodeId) {
       return { ok: false, message: 'This layer could not be exported.' }
+    }
+    const { fileKey, nodeId } = input
+    try {
+      const assets = await jobs.withAssets(event.sender.id, fileKey, async (design) => {
+        const token = await loadFigmaToken()
+        if (!token) throw new Error('Import the file again to save a token for image export.')
+        return exportNodeAssets({ design, nodeId, token, cacheDir })
+      })
+      if (assets) return { ok: true, ...assets }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'This layer could not be exported.' }
     }
     const design = await readStoredDesign(cacheDir, input.fileKey)
     if (!design) {

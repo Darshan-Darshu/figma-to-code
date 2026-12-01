@@ -43,6 +43,9 @@ async function perform(vscode, folder, input) {
   const ready = await ensurePage()
   if (!ready.ok) return ready
   if (input.action === 'open') {
+    const width = Number(input.width)
+    const height = Number(input.height)
+    if (width > 0 && height > 0) await page.setViewportSize({ width: Math.round(width), height: Math.round(height) })
     await page.goto(input.url, { waitUntil: 'domcontentloaded' })
     return { ok: true, text: page.url() }
   }
@@ -77,13 +80,7 @@ async function measurePage(input) {
   const width = Number(input.width)
   const height = Number(input.height)
   if (width > 0 && height > 0) await page.setViewportSize({ width: Math.round(width), height: Math.round(height) })
-  await page.evaluate(async () => {
-    if (document.fonts?.ready) await document.fonts.ready
-    const style = document.createElement('style')
-    style.setAttribute('data-generation-measure', 'true')
-    style.textContent = '*,*::before,*::after{animation:none !important;transition:none !important;caret-color:transparent !important}'
-    document.head.appendChild(style)
-  }).catch(() => undefined)
+  await prepareCapture(page)
   const text = await page.evaluate(() => JSON.stringify([...document.querySelectorAll('[data-node]')].map((element) => {
     const rect = element.getBoundingClientRect()
     const style = getComputedStyle(element)
@@ -103,6 +100,23 @@ async function measurePage(input) {
     }
   })))
   return { ok: true, text, code: 'ok' }
+}
+
+async function prepareCapture(activePage) {
+  await activePage.evaluate(() => {
+    if (document.querySelector('[data-generation-measure]')) return
+    const style = document.createElement('style')
+    style.setAttribute('data-generation-measure', 'true')
+    style.textContent = '*,*::before,*::after{animation:none !important;transition:none !important;caret-color:transparent !important}'
+    document.head.appendChild(style)
+  })
+  await activePage.waitForFunction(() => (!document.fonts || document.fonts.status === 'loaded') && [...document.images].every((image) => image.complete), null, { timeout: 15_000 })
+  await activePage.evaluate(async () => {
+    for (const image of document.images) {
+      if (image.naturalWidth === 0) throw new Error(`An image failed to load at node ${image.getAttribute('data-node') || 'unknown'}.`)
+      await image.decode()
+    }
+  })
 }
 
 function runTerminal(vscode, cwd, name, command, args, logsDir) {
@@ -150,7 +164,7 @@ async function ensurePage() {
   for (const launch of launches) {
     try {
       browser = await launch()
-      page = await browser.newPage()
+      page = await browser.newPage({ deviceScaleFactor: 1, reducedMotion: 'reduce' })
       page.setDefaultTimeout(15000)
       return { ok: true, text: 'ready' }
     } catch (error) {
@@ -273,4 +287,4 @@ function gitCommit(folder, input) {
   return { ok: true, text: 'Committed.' }
 }
 
-module.exports = { act, commandResultText, gitCommit, reset, runTerminal, startApp }
+module.exports = { act, commandResultText, gitCommit, prepareCapture, reset, runTerminal, startApp }

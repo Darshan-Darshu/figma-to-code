@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import { compileDesignContract } from './design-contract.ts'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.ts'
 import { pixelDifference } from './pixels.ts'
+import { PNG } from 'pngjs'
 import type { DesignNode } from '../design.ts'
 
 describe('compareMeasurement', () => {
@@ -72,22 +73,48 @@ describe('compareMeasurement', () => {
 })
 
 describe('pixelDifference', () => {
-  it('returns zero for the same image and one for a same-size difference', () => {
-    const left = png(20, 10, 1)
-    const right = png(20, 10, 2)
+  it('compares decoded pixels and rejects mismatched dimensions', () => {
+    const left = png(20, 10, 0)
+    const right = png(20, 10, 255)
     assert.equal(pixelDifference(left, left), 0)
     assert.equal(pixelDifference(left, right), 1)
-    assert.equal(pixelDifference(left, png(21, 10, 1)), null)
+    assert.equal(pixelDifference(left, png(21, 10, 0)), 1)
+  })
+
+  it('accepts identical pixels encoded differently', () => {
+    const image = PNG.sync.read(png(20, 10, 0))
+    const left = PNG.sync.write(image, { deflateLevel: 0 })
+    const right = PNG.sync.write(image, { deflateLevel: 9 })
+    assert.equal(left.equals(right), false)
+    assert.equal(pixelDifference(left, right), 0)
+  })
+
+  it('reports the fraction of changed pixels', () => {
+    const left = png(20, 10, 0)
+    const image = PNG.sync.read(left)
+    image.data[0] = 255
+    image.data[1] = 255
+    image.data[2] = 255
+    assert.equal(pixelDifference(left, PNG.sync.write(image)), 1 / 200)
+  })
+
+  it('never treats matching corrupt or empty files as matching images', () => {
+    const invalid = Buffer.from('not a PNG')
+    assert.equal(pixelDifference(invalid, invalid), null)
+    assert.equal(pixelDifference(Buffer.alloc(0), Buffer.alloc(0)), null)
+    assert.equal(pixelDifference(png(20, 10, 0).subarray(0, 30), png(20, 10, 0)), null)
   })
 })
 
 function png(width: number, height: number, mark: number): Buffer {
-  const buffer = Buffer.alloc(32)
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buffer, 0)
-  buffer.writeUInt32BE(width, 16)
-  buffer.writeUInt32BE(height, 20)
-  buffer[31] = mark
-  return buffer
+  const image = new PNG({ width, height })
+  for (let index = 0; index < image.data.length; index += 4) {
+    image.data[index] = mark
+    image.data[index + 1] = mark
+    image.data[index + 2] = mark
+    image.data[index + 3] = 255
+  }
+  return PNG.sync.write(image)
 }
 
 function node(input: Partial<DesignNode> & Pick<DesignNode, 'id' | 'name'>): DesignNode {

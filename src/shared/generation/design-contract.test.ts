@@ -64,6 +64,50 @@ describe('compileDesignContract', () => {
     assert.deepEqual(contract.tokens.radii, [8])
     assert.match(contractPrompt(contract), /Use flex when the node has auto-layout/)
   })
+
+  it('preserves nested content, repeated labels and typography beyond the visible-label summary', () => {
+    const nodes = loginNodes()
+    nodes['2:2'] = node({ id: '2:2', name: 'Form', parentId: '2:1', childIds: Array.from({ length: 26 }, (_, index) => `text:${index}`) })
+    for (let index = 0; index < 26; index += 1) {
+      nodes[`text:${index}`] = node({
+        id: `text:${index}`,
+        name: 'Label',
+        type: 'TEXT',
+        parentId: '2:2',
+        text: index < 2 ? 'Repeated label' : `Exact label ${index}`,
+        fontSize: 18,
+        fontWeight: 600,
+        inspect: { fontFamily: 'Example Sans', lineHeight: 28, letterSpacing: 0.5 }
+      })
+    }
+    const contract = compileDesignContract(nodes, '2:1', 'screen-login')
+    assert.ok(contract)
+    const prompt = contractPrompt(contract)
+    assert.match(prompt, /Exact label 25/)
+    assert.equal(prompt.match(/text="Repeated label"/g)?.length, 2)
+    assert.match(prompt, /parent="2:2"/)
+    assert.match(prompt, /fontFamily="Example Sans"/)
+    assert.match(prompt, /fontWeight=600/)
+    assert.match(prompt, /lineHeight=28/)
+    assert.match(prompt, /letterSpacing=0.5/)
+    assert.match(prompt, /component="Button"/)
+  })
+
+  it('includes the focused subtree and root layout without unrelated sections or hidden descendants', () => {
+    const nodes = loginNodes()
+    nodes['2:2'] = node({ id: '2:2', name: 'Form', parentId: '2:1', childIds: ['nested', 'hidden'] })
+    nodes.nested = node({ id: 'nested', name: 'Nested label', type: 'TEXT', parentId: '2:2', text: 'Keep this exact text' })
+    nodes.hidden = node({ id: 'hidden', name: 'Hidden group', parentId: '2:2', visible: false, childIds: ['secret'] })
+    nodes.secret = node({ id: 'secret', name: 'Hidden label', type: 'TEXT', parentId: 'hidden', text: 'Do not render this' })
+    const contract = compileDesignContract(nodes, '2:1', 'screen-login')
+    assert.ok(contract)
+    const prompt = contractPrompt(contract, 'region-form')
+    assert.match(prompt, /data-node="2:1"/)
+    assert.match(prompt, /Keep this exact text/)
+    assert.doesNotMatch(prompt, /Do not render this/)
+    assert.doesNotMatch(prompt, /data-node="2:3"/)
+    assert.doesNotMatch(prompt, /data-node="2:4"/)
+  })
 })
 
 describe('sectionClassOf', () => {

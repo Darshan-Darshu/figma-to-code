@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { createLimiter } from './work-queue.js'
 
 const FIGMA_API = 'https://api.figma.com'
-const BATCH_SIZE = 3
+export const RENDER_BATCH_SIZE = 6
+const apiLimit = createLimiter(2)
+const renderLimit = createLimiter(1)
+const cooldowns = new Map<string, number>()
 
 export const RATE_LIMIT_MESSAGE =
   'This token is rate limited. Paste a different personal access token and import again.'
@@ -9,12 +13,33 @@ export const RATE_LIMIT_MESSAGE =
 export interface FigmaRequestContext {
   signal?: AbortSignal
   onRateLimit?: () => void
+  timeoutMs?: number
+  version?: string
+  onTiming?: (phase: string, elapsedMs: number) => void
 }
 
 const requestContext = new AsyncLocalStorage<FigmaRequestContext>()
 
 export function withFigmaRequestContext<T>(context: FigmaRequestContext, run: () => Promise<T>): Promise<T> {
   return requestContext.run(context, run)
+}
+
+export function withFigmaRequestSignal<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  const context = requestContext.getStore()
+  return withFigmaRequestContext({
+    ...context,
+    signal: context?.signal ? AbortSignal.any([signal, context.signal]) : signal
+  }, run)
+}
+
+export function figmaRequestSignal(): AbortSignal {
+  const context = requestContext.getStore()
+  const timeout = AbortSignal.timeout(context?.timeoutMs ?? 120_000)
+  return context?.signal ? AbortSignal.any([context.signal, timeout]) : timeout
+}
+
+export function recordFigmaTiming(phase: string, elapsedMs: number): void {
+  requestContext.getStore()?.onTiming?.(phase, elapsedMs)
 }
 
 export function isImportStop(error: unknown): boolean {
@@ -37,9 +62,55 @@ export async function fetchFigmaFile(
   fetchImpl: typeof fetch = fetch,
   depth?: number
 ): Promise<unknown> {
-  const query = depth ? `?depth=${depth}` : ''
-  const response = await figmaRequest(`${FIGMA_API}/v1/files/${fileKey}${query}`, token, fetchImpl)
-  return readJson(response)
+  const query = new URLSearchParams()
+  if (depth) query.set('depth', String(depth))
+  const version = requestContext.getStore()?.version
+  if (version) query.set('version', version)
+  return requestFileJson(`${FIGMA_API}/v1/files/${fileKey}${query.size ? `?${query}` : ''}`, token, fetchImpl)
+}
+
+export async function fetchFigmaPage(
+  fileKey: string,
+  pageId: string,
+  version: string,
+  token: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ document: unknown; styles: Record<string, unknown> }> {
+  const query = new URLSearchParams({ ids: pageId, version })
+  const body = await requestFileJson(`${FIGMA_API}/v1/files/${fileKey}/nodes?${query}`, token, fetchImpl)
+  const entry = isRecord(body) && isRecord(body.nodes) ? body.nodes[pageId] : null
+  if (!isRecord(entry) || !isRecord(entry.document)) {
+    throw new FigmaApiError(`Figma did not return the requested page (${pageId}). Import stopped to avoid missing content.`, 502)
+  }
+  return { document: entry.document, styles: isRecord(entry.styles) ? entry.styles : {} }
+}
+
+async function requestFileJson(url: string, token: string, fetchImpl: typeof fetch): Promise<unknown> {
+  const signal = requestContext.getStore()?.signal
+  for (let attempt = 0; ; attempt += 1) {
+    throwIfAborted(signal)
+    try {
+      return await figmaRequest(url, token, fetchImpl)
+    } catch (error) {
+      throwIfAborted(signal)
+      if (!isConnectionInterruption(error)) throw error
+      if (attempt === 2) {
+        throw new FigmaApiError(
+          'The Figma file download was interrupted after 3 attempts. Check your network or VPN/proxy connection and try again.',
+          502
+        )
+      }
+      await delay(250 * 2 ** attempt, signal)
+    }
+  }
+}
+
+function isConnectionInterruption(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false
+  if (error.message === 'terminated') return true
+  const cause: unknown = error.cause
+  return isRecord(cause) && typeof cause.code === 'string' &&
+    ['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT'].includes(cause.code)
 }
 
 export async function fetchNodeDocuments(
@@ -52,8 +123,9 @@ export async function fetchNodeDocuments(
   for (let index = 0; index < nodeIds.length; index += 20) {
     const batch = nodeIds.slice(index, index + 20)
     const ids = batch.map((id) => encodeURIComponent(id)).join(',')
-    const response = await figmaRequest(`${FIGMA_API}/v1/files/${fileKey}/nodes?ids=${ids}`, token, fetchImpl)
-    const body = await readJson(response)
+    const version = requestContext.getStore()?.version
+    const query = `ids=${ids}${version ? `&version=${encodeURIComponent(version)}` : ''}`
+    const body = await figmaRequest(`${FIGMA_API}/v1/files/${fileKey}/nodes?${query}`, token, fetchImpl)
     if (!isRecord(body) || !isRecord(body.nodes)) continue
     for (const value of Object.values(body.nodes)) {
       if (!isRecord(value)) continue
@@ -71,9 +143,20 @@ export async function renderNodeImages(
   format: 'png' | 'svg' = 'png',
   scale = 2
 ): Promise<Map<string, string | null>> {
+  return renderLimit(() => renderImageNodes(fileKey, nodeIds, token, fetchImpl, format, scale), requestContext.getStore()?.signal)
+}
+
+async function renderImageNodes(
+  fileKey: string,
+  nodeIds: string[],
+  token: string,
+  fetchImpl: typeof fetch,
+  format: 'png' | 'svg',
+  scale: number
+): Promise<Map<string, string | null>> {
   const images = new Map<string, string | null>()
-  for (let index = 0; index < nodeIds.length; index += BATCH_SIZE) {
-    const batch = nodeIds.slice(index, index + BATCH_SIZE)
+  for (let index = 0; index < nodeIds.length; index += RENDER_BATCH_SIZE) {
+    const batch = nodeIds.slice(index, index + RENDER_BATCH_SIZE)
     let rendered: Record<string, string | null> | null = null
     try {
       rendered = await requestImageBatch(fileKey, batch, token, fetchImpl, format, scale)
@@ -83,14 +166,10 @@ export async function renderNodeImages(
         images.set(batch[0]!, null)
         continue
       }
-      for (const id of batch) {
-        try {
-          const one = await requestImageBatch(fileKey, [id], token, fetchImpl, format, scale)
-          images.set(id, one[id] ?? null)
-        } catch (singleError) {
-          if (!isRenderLimit(singleError)) throw singleError
-          images.set(id, null)
-        }
+      const middle = Math.ceil(batch.length / 2)
+      for (const part of [batch.slice(0, middle), batch.slice(middle)]) {
+        const result = await renderImageNodes(fileKey, part, token, fetchImpl, format, scale)
+        for (const [id, image] of result) images.set(id, image)
       }
     }
     if (!rendered) continue
@@ -112,12 +191,13 @@ async function requestImageBatch(
   scale = 2
 ): Promise<Record<string, string | null>> {
   const ids = nodeIds.map((id) => encodeURIComponent(id)).join(',')
-  const query =
+  let query =
     format === 'svg'
       ? `ids=${ids}&format=svg&use_absolute_bounds=true`
       : `ids=${ids}&format=png&scale=${scale}&use_absolute_bounds=true`
-  const response = await figmaRequest(`${FIGMA_API}/v1/images/${fileKey}?${query}`, token, fetchImpl)
-  const body = await readJson(response)
+  const version = requestContext.getStore()?.version
+  if (version) query += `&version=${encodeURIComponent(version)}`
+  const body = await figmaRequest(`${FIGMA_API}/v1/images/${fileKey}?${query}`, token, fetchImpl)
   if (!isRecord(body) || !isRecord(body.images)) {
     throw new FigmaApiError('Figma returned image renders in an unexpected shape.', 502)
   }
@@ -129,32 +209,61 @@ async function requestImageBatch(
   return images
 }
 
-async function figmaRequest(url: string, token: string, fetchImpl: typeof fetch): Promise<Response> {
+async function figmaRequest(url: string, token: string, fetchImpl: typeof fetch): Promise<unknown> {
   const context = requestContext.getStore()
   let delayMs = 1000
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  for (let attempt = 0; ; attempt += 1) {
     throwIfAborted(context?.signal)
-    const response = await fetchImpl(url, { headers: { 'X-Figma-Token': token }, signal: context?.signal })
-    if (response.status !== 429) return response
-
-    context?.onRateLimit?.()
-    const retryAfter = Number(response.headers.get('retry-after'))
-    const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : delayMs
-    await delay(waitMs, context?.signal)
+    const result = await apiLimit(async () => {
+      const remaining = (cooldowns.get(token) ?? 0) - Date.now()
+      if (remaining > 30_000) throw new FigmaApiError(RATE_LIMIT_MESSAGE, 429)
+      if (remaining > 0) await delay(remaining, context?.signal)
+      const started = performance.now()
+      const signal = figmaRequestSignal()
+      try {
+        const response = await fetchImpl(url, { headers: { 'X-Figma-Token': token }, signal })
+        if (response.status !== 429) return { limited: false as const, body: await readJson(response) }
+        context?.onRateLimit?.()
+        throwIfAborted(context?.signal)
+        const header = response.headers.get('retry-after')
+        const seconds = Number(header)
+        const datedWait = header ? Date.parse(header) - Date.now() : NaN
+        const waitMs = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000
+          : Number.isFinite(datedWait) && datedWait > 0 ? datedWait : delayMs
+        cooldowns.set(token, Math.max(cooldowns.get(token) ?? 0, Date.now() + waitMs))
+        await response.body?.cancel()
+        return { limited: true as const, waitMs }
+      } catch (error) {
+        if (signal.aborted) throw signal.reason
+        throw error
+      } finally {
+        context?.onTiming?.(url.includes('/images/') ? 'render-api' : 'structure-api', performance.now() - started)
+      }
+    }, context?.signal)
+    if (!result.limited) return result.body
+    if (attempt === 4 || result.waitMs > 30_000) throw new FigmaApiError(RATE_LIMIT_MESSAGE, 429)
+    await delay(result.waitMs, context?.signal)
     delayMs *= 2
   }
-
-  throwIfAborted(context?.signal)
-  const response = await fetchImpl(url, { headers: { 'X-Figma-Token': token }, signal: context?.signal })
-  if (response.status === 429) {
-    context?.onRateLimit?.()
-    throw new FigmaApiError(RATE_LIMIT_MESSAGE, 429)
-  }
-  return response
 }
 
 async function readJson(response: Response): Promise<unknown> {
-  const body: unknown = await response.json().catch(() => null)
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    if (response.ok) {
+      if (!(error instanceof SyntaxError)) throw error
+      const mediaType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+      const contentType = mediaType && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mediaType)
+        ? mediaType
+        : 'unknown'
+      const hint = contentType === 'text/html' ? ' Check whether a proxy, VPN, or sign-in page is intercepting the request.' : ''
+      throw new FigmaApiError(`Figma API returned invalid JSON (HTTP ${response.status}, content type: ${contentType}).${hint}`, 502)
+    }
+    body = null
+  }
   if (response.ok) return body
 
   const detail = isRecord(body) && typeof body.err === 'string' ? body.err : ''

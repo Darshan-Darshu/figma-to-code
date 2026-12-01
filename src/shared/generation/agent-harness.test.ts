@@ -8,6 +8,8 @@ import { NO_EDIT_TEXT } from './agent-tools.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 import { compileProjectSpec } from './spec.ts'
 import { compileTaskGraph } from './task-graph.ts'
+import { compileBlueprint } from './blueprint.ts'
+import { taskContext } from './context.ts'
 import type { ToolResult } from './protocol.ts'
 
 const MEASURED = JSON.stringify([{ nodeId: '2:2', x: 10, y: 20, width: 80, height: 24, fontSize: '16px' }])
@@ -50,6 +52,8 @@ function harness(complete: AgentIO['completeAgent'], call?: (name: string, input
     emit(event) { events.push(event) },
     cancelled: () => false,
     designContract: () => contract(),
+    frameImage: (screenId) => `design/frames/${screenId}.png`,
+    pixels: async () => 0,
     completeAgent(messages, tools) {
       calls += 1
       return complete(messages, tools)
@@ -58,6 +62,8 @@ function harness(complete: AgentIO['completeAgent'], call?: (name: string, input
       const custom = call?.(name, input)
       if (custom) return Promise.resolve(custom)
       if (name === 'browser' && input.action === 'measure') return Promise.resolve({ ok: true, text: MEASURED })
+      if (name === 'browser' && input.action === 'visible') return Promise.resolve({ ok: true, text: 'true' })
+      if (name === 'browser' && input.action === 'url') return Promise.resolve({ ok: true, text: 'http://127.0.0.1:5173/dashboard' })
       if (name === 'read_file') return Promise.resolve({ ok: true, text: '/* tokens */\n' })
       return Promise.resolve({ ok: true, text: 'ok' })
     }
@@ -74,6 +80,139 @@ function call(name: string, args: Record<string, string>, id = name): AgentToolC
 }
 
 describe('runAgentHarness', () => {
+  it('revalidates a saved match instead of trusting stale completion state', async () => {
+    const ready = setup()
+    let comparisons = 0
+    const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'stop the script' }))
+    box.io.pixels = async () => { comparisons += 1; return 0.1 }
+    const result = await runAgentHarness({
+      ...ready,
+      state: { ...emptyAgentState(), emptyBuild: true, matched: true, iteration: 100, edits: 1, builtEdits: 1 },
+      io: box.io
+    })
+    assert.equal(comparisons, 1)
+    assert.equal(result.state.matched, false)
+    assert.equal(box.calls > 0, true)
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /saved visual match is no longer valid/)
+  })
+
+  it('refreshes current design context in resumed transcripts', async () => {
+    const ready = setup()
+    let sent = ''
+    const box = harness(async (messages) => {
+      sent = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    })
+    await runAgentHarness({
+      ...ready,
+      state: { ...emptyAgentState(), emptyBuild: true, messages: [{ role: 'user', name: 'design_context', content: 'obsolete design' }] },
+      io: box.io
+    })
+    assert.doesNotMatch(sent, /obsolete design/)
+    assert.match(sent, /\/api\/auth\/login/)
+  })
+
+  it('updates managed Figma tokens without replacing unrelated project CSS', async () => {
+    const ready = setup()
+    let css = ':root { --project-setting: 42; }\n'
+    const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'stop the script' }), (name, input) => {
+      if (name === 'read_file' && input.path.endsWith('tokens.css')) return { ok: true, text: css }
+      if (name === 'edit_file' && input.path.endsWith('tokens.css')) { css = input.contents; return { ok: true, text: 'written' } }
+      return null
+    })
+    const design = contract()
+    design.tokens.colors = ['#112233']
+    box.io.designContract = () => design
+    await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(css, /--project-setting: 42/)
+    assert.match(css, /--color-112233: #112233/)
+    design.tokens.colors = ['#445566']
+    await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(css, /--color-445566: #445566/)
+    assert.doesNotMatch(css, /--color-112233/)
+    assert.equal(css.match(/Figma design tokens: start/g)?.length, 1)
+    assert.match(css, /--project-setting: 42/)
+  })
+
+  it('does not accept matching DOM measurements without reference image comparison', async () => {
+    const ready = setup()
+    for (const failure of ['missing-reference', 'unavailable-comparison', 'different-pixels']) {
+      const script = [
+        turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' })]),
+        turn([call('attempt_completion', { summary: 'done' })])
+      ]
+      const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
+      box.io.frameImage = () => failure === 'missing-reference' ? null : 'reference.png'
+      box.io.pixels = async () => failure === 'different-pixels' ? 0.1 : null
+      box.io.judge = async () => ({ ok: true, match: true, differences: [] })
+      const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+      assert.equal(result.state.matched, false, failure)
+      assert.equal(box.events.some((event) => event.label === 'Matched'), false, failure)
+    }
+  })
+
+  it('compares the default screen before filling fields or navigating', async () => {
+    const ready = setup()
+    const actions: string[] = []
+    const script = [
+      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' })]),
+      turn([call('attempt_completion', { summary: 'done' })])
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'browser') actions.push(input.action)
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0)
+    assert.equal(actions.indexOf('screenshot') < actions.indexOf('fill'), true)
+    assert.equal(actions.indexOf('screenshot') < actions.indexOf('click'), true)
+  })
+
+  it('rejects a browser navigation assertion whose tool succeeded at the wrong route', async () => {
+    const ready = setup()
+    const script = [
+      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' })]),
+      turn([call('attempt_completion', { summary: 'done' })])
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'browser' && input.action === 'url') return { ok: true, text: 'http://127.0.0.1:5173/login' }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.state.matched, false)
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /expected \/dashboard/)
+  })
+
+  it('supplies screen behavior, API contracts and approved component context to the active model', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const model = compileBlueprint(input, 'approved').model
+    const context = taskContext(model, 'login-form')
+    assert.ok(context)
+    context.projectRules.push('Keep the approved component library.')
+    let prompt = ''
+    const box = harness(async (messages) => {
+      prompt = messages.map((message) => message.content).join('\n')
+      return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    })
+    await runAgentHarness({
+      spec: model.spec,
+      config: model.config!,
+      graph: model.graph,
+      contexts: { 'login-form': context },
+      state: { ...emptyAgentState(), emptyBuild: true },
+      io: box.io
+    })
+    assert.match(prompt, /"fields":\[/)
+    assert.match(prompt, /"actions":\[/)
+    assert.match(prompt, /\/api\/auth\/login/)
+    assert.match(prompt, /"requestMap":/)
+    assert.match(prompt, /Keep the approved component library/)
+    assert.match(prompt, /Do not substitute another framework or component library/)
+    assert.equal(prompt.includes('Screen specification:'), true)
+    assert.equal(prompt.includes('API contracts:'), true)
+  })
+
   it('stops when the same tool call is repeated', async () => {
     const ready = setup()
     const box = harness(async () => turn([call('read_file', { path: 'src/App.tsx' })]))
@@ -280,7 +419,7 @@ describe('runAgentHarness', () => {
     let note = ''
     const box = harness(async (messages, tools) => {
       names = tools.map((tool) => tool.function.name)
-      note = messages.filter((message) => message.role === 'user').map((message) => message.content).join('\n')
+      note = messages.filter((message) => message.role === 'user' && message.name !== 'design_context').map((message) => message.content).join('\n')
       return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
     })
     const result = await runAgentHarness({
@@ -303,6 +442,14 @@ describe('runAgentHarness', () => {
 })
 
 describe('agent tool helpers', () => {
+  it('pins design context when older tool turns are compacted', () => {
+    const messages = bloatedHistory('z'.repeat(20_000))
+    messages.splice(1, 0, { role: 'user', name: 'design_context', content: 'Exact Figma text and component mappings' })
+    const compacted = compactMessages(messages)
+    assert.equal(compacted.some((message) => message.name === 'design_context' && message.content === 'Exact Figma text and component mappings'), true)
+    assert.equal(compacted.some((message) => message.content.includes('Earlier turns were compacted')), true)
+  })
+
   it('nudges at eight identical calls and stops at sixteen', () => {
     const prints = Array.from({ length: 8 }, () => 'read_file?path=src/App.tsx')
     assert.equal(stationarityAction(prints), 'nudge')

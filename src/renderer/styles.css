@@ -274,6 +274,25 @@ select {
   color: #b3b3b3;
 }
 
+#import-activity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 8px;
+  font-size: 11px;
+}
+
+#image-status {
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+}
+
+#import-activity button {
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
 [hidden] {
   display: none !important;
 }

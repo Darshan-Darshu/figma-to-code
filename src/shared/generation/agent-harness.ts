@@ -1,7 +1,7 @@
 import { commandText, REACT_TOKEN_FILE } from './adapter.js'
 import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
 import { contractPrompt, type DesignContract } from './design-contract.js'
-import { browserScript, lineChange, screenshotPath } from './gates.js'
+import { browserScript, browserStepMatches, lineChange, screenshotGate, screenshotPath, type ScreenshotIO } from './gates.js'
 import { generationAllowed } from './config.js'
 import { errorLocations, formatExcerpt, missedPatchExcerpt, prependExcerpts, sourceWindow } from './error-context.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
@@ -31,9 +31,9 @@ import {
   type AgentTurn,
   type ToolDefinition
 } from './agent-tools.js'
-import type { GenerationConfig, GenerationTask, ProjectSpec, TaskGraph } from './types.js'
+import type { GenerationConfig, GenerationTask, ProjectSpec, TaskContext, TaskGraph } from './types.js'
 
-export interface AgentIO {
+export interface AgentIO extends ScreenshotIO {
   emit(event: GenerationEvent): void
   call(name: string, input: Record<string, string>): Promise<ToolResult>
   completeAgent(messages: AgentMessage[], tools: ToolDefinition[]): Promise<AgentTurn>
@@ -96,6 +96,7 @@ export async function runAgentHarness(input: {
   graph: TaskGraph
   state: AgentState
   io: AgentIO
+  contexts?: Record<string, TaskContext | undefined>
   persist?: (state: AgentState) => Promise<void>
 }): Promise<{ code: number; message: string; state: AgentState }> {
   const io = input.io
@@ -111,7 +112,6 @@ export async function runAgentHarness(input: {
   }
   const allowed = generationAllowed(input.spec, input.config)
   if (!allowed.ok) return finish(1, allowed.message, 'blocked', 'Blocked')
-  if (state.matched) return finish(0, 'The screens match the design.', 'verified', 'Matched')
 
   state.blocked = null
   if (state.emptyBuild) {
@@ -132,10 +132,34 @@ export async function runAgentHarness(input: {
     await save()
   }
   state.emptyBuild = true
-  await writeTokens(input.spec, io)
+  const tokenIssue = await writeTokens(input.spec, io)
+  if (tokenIssue) {
+    state.matched = false
+    state.blocked = { taskId: 'design-tokens', reason: tokenIssue }
+    return finish(1, tokenIssue, 'blocked', 'Blocked')
+  }
   await save()
 
-  if (state.messages.length === 0) state.messages = openingMessages(input.spec, input.graph, io)
+  const opening = openingMessages(input.spec, input.graph, input.config, input.contexts, io)
+  if (state.messages.length === 0) state.messages = opening
+  else {
+    const index = state.messages.findIndex((message) => message.role === 'user' && message.name === 'design_context')
+    if (index >= 0) state.messages[index] = opening[1]!
+    else state.messages.push(opening[1]!)
+  }
+  if (state.matched) {
+    state.matched = false
+    io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
+    const checked = await measureScreens(input.spec, input.config, io, false)
+    if (checked.ok) {
+      state.matched = true
+      return finish(0, 'The screens match the current design.', 'verified', 'Matched')
+    }
+    io.emit({ kind: 'feed', tone: 'measure', line: checked.issue })
+    state.messages.push({ role: 'user', content: `The saved visual match is no longer valid:\n${checked.issue}` })
+    state.iteration = 0
+    state.builtEdits = 0
+  }
   io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
   const streak: string[] = []
   const names: string[] = []
@@ -362,7 +386,7 @@ async function measureScreens(spec: ProjectSpec, config: GenerationConfig, io: A
   const started = await io.call('browser', { action: 'start' })
   if (!started.ok) return { ok: false, issue: started.text || 'The dev server did not start.' }
   for (const screen of spec.screens) {
-    for (const step of browserScript(screen)) {
+    for (const step of browserScript(screen, 'default')) {
       if (step.action === 'screenshot') {
         const frame = screen.frames.find((item) => item.role === 'default') ?? screen.frames[0]
         const boxes = await io.call('browser', {
@@ -379,46 +403,68 @@ async function measureScreens(spec: ProjectSpec, config: GenerationConfig, io: A
         if (!measured || measured.length === 0) return { ok: false, issue: `${screen.name} could not be measured.` }
         const issue = compareMeasurement(contract.nodes, measured)[0]
         if (issue) return { ok: false, issue: formatIssue(issue) }
+        const visual = await screenshotGate(screen, io)
+        if (!visual.passed) return { ok: false, issue: visual.detail }
         continue
       }
+      const frame = screen.frames.find((item) => item.role === 'default') ?? screen.frames[0]
       const result = await io.call('browser', {
         action: step.action,
         url: step.url ?? '',
         selector: step.selector ?? '',
         value: step.value ?? '',
-        path: step.path ?? ''
+        path: step.path ?? '',
+        ...(step.action === 'open' && frame?.bounds ? { width: String(frame.bounds.width), height: String(frame.bounds.height) } : {})
       })
       if (!result.ok) return { ok: false, issue: result.text || 'The browser action failed.' }
+      if (!browserStepMatches(step, result.text)) return { ok: false, issue: `${screen.name} ${step.action}: expected ${step.expect}, actual ${result.text.slice(0, 200)}.` }
     }
   }
   return { ok: true }
 }
 
-async function writeTokens(spec: ProjectSpec, io: AgentIO): Promise<void> {
-  const current = await io.call('read_file', { path: REACT_TOKEN_FILE })
-  if (current.ok && current.text.includes('--')) return
+async function writeTokens(spec: ProjectSpec, io: AgentIO): Promise<string | null> {
   const contracts = spec.screens.flatMap((screen) => {
     const contract = io.designContract(screen.id)
     return contract ? [contract] : []
   })
   const css = renderTokenCss(declarationsFromContracts(contracts))
-  if (!css) return
-  await io.call('edit_file', { path: REACT_TOKEN_FILE, contents: css, allow: REACT_TOKEN_FILE })
+  if (!css) return null
+  const current = await io.call('read_file', { path: REACT_TOKEN_FILE })
+  const previous = current.ok ? current.text : ''
+  const startMarker = '/* Figma design tokens: start */'
+  const endMarker = '/* Figma design tokens: end */'
+  const block = `${startMarker}\n${css}${endMarker}`
+  const start = previous.indexOf(startMarker)
+  const end = previous.indexOf(endMarker, start)
+  const contents = start >= 0 && end >= start
+    ? `${previous.slice(0, start)}${block}${previous.slice(end + endMarker.length)}`
+    : `${previous}${previous.endsWith('\n') || !previous ? '' : '\n'}${block}\n`
+  if (contents === previous) return null
+  const written = await io.call('edit_file', { path: REACT_TOKEN_FILE, contents, allow: REACT_TOKEN_FILE })
+  return written.ok ? null : written.text || 'The Figma design tokens could not be written.'
 }
 
-function openingMessages(spec: ProjectSpec, graph: TaskGraph, io: AgentIO): AgentMessage[] {
+function openingMessages(spec: ProjectSpec, graph: TaskGraph, config: GenerationConfig, contexts: Record<string, TaskContext | undefined> | undefined, io: AgentIO): AgentMessage[] {
   const files = [...new Set(graph.tasks.flatMap((task) => task.files))]
   const screens = spec.screens.map((screen) => {
     const contract = io.designContract(screen.id)
     return [screenContract(screen), contract ? contractPrompt(contract) : ''].filter(Boolean).join('\n\n')
   })
+  const taskContexts = Object.values(contexts ?? {}).filter((context): context is TaskContext => Boolean(context))
+  const projectRules = [...new Set(taskContexts.flatMap((context) => context.projectRules))]
+  const adapterRules = [...new Set(taskContexts.flatMap((context) => context.adapterRules))]
+  const components = [...new Map(taskContexts.flatMap((context) => context.relevantComponents).map((component) => [component.id, component])).values()]
   return [
     { role: 'system', content: systemPrompt() },
     {
       role: 'user',
+      name: 'design_context',
       content: [
-        'Implement this approved Figma plan as the Vite React TypeScript app.',
+        `Implement this approved Figma plan using the recorded project configuration: ${JSON.stringify({ framework: config.framework, packages: config.packages })}. Do not substitute another framework or component library.`,
         screens.join('\n\n'),
+        `API contracts: ${JSON.stringify(spec.operations)}`,
+        taskContexts.length > 0 ? `Project context: ${JSON.stringify({ projectRules, adapterRules, components })}` : '',
         files.length > 0 ? `Files named by the plan:\n${files.join('\n')}` : '',
         'Use data-screen, data-field, data-action, and data-node from the plan. Call attempt_completion when the screens are implemented.'
       ].filter(Boolean).join('\n\n')
@@ -427,7 +473,7 @@ function openingMessages(spec: ProjectSpec, graph: TaskGraph, io: AgentIO): Agen
 }
 
 function screenContract(screen: ProjectSpec['screens'][number]): string {
-  return `${screen.name} ${screen.route ?? ''} (${screen.id})`
+  return `Screen specification: ${JSON.stringify(screen)}`
 }
 
 function systemPrompt(): string {

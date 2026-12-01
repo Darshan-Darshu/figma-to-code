@@ -1,4 +1,5 @@
 import type { CheckResult, SpecField, SpecScreen } from './types.js'
+import { regionNames } from './regions.js'
 
 export interface BrowserStep {
   action: 'open' | 'fill' | 'click' | 'url' | 'text' | 'visible' | 'screenshot'
@@ -16,7 +17,7 @@ export function diagnosticGate(baseline: string, current: string): CheckResult {
   return { id: 'diagnostics', passed: false, detail: added.map((entry) => entry.text).join('\n') }
 }
 
-export function browserScript(screen: SpecScreen): BrowserStep[] {
+export function browserScript(screen: SpecScreen, capture: 'default' | 'after-actions' = 'after-actions'): BrowserStep[] {
   const route = screen.route?.startsWith('/') ? screen.route : '/'
   const steps: BrowserStep[] = [{ action: 'open', url: `http://127.0.0.1:5173${route}` }]
   for (const field of screen.fields) {
@@ -31,8 +32,48 @@ export function browserScript(screen: SpecScreen): BrowserStep[] {
     const text = screen.frames.find((frame) => frame.role === 'error')?.text || 'error'
     steps.push({ action: 'text', expect: text })
   } else steps.push({ action: 'visible', selector: `[data-screen="${attr(screen.id)}"]`, expect: 'true' })
-  steps.push({ action: 'screenshot', path: screenshotPath(screen.id) })
+  const screenshot: BrowserStep = { action: 'screenshot', path: screenshotPath(screen.id) }
+  if (capture === 'default') steps.splice(1, 0, { action: 'visible', selector: `[data-screen="${attr(screen.id)}"]`, expect: 'true' }, screenshot)
+  else steps.push(screenshot)
   return steps
+}
+
+export function browserStepMatches(step: BrowserStep, actual: string): boolean {
+  if (step.expect == null) return true
+  if (step.action === 'url') {
+    try {
+      const url = new URL(actual)
+      return `${url.pathname}${url.search}` === step.expect
+    } catch {
+      return false
+    }
+  }
+  if (step.action === 'text') return actual.includes(step.expect)
+  return actual.trim() === step.expect
+}
+
+export interface ScreenshotIO {
+  frameImage?(screenId: string): string | null
+  pixels?(screenshotPath: string, referencePath: string): Promise<number | null>
+  judge?(screenshotPath: string, referencePath: string, regions?: string): Promise<{ ok: true; match: boolean; differences: string[] } | { ok: false; message: string }>
+}
+
+export async function screenshotGate(screen: SpecScreen, io: ScreenshotIO): Promise<CheckResult> {
+  const reference = io.frameImage?.(screen.id)
+  if (!reference) return { id: 'screenshot', passed: false, detail: `${screen.name}: import the Figma reference frame again.` }
+  const screenshot = screenshotPath(screen.id)
+  try {
+    const difference = await io.pixels?.(screenshot, reference)
+    if (difference == null || !Number.isFinite(difference) || difference < 0 || difference > 1) {
+      return { id: 'screenshot', passed: false, detail: `${screen.name}: the screenshot comparison is unavailable. Visual matching has not been verified.` }
+    }
+    if (difference === 0) return { id: 'screenshot', passed: true, detail: `${screen.name}: the decoded screenshot matches the Figma reference.` }
+    const judged = await io.judge?.(screenshot, reference, regionNames(screen)).catch(() => undefined)
+    const explanation = judged?.ok ? judged.differences.filter(Boolean).join('\n') : ''
+    return { id: 'screenshot', passed: false, detail: `${screen.name}: the screenshot differs from the Figma reference (${(difference * 100).toFixed(2)}% of pixels).${explanation ? `\n${explanation}` : ''}` }
+  } catch {
+    return { id: 'screenshot', passed: false, detail: `${screen.name}: the screenshot comparison failed. Visual matching has not been verified.` }
+  }
 }
 
 export function screenshotPath(screenId: string): string {

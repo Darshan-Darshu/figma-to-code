@@ -521,6 +521,7 @@ async function runSessionCommand(
     spec: stored.spec,
     config: stored.config,
     graph: stored.graph,
+    contexts: Object.fromEntries(await Promise.all(stored.graph.tasks.map(async (task) => [task.id, await readContext(blueprint, task.id)]))),
     state: await readAgentFile(target),
     io,
     persist: async (next) => {
@@ -540,11 +541,13 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
   let activeModel: AbortController | null = null
   const lines = readline.createInterface({ input: process.stdin })
   let designNodes: DesignFile['nodes'] | null | undefined
+  let designStyles: DesignFile['styles'] = []
   const nodes = () => {
     if (designNodes !== undefined) return designNodes
     try {
       const snapshot = readSnapshot(JSON.parse(readFileSync(path.join(blueprint, 'source', 'compile-input.json'), 'utf8')))
       designNodes = snapshot?.design?.nodes ?? null
+      designStyles = snapshot?.design?.styles ?? []
     } catch {
       designNodes = null
     }
@@ -623,7 +626,7 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
       const screen = spec.screens.find((item) => item.id === screenId)
       const root = screen?.frames.find((frame) => frame.role === 'default') ?? screen?.frames[0]
       if (!screen || !root) return null
-      return compileDesignContract(nodes() ?? undefined, root.nodeId, screenId)
+      return compileDesignContract(nodes() ?? undefined, root.nodeId, screenId, designStyles)
     },
     async pixels(screenshot, reference) {
       try {

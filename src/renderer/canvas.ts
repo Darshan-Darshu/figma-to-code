@@ -87,6 +87,7 @@ export interface ViewerHost {
   exportNode(input: ExportNodeInput): Promise<ExportNodeResult>
   renderNodes(input: RenderNodesInput): Promise<RenderNodesResult>
   setStatus(message: string): void
+  prioritizePage?(pageId: string): void
 }
 
 export interface Viewer {
@@ -511,6 +512,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
   const showPage = (nextPageId: string, refit: boolean): void => {
     if (!file) return
     pageId = nextPageId
+    host.prioritizePage?.(nextPageId)
     pageSelect.value = nextPageId
     selectedId = null
     closeTextEditor(false)

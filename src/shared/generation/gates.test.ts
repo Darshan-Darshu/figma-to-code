@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { browserScript, diagnosticGate, parseScreenshotJudge } from './gates.ts'
+import { browserScript, browserStepMatches, diagnosticGate, parseScreenshotJudge, screenshotGate } from './gates.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 import { compileProjectSpec } from './spec.ts'
 
@@ -31,6 +31,23 @@ describe('generation gates', () => {
     assert.equal(parseScreenshotJudge({ match: false, differences: ['Spacing'] })?.match, false)
     assert.equal(parseScreenshotJudge({ differences: [] }), null)
     assert.equal(parseScreenshotJudge('nope'), null)
+  })
+
+  it('captures the default frame before interacting and verifies browser expectations', () => {
+    const screen = compileProjectSpec(loginGenerationInput()).screens[0]!
+    const steps = browserScript(screen, 'default')
+    assert.equal(steps.findIndex((step) => step.action === 'screenshot') < steps.findIndex((step) => step.action === 'fill'), true)
+    assert.equal(browserStepMatches({ action: 'url', expect: '/dashboard' }, 'http://127.0.0.1:5173/dashboard'), true)
+    assert.equal(browserStepMatches({ action: 'url', expect: '/dashboard' }, 'http://127.0.0.1:5173/login'), false)
+    assert.equal(browserStepMatches({ action: 'visible', expect: 'true' }, 'false'), false)
+  })
+
+  it('fails closed when screenshot comparison throws or is unavailable', async () => {
+    const screen = compileProjectSpec(loginGenerationInput()).screens[0]!
+    assert.equal((await screenshotGate(screen, {})).passed, false)
+    assert.equal((await screenshotGate(screen, { frameImage: () => 'reference.png', pixels: async () => null })).passed, false)
+    assert.equal((await screenshotGate(screen, { frameImage: () => 'reference.png', pixels: async () => { throw new Error('decode failed') } })).passed, false)
+    assert.equal((await screenshotGate(screen, { frameImage: () => 'reference.png', pixels: async () => 0 })).passed, true)
   })
 
   it('keeps eight short differences', () => {

@@ -1,10 +1,11 @@
 import path from 'node:path'
 import type { DesignFile, ImageUpdate, ImportProgress } from '../../shared/design.js'
 import { downloadSvg, fileExists } from './cache.js'
-import { FigmaApiError, fetchFigmaFile, fetchNodeDocuments, isImportStop, renderNodeImages } from './client.js'
+import { FigmaApiError, RENDER_BATCH_SIZE, fetchFigmaFile, fetchFigmaPage, fetchNodeDocuments, isImportStop, renderNodeImages, withFigmaRequestSignal } from './client.js'
 import { designAssetPath, designAssetUrl } from './design-url.js'
 import { buildDesignFile, fallbackPaintTargetIds, fileStylesFromSources, paintTargetIds, type FigmaFileJson, type FigmaNodeJson } from './model.js'
 import { isScreenNode } from '../../renderer/spec-model.js'
+import { mapConcurrent } from './work-queue.js'
 
 export interface ImportDesignOptions {
   url: string
@@ -13,35 +14,54 @@ export interface ImportDesignOptions {
   cacheDir: string
   onProgress: (progress: ImportProgress) => void
   persist?: (file: DesignFile) => Promise<void>
+  flush?: () => Promise<void>
   fetchImpl?: typeof fetch
+  cachedDesign?: DesignFile | null
+  priorityPage?: () => string | null
+  runBatch?: (task: () => Promise<IteratorResult<void>>) => Promise<IteratorResult<void>>
+  onTiming?: (phase: string, elapsedMs: number) => void
+}
+
+export async function loadDesignStructure(options: ImportDesignOptions): Promise<DesignFile> {
+  const fetchImpl = options.fetchImpl ?? fetch
+  const started = performance.now()
+  const payload = await fetchFigmaFile(options.fileKey, options.token, fetchImpl, 1)
+  const fileJson = parseFileJson(payload)
+  options.onTiming?.('metadata', performance.now() - started)
+  const cached = options.cachedDesign
+  if (cached?.structureComplete && cached.fileKey === options.fileKey && cached.version === fileJson.version) {
+    await attachCachedImages(cached, options.cacheDir)
+    options.onTiming?.('structure-ready', performance.now() - started)
+    return cached
+  }
+  const abort = new AbortController()
+  const results = await withFigmaRequestSignal(abort.signal, () => mapConcurrent(fileJson.document.children ?? [], 2, async (page) => {
+    try {
+      const result = await fetchFigmaPage(options.fileKey, page.id, fileJson.version, options.token, fetchImpl)
+      if (!isNode(result.document) || result.document.id !== page.id || result.document.type !== 'CANVAS') {
+        throw new FigmaApiError(`Figma returned an invalid page (${page.id}). Import stopped to avoid missing content.`, 502)
+      }
+      return { ...result, document: result.document }
+    } catch (error) {
+      abort.abort(error)
+      throw error
+    }
+  }))
+  for (const result of results) {
+    fileJson.styles = { ...fileJson.styles, ...result.styles }
+  }
+  fileJson.document = { ...fileJson.document, children: results.map((result) => result.document) }
+  const design = buildDesignFile(fileJson, options.fileKey)
+  design.structureComplete = true
+  await attachCachedImages(design, options.cacheDir)
+  options.onTiming?.('structure-ready', performance.now() - started)
+  return design
 }
 
 export async function importDesign(options: ImportDesignOptions): Promise<DesignFile> {
   const fetchImpl = options.fetchImpl ?? fetch
-  const payload = await fetchFigmaFile(options.fileKey, options.token, fetchImpl)
-  const fileJson = parseFileJson(payload)
-  const design = buildDesignFile(fileJson, options.fileKey)
-  const totalPages = design.pages.length
-
-  if (totalPages === 0) return design
-
-  for (let index = 0; index < totalPages; index += 1) {
-    try {
-      await paintPage(design, index, totalPages, options, fetchImpl)
-    } catch (error) {
-      if (isImportStop(error)) throw error
-      const page = design.pages[index]
-      const message = error instanceof Error ? error.message : 'A page failed to render.'
-      options.onProgress({
-        fileKey: design.fileKey,
-        pageId: page?.id ?? '',
-        completedPages: index + 1,
-        totalPages,
-        updates: [{ nodeId: '', imageUrl: null, warning: message }]
-      })
-    }
-  }
-
+  const design = await loadDesignStructure(options)
+  await paintMissingPages(design, options, fetchImpl)
   return design
 }
 
@@ -55,7 +75,8 @@ export async function exportNodeAssets(options: {
   const fetchImpl = options.fetchImpl ?? fetch
   const node = options.design.nodes[options.nodeId]
   if (node && isScreenNode(options.design, options.nodeId)) {
-    return { png: node.imageUrl, svg: node.svgUrl ?? null, warning: null }
+    const png = node.imageUrl ?? await storePng(options.design, options.nodeId, options, fetchImpl)
+    return { png, svg: node.svgUrl ?? null, warning: png ? null : `No render for ${node.name || options.nodeId}.` }
   }
   const before = options.design.warnings.length
   const stored = await storeSvg(options.design, [options.nodeId], { ...options, url: '', fileKey: options.design.fileKey, onProgress() {} }, fetchImpl)
@@ -80,7 +101,7 @@ async function storePng(
     return imageUrl
   }
   try {
-    const rendered = await renderNodeImages(design.fileKey, [nodeId], options.token, fetchImpl, 'png')
+    const rendered = await renderNodeImages(design.fileKey, [nodeId], options.token, fetchImpl, 'png', node ? renderScale(node) : 2)
     const remote = rendered.get(nodeId)
     if (!remote) return null
     await downloadSvg(remote, filePath, fetchImpl)
@@ -214,17 +235,23 @@ async function storeSvg(
 
 export async function attachCachedImages(design: DesignFile, cacheDir: string): Promise<boolean> {
   let changed = false
-  for (const page of design.pages) {
-    for (const id of paintTargetIds(design, page.id)) {
-      const node = design.nodes[id]
-      if (!node || node.imageUrl) continue
-      const imageUrl = designAssetUrl(design.fileKey, design.version, id, 'png')
-      const filePath = designAssetPath(cacheDir, imageUrl)
-      if (!filePath || !(await fileExists(filePath))) continue
-      node.imageUrl = imageUrl
+  await mapConcurrent(Object.values(design.nodes), 4, async (node) => {
+    const imageUrl = designAssetUrl(design.fileKey, design.version, node.id, 'png')
+    const filePath = designAssetPath(cacheDir, imageUrl)
+    const exists = filePath ? await fileExists(filePath) : false
+    const next = exists ? imageUrl : null
+    if (node.imageUrl !== next) {
+      node.imageUrl = next
       changed = true
     }
-  }
+    if (node.svgUrl) {
+      const svgPath = designAssetPath(cacheDir, node.svgUrl)
+      if (!svgPath || !(await fileExists(svgPath))) {
+        node.svgUrl = null
+        changed = true
+      }
+    }
+  })
   return changed
 }
 
@@ -240,7 +267,14 @@ export async function loadFileStyles(fileKey: string, token: string, fetchImpl: 
 }
 
 export function pageNeedsPaint(design: DesignFile, pageId: string): boolean {
-  return paintTargetIds(design, pageId).some((id) => !design.nodes[id]?.imageUrl)
+  const painted = (id: string, seen: Set<string>): boolean => {
+    if (design.nodes[id]?.imageUrl) return true
+    if (seen.has(id)) return false
+    seen.add(id)
+    const fallback = fallbackPaintTargetIds(design, [id]).targets
+    return fallback.length > 0 && fallback.every((child) => painted(child, new Set(seen)))
+  }
+  return paintTargetIds(design, pageId).some((id) => !painted(id, new Set()))
 }
 
 export async function paintMissingPages(
@@ -249,18 +283,38 @@ export async function paintMissingPages(
   fetchImpl: typeof fetch = fetch
 ): Promise<void> {
   const totalPages = design.pages.length
-  for (let index = 0; index < totalPages; index += 1) {
-    const page = design.pages[index]
-    if (!page || !pageNeedsPaint(design, page.id)) continue
+  const completed = new Set<string>()
+  const pending = new Map<string, AsyncGenerator<void>>()
+  for (const [index, page] of design.pages.entries()) {
+    if (!pageNeedsPaint(design, page.id)) {
+      completed.add(page.id)
+      continue
+    }
+    pending.set(page.id, paintPage(design, index, totalPages, {
+      ...options,
+      onProgress: (progress) => options.onProgress({ ...progress, completedPages: completed.size + progress.completedPages })
+    }, fetchImpl))
+  }
+  while (pending.size > 0) {
+    const priority = options.priorityPage?.()
+    const pageId = priority && pending.has(priority) ? priority : pending.keys().next().value!
+    const iterator = pending.get(pageId)!
     try {
-      await paintPage(design, index, totalPages, options, fetchImpl)
+      const step = options.runBatch ? await options.runBatch(() => iterator.next()) : await iterator.next()
+      if (step.done) {
+        completed.add(pageId)
+        pending.delete(pageId)
+      }
     } catch (error) {
       if (isImportStop(error)) throw error
       const message = error instanceof Error ? error.message : 'A later page failed to render.'
+      design.warnings.push(message)
+      completed.add(pageId)
+      pending.delete(pageId)
       options.onProgress({
         fileKey: design.fileKey,
-        pageId: page.id,
-        completedPages: index + 1,
+        pageId,
+        completedPages: completed.size,
         totalPages,
         updates: [{ nodeId: '', imageUrl: null, warning: message }]
       })
@@ -268,91 +322,89 @@ export async function paintMissingPages(
   }
 }
 
-async function paintPage(
+async function* paintPage(
   design: DesignFile,
   index: number,
   totalPages: number,
   options: ImportDesignOptions,
   fetchImpl: typeof fetch
-): Promise<void> {
+): AsyncGenerator<void> {
   const page = design.pages[index]
   if (!page) return
 
-  const updates: ImportProgress['updates'] = []
   const seen = new Set<string>()
   let pending = paintTargetIds(design, page.id)
+  let totalFrames = pending.length
+  let completedFrames = 0
+  const report = (updates: ImportProgress['updates'], finished = false): void => options.onProgress({
+    fileKey: design.fileKey,
+    pageId: page.id,
+    completedPages: finished ? 1 : 0,
+    totalPages,
+    currentPage: index + 1,
+    pageName: page.name,
+    completedFrames,
+    totalFrames,
+    updates
+  })
+  report([])
   while (pending.length > 0) {
     const failed: string[] = []
-    for (const id of pending) {
-      if (seen.has(id)) continue
-      seen.add(id)
-      const rendered = await renderFrame(design, id, index, totalPages, options, fetchImpl, updates)
-      if (!rendered) failed.push(id)
+    for (let offset = 0; offset < pending.length; offset += RENDER_BATCH_SIZE) {
+      const groups = new Map<number, string[]>()
+      for (const id of pending.slice(offset, offset + RENDER_BATCH_SIZE)) {
+        if (seen.has(id)) continue
+        seen.add(id)
+        const node = design.nodes[id]
+        if (!node) continue
+        const imageUrl = designAssetUrl(design.fileKey, design.version, id, 'png')
+        const filePath = designAssetPath(options.cacheDir, imageUrl)
+        if (node.imageUrl || (filePath && await fileExists(filePath))) {
+          node.imageUrl ??= imageUrl
+          completedFrames += 1
+          report([{ nodeId: id, imageUrl: node.imageUrl }])
+          continue
+        }
+        const scale = renderScale(node)
+        const group = groups.get(scale) ?? []
+        group.push(id)
+        groups.set(scale, group)
+      }
+      for (const [scale, ids] of groups) {
+        const rendered = await renderNodeImages(design.fileKey, ids, options.token, fetchImpl, 'png', scale)
+        await mapConcurrent(ids, 4, async (id) => {
+          const node = design.nodes[id]!
+          const imageUrl = designAssetUrl(design.fileKey, design.version, id, 'png')
+          const filePath = designAssetPath(options.cacheDir, imageUrl)
+          const remote = rendered.get(id)
+          if (remote && filePath) {
+            await downloadSvg(remote, filePath, fetchImpl)
+            node.imageUrl = imageUrl
+            completedFrames += 1
+            report([{ nodeId: id, imageUrl }])
+          } else {
+            const warning = `No render for ${node.name || id}.`
+            design.warnings.push(warning)
+            failed.push(id)
+            completedFrames += 1
+            report([{ nodeId: id, imageUrl: null, warning }])
+          }
+        })
+      }
+      if (options.persist) await options.persist(design).catch(() => undefined)
+      yield
     }
     pending = fallbackPaintTargetIds(design, failed).targets.filter((id) => !seen.has(id))
+    totalFrames += pending.length
   }
-
-  if (updates.length === 0) return
-  await publish(design, page.id, index, totalPages, options, updates)
-}
-
-async function renderFrame(
-  design: DesignFile,
-  id: string,
-  index: number,
-  totalPages: number,
-  options: ImportDesignOptions,
-  fetchImpl: typeof fetch,
-  updates: ImportProgress['updates']
-): Promise<boolean> {
-  const node = design.nodes[id]
-  const page = design.pages[index]
-  if (!node || !page || node.imageUrl) return true
-  const imageUrl = designAssetUrl(design.fileKey, design.version, id, 'png')
-  const filePath = designAssetPath(options.cacheDir, imageUrl)
-  if (filePath && (await fileExists(filePath))) {
-    node.imageUrl = imageUrl
-    updates.push({ nodeId: id, imageUrl })
-    await publish(design, page.id, index, totalPages, options, [{ nodeId: id, imageUrl }])
-    return true
-  }
-  const rendered = await renderNodeImages(design.fileKey, [id], options.token, fetchImpl, 'png', renderScale(node))
-  const remote = rendered.get(id)
-  if (!remote || !filePath) {
-    const warning = `No render for ${node.name || id}.`
-    design.warnings.push(warning)
-    updates.push({ nodeId: id, imageUrl: null, warning })
-    return false
-  }
-  await downloadSvg(remote, filePath, fetchImpl)
-  node.imageUrl = imageUrl
-  updates.push({ nodeId: id, imageUrl })
-  await publish(design, page.id, index, totalPages, options, [{ nodeId: id, imageUrl }])
-  return true
+  report([], true)
+  await options.flush?.()
 }
 
 function renderScale(node: { renderBounds: { width: number; height: number } | null; bounds: { width: number; height: number } | null }): number {
   const bounds = node.renderBounds ?? node.bounds
   if (!bounds) return 2
   return bounds.width * bounds.height > 1_500_000 ? 1 : 2
-}
-
-async function publish(
-  design: DesignFile,
-  pageId: string,
-  index: number,
-  totalPages: number,
-  options: ImportDesignOptions,
-  updates: ImportProgress['updates']
-): Promise<void> {
-  if (options.persist) await options.persist(design).catch(() => undefined)
-  options.onProgress({
-    fileKey: design.fileKey,
-    pageId,
-    completedPages: index + 1,
-    totalPages,
-    updates
-  })
 }
 
 function asStyleNode(value: unknown): FigmaNodeJson | null {
@@ -362,17 +414,29 @@ function asStyleNode(value: unknown): FigmaNodeJson | null {
 }
 
 function parseFileJson(value: unknown): FigmaFileJson {
-  const version = isRecord(value) && (typeof value.version === 'string' || typeof value.version === 'number')
+  if (!isRecord(value)) {
+    throw new FigmaApiError('Figma returned an invalid file response; expected a JSON object.', 502)
+  }
+  const name = typeof value.name === 'string' ? value.name : null
+  const version = typeof value.version === 'string' || typeof value.version === 'number'
     ? String(value.version)
     : null
-  if (!isRecord(value) || typeof value.name !== 'string' || !version) {
-    throw new FigmaApiError('Figma returned a file in an unexpected shape.', 502)
+  if (name === null || version === null || version.length === 0) {
+    const missing = [
+      ...(name === null ? ['name'] : []),
+      ...(version === null || version.length === 0 ? ['version'] : [])
+    ]
+    const fields = Object.keys(value).slice(0, 8)
+    throw new FigmaApiError(
+      `Figma returned a file response missing ${missing.join(' and ')}. Received fields: ${fields.join(', ') || '(none)'}.`,
+      502
+    )
   }
   if (!isNode(value.document) || value.document.type !== 'DOCUMENT') {
     throw new FigmaApiError('Figma returned a file without a document.', 502)
   }
   return {
-    name: value.name,
+    name,
     version,
     document: value.document,
     styles: isRecord(value.styles) ? value.styles : {}

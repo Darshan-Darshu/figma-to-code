@@ -31,6 +31,9 @@ export interface ContractLayout {
 export interface ContractNode {
   nodeId: string
   name: string
+  parentId?: string | null
+  childIds?: string[]
+  text?: string | null
   className: string
   kind: 'frame' | 'section' | 'text' | 'component' | 'image'
   box: ContractBox
@@ -69,14 +72,17 @@ export function compileDesignContract(
   const bounds = root?.bounds
   if (!nodes || !root || !bounds || bounds.width <= 0 || bounds.height <= 0) return null
   const collected: ContractNode[] = []
+  const visited = new Set<string>()
   const walk = (id: string, inFlow: boolean) => {
     const node = nodes[id]
-    if (!node || node.visible === false || !node.bounds) return
-    collected.push(toNode(node, bounds, id !== rootId && !inFlow))
+    if (!node || node.visible === false || !node.bounds || visited.has(id)) return
+    visited.add(id)
+    collected.push({ ...toNode(node, bounds, id !== rootId && !inFlow), parentId: id === rootId ? null : node.parentId })
     const childrenInFlow = Boolean(node.inspect?.layout)
     for (const child of node.childIds ?? []) walk(child, childrenInFlow)
   }
   walk(rootId, true)
+  for (const node of collected) node.childIds = node.childIds?.filter((id) => visited.has(id))
   const childIds = new Set(root.childIds ?? [])
   const sections = collected.filter((node) => childIds.has(node.nodeId))
   return {
@@ -89,8 +95,14 @@ export function compileDesignContract(
 }
 
 export function contractPrompt(contract: DesignContract, focusClass = ''): string {
-  const focus = focusClass ? contract.sections.filter((section) => section.className === focusClass) : contract.sections
-  const listed = focus.length > 0 ? focus : contract.sections
+  const focus = focusClass ? contract.sections.filter((section) => section.className === focusClass || section.nodeId === focusClass) : []
+  const selected = new Set(focus.map((node) => node.nodeId))
+  for (const node of contract.nodes) {
+    if (node.parentId && selected.has(node.parentId)) selected.add(node.nodeId)
+  }
+  const listed = focus.length > 0
+    ? contract.nodes.filter((node) => node.nodeId === contract.frame.nodeId || selected.has(node.nodeId))
+    : contract.nodes
   const lines = [
     `Frame ${contract.frame.width}x${contract.frame.height}${contract.frame.fill ? ` fill ${contract.frame.fill}` : ''}.`,
     `Colors: ${contract.tokens.colors.join(', ') || 'none'}.`,
@@ -99,11 +111,12 @@ export function contractPrompt(contract: DesignContract, focusClass = ''): strin
     `Radii: ${contract.tokens.radii.join(', ') || 'none'}.`,
     `Shadows: ${contract.tokens.shadows.join(', ') || 'none'}.`
   ]
-  if (focusClass && listed.length > 0) lines.push('Implement this section before the later ones.')
+  if (focus.length > 0) lines.push('Implement this section before the later ones. Keep its root layout constraints.')
   else if (contract.sections.length > 1) lines.push('Implement the first section, then the next.')
   for (const node of listed) lines.push(nodeLine(node))
   lines.push('Use the custom properties in src/lib/tokens/tokens.css for color, type, space, radius, and shadow.')
   lines.push('Use flex when the node has auto-layout. Position a node only when the contract says it is positioned.')
+  lines.push('Coordinates are relative to the frame. Preserve the parent hierarchy and exact text, including repeated labels.')
   lines.push('Put data-node on each contract node, using its node id.')
   return lines.join('\n')
 }
@@ -121,6 +134,9 @@ function toNode(node: DesignNode, frame: { x: number; y: number }, positioned: b
   return {
     nodeId: node.id,
     name: node.name,
+    parentId: node.parentId,
+    childIds: [...node.childIds],
+    text: node.text,
     className: className(node.name),
     kind: kindOf(node),
     box: {
@@ -240,10 +256,16 @@ function className(name: string): string {
 
 function nodeLine(node: ContractNode): string {
   const layout = node.layout
-    ? ` layout ${node.layout.direction} gap ${node.layout.gap} padding ${node.layout.paddingTop} ${node.layout.paddingRight} ${node.layout.paddingBottom} ${node.layout.paddingLeft}`
+    ? ` layout ${node.layout.direction} gap ${node.layout.gap} padding ${node.layout.paddingTop} ${node.layout.paddingRight} ${node.layout.paddingBottom} ${node.layout.paddingLeft} primaryAlign=${node.layout.primaryAlign} counterAlign=${node.layout.counterAlign}`
     : ''
   const placed = node.positioned ? ' positioned' : ''
-  const type = node.typeStyle?.fontSize != null ? ` type ${node.typeStyle.fontSize}` : ''
+  const type = node.typeStyle
+    ? ` typography ${Object.entries(node.typeStyle).filter(([, value]) => value != null).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(' ')}`
+    : ''
   const fill = node.fill ? ` fill ${node.fill}` : ''
-  return `${node.className} ${node.kind} "${node.name}" data-node="${node.nodeId}" ${node.box.width}x${node.box.height} at ${node.box.x},${node.box.y}${fill}${type}${layout}${placed}.`
+  const parent = node.parentId ? ` parent=${JSON.stringify(node.parentId)}` : ''
+  const text = node.text != null ? ` text=${JSON.stringify(node.text)}` : ''
+  const component = node.componentName ? ` component=${JSON.stringify(node.componentName)} variants=${JSON.stringify(node.variants)}` : ''
+  const radius = node.radius != null ? ` radius=${node.radius}` : ''
+  return `${node.className} ${node.kind} ${JSON.stringify(node.name)} data-node="${node.nodeId}"${parent} ${node.box.width}x${node.box.height} at ${node.box.x},${node.box.y}${text}${fill}${type}${layout}${component}${radius}${placed}.`
 }

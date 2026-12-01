@@ -1,5 +1,6 @@
 import type { DesignFile, ImportProgress, RecentProject } from '../shared/design.js'
 import { mountViewer } from './canvas.js'
+import { mergeImportProgress } from './import-progress.js'
 
 function required<T extends Element>(selector: string): T {
   const element = document.querySelector<T>(selector)
@@ -26,6 +27,10 @@ const pageSearch = required<HTMLInputElement>('#page-search')
 const pageSearchButton = required<HTMLButtonElement>('#page-search-button')
 const fileName = required<HTMLElement>('#file-name')
 const status = required<HTMLElement>('#status')
+const importActivity = required<HTMLElement>('#import-activity')
+const imageStatus = required<HTMLElement>('#image-status')
+const pauseImages = required<HTMLButtonElement>('#pause-images')
+const resumeImages = required<HTMLButtonElement>('#resume-images')
 const layers = required<HTMLElement>('#layers')
 const toolbar = required<HTMLElement>('#toolbar')
 const inspector = required<HTMLElement>('#inspector')
@@ -85,6 +90,9 @@ const viewer = mountViewer(
     },
     setStatus(message) {
       status.textContent = message
+    },
+    prioritizePage(pageId) {
+      if (currentJob) void window.api.prioritizeImportPage(currentJob.jobId, pageId).catch(() => undefined)
     }
   }
 )
@@ -116,22 +124,54 @@ function bindTabs(tabs: HTMLButtonElement[], panes: HTMLElement[]): void {
   })
 }
 
-const queuedProgress: ImportProgress[] = []
+const pendingProgress = new Map<string, ImportProgress>()
+let progressTimer: ReturnType<typeof setTimeout> | null = null
+let currentJob: { jobId: string; fileKey: string; version: string } | null = null
+let viewEpoch = 0
 let importing = false
 let closeAfterImport = false
 let rateLimited = false
 let cardError: { fileKey: string; message: string } | null = null
 
 window.api.onImportProgress((progress) => {
-  if (importing) {
-    queuedProgress.push(progress)
-    if (!rateLimited) {
-      importStatus.classList.remove('is-error')
-      importStatus.textContent = `Rendering ${progress.completedPages} of ${progress.totalPages} pages…`
-    }
-    return
-  }
-  showProgress(progress)
+  if (!currentJob || progress.jobId !== currentJob.jobId || progress.fileKey !== currentJob.fileKey || progress.version !== currentJob.version) return
+  const merged = mergeImportProgress(pendingProgress.get(progress.pageId), progress)
+  pendingProgress.delete(progress.pageId)
+  pendingProgress.set(progress.pageId, merged)
+  if (progressTimer === null) progressTimer = setTimeout(() => {
+    progressTimer = null
+    const pending = [...pendingProgress.values()]
+    pendingProgress.clear()
+    for (const event of pending) showProgress(event)
+  }, 50)
+})
+
+function clearImportView(): void {
+  viewEpoch += 1
+  currentJob = null
+  pendingProgress.clear()
+  if (progressTimer !== null) clearTimeout(progressTimer)
+  progressTimer = null
+  importActivity.hidden = true
+}
+
+pauseImages.addEventListener('click', () => {
+  if (!currentJob) return
+  pauseImages.disabled = true
+  void window.api.pauseImportImages(currentJob.jobId).catch((error: unknown) => {
+    imageStatus.textContent = error instanceof Error ? error.message : 'Could not pause image loading.'
+  }).finally(() => { pauseImages.disabled = false })
+})
+
+resumeImages.addEventListener('click', () => {
+  if (!currentJob) return
+  resumeImages.hidden = true
+  pauseImages.hidden = false
+  imageStatus.textContent = 'Resuming image loading...'
+  void window.api.startImportImages(currentJob.jobId).catch((error: unknown) => {
+    imageStatus.textContent = error instanceof Error ? error.message : 'Could not resume image loading.'
+    resumeImages.hidden = false
+  })
 })
 
 window.api.onRateLimit((message) => {
@@ -163,6 +203,9 @@ importForm.addEventListener('submit', (event) => {
 })
 
 closeProject.addEventListener('click', () => {
+  const jobId = currentJob?.jobId
+  clearImportView()
+  void window.api.cancelImport(jobId)
   workspace.hidden = true
   home.hidden = false
   void refreshRecents()
@@ -208,7 +251,10 @@ function renderCard(project: RecentProject): void {
 }
 
 async function openSaved(project: RecentProject): Promise<void> {
+  clearImportView()
+  const epoch = viewEpoch
   const result = await window.api.openRecent(project.fileKey)
+  if (epoch !== viewEpoch) return
   if (!result.ok) {
     cardError = { fileKey: project.fileKey, message: result.message }
     await refreshRecents()
@@ -216,7 +262,7 @@ async function openSaved(project: RecentProject): Promise<void> {
     return
   }
   cardError = null
-  await showFile(result.file, 'recent')
+  await showFile(result.file, 'recent', result.jobId, epoch)
 }
 
 function showImport(url = '', message = ''): void {
@@ -238,19 +284,20 @@ async function importFile(): Promise<void> {
   importing = true
   closeAfterImport = false
   rateLimited = false
-  queuedProgress.length = 0
+  clearImportView()
+  const epoch = viewEpoch
   importButton.disabled = true
-  cancelImport.disabled = true
+  cancelImport.disabled = false
   fileUrl.disabled = true
   token.disabled = true
   importStatus.classList.remove('is-error')
   importStatus.textContent = 'Importing from Figma…'
-  let imported = false
   try {
     const result = await window.api.importFigmaFile({
       url: fileUrl.value,
       token: token.value
     })
+    if (epoch !== viewEpoch) return
     if (closeAfterImport || (!result.ok && result.error === 'cancelled')) {
       importModal.hidden = true
       return
@@ -265,8 +312,7 @@ async function importFile(): Promise<void> {
       return
     }
     token.value = ''
-    await showFile(result.file, 'import')
-    imported = true
+    await showFile(result.file, 'import', result.jobId, epoch)
   } catch (error) {
     if (closeAfterImport) {
       importModal.hidden = true
@@ -280,17 +326,14 @@ async function importFile(): Promise<void> {
     cancelImport.disabled = false
     fileUrl.disabled = false
     token.disabled = false
-    const pending = queuedProgress.splice(0)
-    if (imported) {
-      for (const progress of pending) showProgress(progress)
-    }
   }
 }
 
-async function showFile(file: DesignFile, source: 'import' | 'recent'): Promise<void> {
+async function showFile(file: DesignFile, source: 'import' | 'recent', jobId?: string, epoch = viewEpoch): Promise<void> {
   cardError = null
-  const loaded = await window.api.loadEdits(file.fileKey)
-  const spec = await window.api.loadSpec(file.fileKey)
+  const [loaded, spec] = await Promise.all([window.api.loadEdits(file.fileKey), window.api.loadSpec(file.fileKey)])
+  if (epoch !== viewEpoch) return
+  currentJob = jobId ? { jobId, fileKey: file.fileKey, version: file.version } : null
   importModal.hidden = true
   home.hidden = true
   workspace.hidden = false
@@ -299,13 +342,32 @@ async function showFile(file: DesignFile, source: 'import' | 'recent'): Promise<
   const editWarning = loaded.warning ? ` ${loaded.warning}` : ''
   const specWarning = spec.warning ? ` ${spec.warning}` : ''
   status.textContent = source === 'import' ? `Imported ${file.name}.${warningText}${editWarning}${specWarning}` : `${editWarning}${specWarning}`.trim()
+  if (jobId) {
+    importActivity.hidden = false
+    pauseImages.hidden = false
+    resumeImages.hidden = true
+    imageStatus.textContent = 'Loading page images...'
+    const started = await window.api.startImportImages(jobId)
+    if (!started && currentJob?.jobId === jobId) {
+      imageStatus.textContent = 'Image loading could not be started. Reopen this project to retry.'
+      pauseImages.hidden = true
+    }
+  }
 }
 
 function showProgress(progress: ImportProgress): void {
+  if (!currentJob || progress.jobId !== currentJob.jobId) return
   viewer.applyProgress(progress)
   const warnings = progress.updates.filter((update) => update.warning).length
   const warningText = warnings > 0 ? ` ${warnings} layers had no render.` : ''
-  status.textContent = `Loaded ${progress.completedPages} of ${progress.totalPages} pages.${warningText}`
+  const terminal = progress.phase === 'complete'
+  const stopped = progress.phase === 'paused' || progress.phase === 'failed' || progress.phase === 'cancelled'
+  importActivity.hidden = terminal
+  pauseImages.hidden = stopped || terminal
+  resumeImages.hidden = !stopped
+  imageStatus.textContent = progress.message ?? (progress.currentPage !== undefined
+    ? `Page ${progress.currentPage}/${progress.totalPages}: ${progress.pageName ?? ''}. Frames ${progress.completedFrames ?? 0}/${progress.totalFrames ?? 0}.${warningText}`
+    : `Images: ${progress.completedPages}/${progress.totalPages} pages.${warningText}`)
 }
 
 function formatEdited(openedAt: string, now = Date.now()): string {

@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import type { DesignFile, DesignNode } from '../../shared/design.ts'
-import { listRecents, openRecent, rememberProject } from './recents.ts'
+import { createDesignCheckpoint, listRecents, openRecent, rememberProject } from './recents.ts'
 
 function node(id: string, imageUrl: string | null): DesignNode {
   return {
@@ -39,6 +39,23 @@ function design(fileKey: string, name: string, imageUrl: string | null = null): 
 }
 
 describe('recent projects', () => {
+  it('coalesces repeated checkpoints and flushes the latest dirty state', async () => {
+    let writes = 0
+    let latest = 0
+    let saved = 0
+    const checkpoint = createDesignCheckpoint(async () => { writes += 1; saved = latest }, 60_000)
+    for (let index = 1; index <= 20; index += 1) {
+      latest = index
+      await checkpoint.mark()
+    }
+    assert.equal(writes, 1)
+    await checkpoint.flush()
+    assert.equal(writes, 2)
+    assert.equal(saved, 20)
+    await checkpoint.flush()
+    assert.equal(writes, 2)
+  })
+
   it('stores projects newest first and reopens the saved design', async () => {
     const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'figma-recents-'))
     await rememberProject(cacheDir, design('Older', 'Older file', 'design://older/thumb'), 'https://www.figma.com/design/Older/a', '2026-01-01T00:00:00.000Z')
