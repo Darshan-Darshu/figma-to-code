@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { describe, it } = require('node:test')
-const { globFiles, grepRepo } = require('./tools')
+const { globFiles, grepRepo, readFile } = require('./tools')
 
 describe('agent search tools', () => {
   it('finds a line and a nested tsx file, and skips node_modules', () => {
@@ -21,5 +21,22 @@ describe('agent search tools', () => {
     assert.match(files.text, /src\/App\.tsx/)
     assert.match(files.text, /src\/components\/Form\.tsx/)
     assert.equal(files.text.includes('node_modules'), false)
+  })
+
+  it('reads from a start line and searches a file path', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-search-'))
+    fs.mkdirSync(path.join(folder, 'src'), { recursive: true })
+    const lines = Array.from({ length: 400 }, (_, index) => index === 99 ? 'const Dashboard = broken' : `L${index + 1}`)
+    fs.writeFileSync(path.join(folder, 'src', 'Screen.tsx'), `${lines.join('\n')}\n`)
+    const read = readFile(folder, 'src/Screen.tsx', '90')
+    assert.equal(read.ok, true)
+    assert.equal(read.text.split('\n')[0], 'L90')
+    assert.equal(read.text.split('\n').length, 200)
+    assert.match(read.text, /const Dashboard = broken/)
+    assert.equal(read.text.includes('L89'), false)
+    const found = grepRepo(folder, 'Dashboard', 'src/Screen.tsx')
+    assert.equal(found.ok, true)
+    assert.match(found.text, /src\/Screen\.tsx:100:/)
+    assert.equal(found.text.includes('ENOTDIR'), false)
   })
 })

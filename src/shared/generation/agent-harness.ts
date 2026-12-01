@@ -3,10 +3,12 @@ import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
 import { contractPrompt, type DesignContract } from './design-contract.js'
 import { browserScript, lineChange, screenshotPath } from './gates.js'
 import { generationAllowed } from './config.js'
+import { errorLocations, formatExcerpt, missedPatchExcerpt, prependExcerpts, sourceWindow } from './error-context.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
 import { declarationsFromContracts, renderTokenCss } from './token-css.js'
 import type { GenerationEvent, ToolResult } from './protocol.js'
 import {
+  BUILD_FAILED_TEXT,
   CLOSURE_TEXT,
   EXPLORE_NUDGE_TEXT,
   MAX_ITERATIONS,
@@ -19,6 +21,7 @@ import {
   compactMessages,
   explorationStreak,
   iterationNudge,
+  latestCheckFailed,
   splitCommand,
   stationarityAction,
   toolFingerprint,
@@ -144,13 +147,14 @@ export async function runAgentHarness(input: {
       state.blocked = { taskId: 'agent', reason: 'The same tool call was repeated.' }
       return finish(1, state.blocked.reason, 'blocked', 'Blocked')
     }
+    const checkFailed = latestCheckFailed(state.messages)
     const notes = [
       stationarity === 'nudge' ? STATIONARITY_NUDGE_TEXT : '',
-      explorationStreak(names) ? EXPLORE_NUDGE_TEXT : '',
-      iterationNudge(iteration) ?? ''
+      !checkFailed && explorationStreak(names) ? EXPLORE_NUDGE_TEXT : '',
+      checkFailed ? BUILD_FAILED_TEXT : (iterationNudge(iteration) ?? '')
     ].filter(Boolean)
     for (const note of notes) state.messages.push({ role: 'user', content: note })
-    const closure = closureOnly(iteration)
+    const closure = closureOnly(iteration) && state.builtEdits === state.edits && state.edits > 0
     const tools = agentTools(closure)
     state.messages = compactMessages(state.messages)
     await save()
@@ -273,6 +277,10 @@ async function executeCall(
     if (result.ok) {
       state.edits += 1
       io.emit({ kind: 'feed', tone: 'edit', line: call.arguments.path ?? '', path: call.arguments.path ?? '', added: change.added, removed: change.removed })
+      return result
+    }
+    if (call.name === 'edit_file' && result.text.includes('not found')) {
+      return { ...result, text: await explainMiss(io, call.arguments.path ?? '', call.arguments.old_string ?? '', result.text) }
     }
     return result
   }
@@ -283,9 +291,10 @@ async function executeCall(
     if (rejection) return { ok: false, text: rejection, code: 'rejected' }
     const result = await io.call('shell', { command: parsed.command, args: parsed.args.join('\n'), role: 'model' })
     if (result.ok && commandText({ command: parsed.command, args: parsed.args }) === commandText(input.config.verify)) state.builtEdits = state.edits
-    const tail = result.text.split('\n').slice(-8).join('\n')
+    const explained = await explainBuild(io, result.text)
+    const tail = explained.split('\n').slice(-8).join('\n')
     io.emit({ kind: 'feed', tone: 'command', line: `${call.arguments.command ?? ''}\n${tail}`.trim() })
-    return result
+    return { ...result, text: explained }
   }
   if (call.name === 'grep_repo' || call.name === 'list_dir') {
     const rejection = reviewAgentList(call.arguments.path || '.')
@@ -313,7 +322,7 @@ async function dispatch(call: AgentToolCall, _config: GenerationConfig, io: Agen
     return io.call('write_file', { path: call.arguments.path ?? '', contents: call.arguments.contents ?? '' })
   }
   if (call.name === 'grep_repo') return io.call('grep_repo', { pattern: call.arguments.pattern ?? '', path: call.arguments.path || '.' })
-  if (call.name === 'read_file') return io.call('read_file', { path: call.arguments.path ?? '' })
+  if (call.name === 'read_file') return io.call('read_file', { path: call.arguments.path ?? '', start: call.arguments.start ?? '' })
   if (call.name === 'list_dir') return io.call('list_dir', { path: call.arguments.path || '.' })
   if (call.name === 'glob_files') return io.call('glob_files', { pattern: call.arguments.pattern ?? '' })
   return { ok: false, text: 'Unknown tool.', code: 'rejected' }
@@ -323,12 +332,32 @@ function remember(state: AgentState, call: AgentToolCall, result: ToolResult): v
   state.messages.push({ role: 'tool', name: call.name, toolCallId: call.id, content: truncateToolResult(call.name, result.text) })
 }
 
+async function explainBuild(io: AgentIO, text: string): Promise<string> {
+  if (!text.includes('error TS')) return text
+  const excerpts: string[] = []
+  for (const location of errorLocations(text)) {
+    if (reviewAgentPath(location.path)) continue
+    const file = await io.call('read_file', { path: location.path })
+    if (!file.ok || !file.text) continue
+    excerpts.push(formatExcerpt(location.path, sourceWindow(file.text, location.line)))
+  }
+  return prependExcerpts(text, excerpts)
+}
+
+async function explainMiss(io: AgentIO, path: string, snippet: string, text: string): Promise<string> {
+  if (!snippet || reviewAgentPath(path)) return text
+  const file = await io.call('read_file', { path })
+  if (!file.ok || !file.text) return text
+  return `${text}\n${missedPatchExcerpt(path, file.text, snippet)}`
+}
+
 async function measureScreens(spec: ProjectSpec, config: GenerationConfig, io: AgentIO, freshBuild: boolean): Promise<{ ok: true } | { ok: false; issue: string }> {
   if (spec.screens.length === 0) return { ok: false, issue: 'The plan has no screens to measure.' }
   if (!freshBuild) {
     const built = await io.call('shell', { command: config.verify.command, args: config.verify.args.join('\n'), role: 'session' })
-    io.emit({ kind: 'feed', tone: 'command', line: `npm run build\n${built.text.split('\n').slice(-8).join('\n')}`.trim() })
-    if (!built.ok) return { ok: false, issue: built.text || 'The project check failed.' }
+    const explained = await explainBuild(io, built.text)
+    io.emit({ kind: 'feed', tone: 'command', line: `npm run build\n${explained.split('\n').slice(-8).join('\n')}`.trim() })
+    if (!built.ok) return { ok: false, issue: explained || 'The project check failed.' }
   }
   const started = await io.call('browser', { action: 'start' })
   if (!started.ok) return { ok: false, issue: started.text || 'The dev server did not start.' }

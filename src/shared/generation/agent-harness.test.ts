@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { TIMEOUT_TEXT, compactMessages, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
+import { BUILD_FAILED_TEXT, TIMEOUT_TEXT, compactMessages, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
 import { agentStateText, emptyAgentState, readAgentState, runAgentHarness, type AgentIO, type AgentState } from './agent-harness.ts'
 import { reactConfig } from './config.ts'
 import type { DesignContract } from './design-contract.ts'
@@ -195,6 +195,111 @@ describe('runAgentHarness', () => {
     assert.equal(JSON.stringify(restored.messages).includes('"path":"src/0.tsx"'), false)
     assert.equal(result.state.messages.some((message) => message.toolCalls?.some((toolCall) => toolCall.arguments.path === 'src/7.tsx' && toolCall.arguments.old_string === body)), true)
   })
+
+  it('attaches source windows for the first three build errors', async () => {
+    const ready = setup()
+    const log = [
+      "src/A.tsx(10,1): error TS1005: ';' expected.",
+      "src/B.tsx(3,1): error TS1005: ';' expected.",
+      'src/C.tsx(2,1): error TS1128: Declaration or statement expected.',
+      "src/D.tsx(1,1): error TS1005: ';' expected."
+    ].join('\n')
+    const file = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`).join('\n')
+    const script: AgentTurn[] = [
+      turn([call('run_command', { command: 'npm run build' }, 'build')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'shell') return { ok: false, text: log }
+      if (name === 'read_file' && input.path.endsWith('tokens.css')) return { ok: true, text: '/* tokens */\n' }
+      if (name === 'read_file') return { ok: true, text: file }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const text = result.state.messages.map((message) => message.content).join('\n')
+    assert.match(text, /src\/A\.tsx lines 1-18:/)
+    assert.match(text, /src\/B\.tsx lines 1-11:/)
+    assert.match(text, /src\/C\.tsx lines 1-10:/)
+    assert.equal(text.includes('src/D.tsx lines'), false)
+    assert.equal(text.indexOf('src/A.tsx lines') < text.indexOf('src/D.tsx(1,1)'), true)
+  })
+
+  it('shows the real lines when an edit snippet misses', async () => {
+    const ready = setup()
+    const file = [
+      'const Dashboard = () => {',
+      '  {',
+      "    id: '2'",
+      '  ]',
+      '',
+      'const Dashboard = () => {'
+    ].join('\n')
+    const snippet = file.replace('  ]', '  }')
+    const script: AgentTurn[] = [
+      turn([call('edit_file', { path: 'src/components/screens/Screen01RegionDashboardV1.tsx', old_string: snippet, new_string: 'const Dashboard = () => {\n' }, 'edit')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'edit_file') return { ok: false, text: 'The snippet was not found. Read the file and patch the exact lines.' }
+      if (name === 'read_file' && input.path.endsWith('tokens.css')) return { ok: true, text: '/* tokens */\n' }
+      if (name === 'read_file') return { ok: true, text: file }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const text = result.state.messages.map((message) => message.content).join('\n')
+    assert.match(text, /Screen01RegionDashboardV1\.tsx lines/)
+    assert.match(text, /\]/)
+    assert.equal(text.includes('  }'), false)
+  })
+
+  it('attaches the same excerpt when completion runs a failing check', async () => {
+    const ready = setup()
+    const file = Array.from({ length: 30 }, (_, index) => index === 12 ? '  ]' : `line ${index + 1}`).join('\n')
+    const script: AgentTurn[] = [
+      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' }, 'write')]),
+      turn([call('attempt_completion', { summary: 'done' }, 'done')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'write_file') return { ok: true, text: 'Wrote src/App.tsx.' }
+      if (name === 'shell') return { ok: false, text: "src/A.tsx(10,1): error TS1005: ';' expected." }
+      if (name === 'read_file' && input.path.endsWith('tokens.css')) return { ok: true, text: '/* tokens */\n' }
+      if (name === 'read_file') return { ok: true, text: file }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const text = result.state.messages.map((message) => message.content).join('\n')
+    assert.match(text, /src\/A\.tsx lines 1-18:/)
+    assert.match(text, /\]/)
+    assert.equal(result.state.matched, false)
+  })
+
+  it('keeps edit_file available when the build is still failing', async () => {
+    const ready = setup()
+    let names: string[] = []
+    let note = ''
+    const box = harness(async (messages, tools) => {
+      names = tools.map((tool) => tool.function.name)
+      note = messages.filter((message) => message.role === 'user').map((message) => message.content).join('\n')
+      return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    })
+    const result = await runAgentHarness({
+      ...ready,
+      state: {
+        ...emptyAgentState(),
+        emptyBuild: true,
+        iteration: 98,
+        edits: 2,
+        builtEdits: 0,
+        messages: [{ role: 'tool', name: 'run_command', content: "src/App.tsx(4,1): error TS1005: ';' expected." }]
+      },
+      io: box.io
+    })
+    assert.equal(names.includes('edit_file'), true)
+    assert.match(note, new RegExp(BUILD_FAILED_TEXT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    assert.equal(note.includes('attempt_completion'), false)
+    assert.equal(result.code, 1)
+  })
 })
 
 describe('agent tool helpers', () => {
@@ -245,6 +350,18 @@ describe('agent tool helpers', () => {
     assert.equal(calls.some((toolCall) => toolCall.arguments.path === 'src/0.tsx'), false)
     assert.equal(calls.find((toolCall) => toolCall.arguments.path === 'src/7.tsx')?.arguments.old_string, body)
     assert.equal(compacted[0]?.role, 'system')
+  })
+
+  it('keeps the latest build error whole', () => {
+    const error = `src/App.tsx(94,1): error TS1005: ';' expected.\n${'x'.repeat(800)}`
+    const messages: AgentMessage[] = [
+      ...Array.from({ length: 8 }, () => ({ role: 'tool' as const, name: 'read_file', content: 'y'.repeat(500) })),
+      { role: 'tool', name: 'run_command', content: error },
+      ...Array.from({ length: 6 }, () => ({ role: 'tool' as const, name: 'read_file', content: 'z'.repeat(500) }))
+    ]
+    const compacted = compactMessages(messages, 100)
+    assert.equal(compacted.find((message) => message.content.includes('error TS'))?.content, error)
+    assert.match(compacted[0]?.content ?? '', /truncated/)
   })
 })
 

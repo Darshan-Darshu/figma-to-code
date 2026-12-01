@@ -15,7 +15,7 @@ function resetTools() {
 async function executeTool(vscode, folder, blueprint, request) {
   const input = request.input || {}
   try {
-    if (request.name === 'read_file') return tag(readFile(folder, input.path))
+    if (request.name === 'read_file') return tag(readFile(folder, input.path, input.start))
     if (request.name === 'list_tree') return tag(listTree(folder, input.path || '.'))
     if (request.name === 'list_dir') return tag(listDir(folder, input.path || '.'))
     if (request.name === 'grep_repo') return tag(grepRepo(folder, input.pattern, input.path || '.'))
@@ -48,11 +48,14 @@ function tag(result) {
   return { ...result, code: 'failed' }
 }
 
-function readFile(folder, relative) {
+function readFile(folder, relative, startLine) {
   if (!inside(folder, relative)) return { ok: false, text: `Rejected ${relative}.` }
   const file = path.resolve(folder, relative)
   if (!fs.existsSync(file)) return { ok: true, text: '' }
-  return { ok: true, text: fs.readFileSync(file, 'utf8') }
+  const text = fs.readFileSync(file, 'utf8')
+  const start = Number(startLine)
+  if (!Number.isInteger(start) || start < 1) return { ok: true, text }
+  return { ok: true, text: text.split('\n').slice(start - 1, start - 1 + 200).join('\n') }
 }
 
 function listTree(folder, relative) {
@@ -256,27 +259,32 @@ function grepRepo(folder, pattern, relative) {
   }
   const root = relative === '.' || !relative ? folder : path.resolve(folder, relative)
   const lines = []
+  const collect = (full) => {
+    if (lines.length >= 30) return
+    let text = ''
+    try {
+      text = fs.readFileSync(full, 'utf8')
+    } catch {
+      return
+    }
+    const rel = path.relative(folder, full)
+    text.split('\n').forEach((line, index) => {
+      if (lines.length >= 30) return
+      if (expression.test(line)) lines.push(`${rel}:${index + 1}:${line}`)
+      expression.lastIndex = 0
+    })
+  }
+  if (fs.existsSync(root) && fs.statSync(root).isFile()) {
+    collect(root)
+    return { ok: true, text: lines.join('\n') }
+  }
   const walk = (current) => {
     if (lines.length >= 30 || !fs.existsSync(current)) return
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
       if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'design') continue
       const full = path.join(current, entry.name)
-      if (entry.isDirectory()) {
-        walk(full)
-        continue
-      }
-      let text = ''
-      try {
-        text = fs.readFileSync(full, 'utf8')
-      } catch {
-        continue
-      }
-      const rel = path.relative(folder, full)
-      text.split('\n').forEach((line, index) => {
-        if (lines.length >= 30) return
-        if (expression.test(line)) lines.push(`${rel}:${index + 1}:${line}`)
-        expression.lastIndex = 0
-      })
+      if (entry.isDirectory()) walk(full)
+      else collect(full)
     }
   }
   walk(root)
@@ -341,4 +349,4 @@ async function agentEdit(vscode, folder, input) {
   })
 }
 
-module.exports = { executeTool, globFiles, grepRepo, resetTools }
+module.exports = { executeTool, globFiles, grepRepo, readFile, resetTools }

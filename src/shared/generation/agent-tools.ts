@@ -57,10 +57,11 @@ function tool(name: string, description: string, properties: Record<string, { ty
 export const AGENT_TOOLS: ToolDefinition[] = [
   tool('grep_repo', 'Search the project for a pattern. Results stop at 30 matches.', {
     pattern: stringParam('Text or regular expression to find.'),
-    path: stringParam('Directory to search. Use . for the project root.')
+    path: stringParam('Directory or file to search. Use . for the project root.')
   }, ['pattern']),
-  tool('read_file', 'Read a project file. Long files are truncated.', {
-    path: stringParam('Path relative to the project root.')
+  tool('read_file', 'Read a project file. Pass start to begin at that line. Long reads are truncated.', {
+    path: stringParam('Path relative to the project root.'),
+    start: stringParam('Optional 1-based line. Returns 200 lines from there.')
   }, ['path']),
   tool('list_dir', 'List the immediate children of a directory.', {
     path: stringParam('Directory relative to the project root. Use . for the root.')
@@ -154,6 +155,13 @@ function shrinkHistory(messages: AgentMessage[], budget: number): AgentMessage[]
   if (estimate(messages) <= budget) return messages
   const toolIndexes = messages.flatMap((message, index) => message.role === 'tool' ? [index] : [])
   const keepTools = new Set(toolIndexes.slice(-KEEP_RECENT_TOOLS))
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role === 'tool' && message.content.includes('error TS')) {
+      keepTools.add(index)
+      break
+    }
+  }
   const freshEdits = freshEditKeys(messages)
   const keepEdits = new Set(freshEdits.slice(-KEEP_RECENT_TOOLS))
   return messages.map((message, index) => {
@@ -243,10 +251,22 @@ function latestError(messages: AgentMessage[]): string {
   for (const message of messages) {
     if (message.role !== 'tool') continue
     if (/error TS|expected .+actual|could not be measured|The project check failed|';' expected|Declaration or statement expected/i.test(message.content)) {
-      found = message.content.slice(0, 1500)
+      found = message.content
     }
   }
-  return found
+  if (found.length <= 1500) return found
+  const index = found.search(/error TS/i)
+  if (index < 0) return found.slice(0, 1500)
+  return found.slice(Math.max(0, index - 200), Math.max(0, index - 200) + 1500)
+}
+
+export function latestCheckFailed(messages: AgentMessage[]): boolean {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message?.role !== 'tool') continue
+    return message.content.includes('error TS')
+  }
+  return false
 }
 
 export function splitCommand(line: string): { command: string; args: string[] } | null {
@@ -265,3 +285,4 @@ export const EXPLORE_NUDGE_TEXT = 'You have enough context. Edit a file or call 
 export const NO_EDIT_TEXT = 'attempt_completion was rejected because no edit has succeeded.'
 export const CLOSURE_TEXT = 'Only attempt_completion is available on this iteration.'
 export const TIMEOUT_TEXT = 'The model call timed out.'
+export const BUILD_FAILED_TEXT = 'The project check failed. Edit the lines shown in the error.'
