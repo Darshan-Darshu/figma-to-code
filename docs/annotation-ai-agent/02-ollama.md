@@ -1,5 +1,20 @@
 # Local Ollama
 
+## Provider selection
+
+The main process and generation CLI load `.env` from the `figma-to-code` project root. Copy `.env.example` to `.env` and set `CLOUD_PROVIDER=true` to route annotation, planning, generation, vision, and document embeddings through Vertex AI. If the setting is false or unset, calls continue to use local Ollama.
+
+Vertex mode requires `VERTEX_AI_PROJECT`; `VERTEX_AI_LOCATION` defaults to `global`. Override the text, vision, and embedding models with `VERTEX_AI_TEXT_MODEL`, `VERTEX_AI_VISION_MODEL`, and `VERTEX_AI_EMBEDDING_MODEL`. Vertex errors are surfaced to the caller; the app does not fall back to Ollama.
+
+## Vertex AI setup
+
+1. Enable the Vertex AI API and billing for the configured Google Cloud project.
+2. Grant the signed-in user Vertex AI permissions, such as `roles/aiplatform.user`.
+3. Authenticate with Application Default Credentials: `gcloud auth application-default login`.
+4. Set `CLOUD_PROVIDER=true` and `VERTEX_AI_PROJECT` in the local `.env` file.
+
+The Google GenAI SDK uses ADC; do not put service-account keys or API keys in `.env`. Cloud mode sends model prompts and generation context, selected design images, and document text to Vertex AI. Keep `CLOUD_PROVIDER=false` when those inputs must remain local.
+
 Intent parsing runs in the Electron main process against a local Ollama server. The renderer sends the brief and the chosen operations. It receives mentions, or a failure the modal can show. The renderer never opens a socket to Ollama.
 
 ## Endpoint

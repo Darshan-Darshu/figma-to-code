@@ -8,6 +8,8 @@ import type { VisionOffer } from '../../shared/annotation/agent/ground.js'
 import { parseIntent } from '../../shared/annotation/agent/intent.js'
 import { parseScreenshotJudge } from '../../shared/generation/gates.js'
 import { designAssetPath } from '../figma/design-url.js'
+import { readAIProviderConfig, vertexConfigurationError } from './provider-config.js'
+import { embedVertexTexts, generateVertexAgentTurn, generateVertexText, generateVertexVision, vertexErrorMessage } from './vertex.js'
 
 const ENDPOINT = 'http://127.0.0.1:11434/api/chat'
 const EMBED_ENDPOINT = 'http://127.0.0.1:11434/api/embed'
@@ -107,6 +109,22 @@ async function jsonTurn(
   messages: { role: string; content: string }[],
   fetchImpl: typeof fetch
 ): Promise<{ ok: true; body: unknown; usage?: { prompt: number; completion: number } } | { ok: false; message: string; retry: boolean }> {
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { ok: false, message: configError, retry: false }
+    try {
+      const content = await generateVertexText(messages, provider.vertexTextModel, { json: true, signal: AbortSignal.timeout(TIMEOUT_MS) })
+      if (!content) return { ok: false, message: 'Vertex AI did not return a plan.', retry: true }
+      try {
+        return { ok: true, body: JSON.parse(stripFences(content)) }
+      } catch {
+        return { ok: false, message: 'The plan draft could not be read.', retry: true }
+      }
+    } catch (error) {
+      return { ok: false, message: vertexErrorMessage(error), retry: false }
+    }
+  }
   const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
   let response: Response
   try {
@@ -142,6 +160,22 @@ export async function completePlanDraft(
   messages: { role: string; content: string }[],
   fetchImpl: typeof fetch = fetch
 ): Promise<{ ok: true; body: unknown } | { ok: false; message: string }> {
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { ok: false, message: configError }
+    try {
+      const content = await generateVertexText(messages, provider.vertexTextModel, { json: true, signal: AbortSignal.timeout(TIMEOUT_MS) })
+      if (!content) return { ok: false, message: 'Vertex AI did not return a plan.' }
+      try {
+        return { ok: true, body: JSON.parse(stripFences(content)) }
+      } catch {
+        return { ok: false, message: 'The plan draft could not be read.' }
+      }
+    } catch (error) {
+      return { ok: false, message: vertexErrorMessage(error) }
+    }
+  }
   const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
   let response: Response
   try {
@@ -176,6 +210,32 @@ export async function completeGenerationTurn(
   fetchImpl: typeof fetch = fetch,
   wait: GenerationWait = {}
 ): Promise<ModelTurn> {
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { message: configError, failed: true }
+    const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), deadlineMs)
+    const onParentAbort = () => controller.abort()
+    wait.signal?.addEventListener('abort', onParentAbort, { once: true })
+    if (wait.signal?.aborted) controller.abort()
+    try {
+      const content = await generateVertexText(messages, provider.vertexTextModel, { json: true, signal: controller.signal })
+      if (!content) return { message: 'Vertex AI did not return a generation tool call.', failed: true }
+      try {
+        return parseGenerationTurn(JSON.parse(stripFences(content))) ?? { message: 'Vertex AI did not return a generation tool call.', failed: true }
+      } catch {
+        return { message: 'Vertex AI did not return a generation tool call.', failed: true }
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return { message: 'Vertex AI took too long to respond.', failed: true, timedOut: true }
+      return { message: vertexErrorMessage(error), failed: true }
+    } finally {
+      clearTimeout(timer)
+      wait.signal?.removeEventListener('abort', onParentAbort)
+    }
+  }
   const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
   const firstByteMs = wait.firstByteMs ?? GENERATION_FIRST_BYTE_MS
   const idleMs = wait.idleMs ?? GENERATION_IDLE_MS
@@ -262,6 +322,40 @@ export async function completeAgentTurn(
   fetchImpl: typeof fetch = fetch,
   wait: GenerationWait = {}
 ): Promise<AgentTurn> {
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { content: '', toolCalls: [], message: configError, failed: true }
+    const firstByteMs = wait.firstByteMs ?? GENERATION_FIRST_BYTE_MS
+    const idleMs = wait.idleMs ?? GENERATION_IDLE_MS
+    const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
+    const controller = new AbortController()
+    const started = Date.now()
+    let timer = setTimeout(() => controller.abort(), Math.min(firstByteMs, deadlineMs))
+    const onParentAbort = () => controller.abort()
+    wait.signal?.addEventListener('abort', onParentAbort, { once: true })
+    if (wait.signal?.aborted) controller.abort()
+    const bump = () => {
+      clearTimeout(timer)
+      const remaining = deadlineMs - (Date.now() - started)
+      if (remaining <= 0) {
+        controller.abort()
+        return
+      }
+      timer = setTimeout(() => controller.abort(), Math.min(idleMs, remaining))
+    }
+    try {
+      const turn = await generateVertexAgentTurn(messages, tools, provider.vertexTextModel, controller.signal, bump)
+      if (!turn.content.trim() && turn.toolCalls.length === 0) return { content: '', toolCalls: [], message: 'Vertex AI did not return a generation tool call.', failed: true }
+      return turn
+    } catch (error) {
+      if (controller.signal.aborted) return { content: '', toolCalls: [], message: 'Vertex AI took too long to respond.', failed: true, timedOut: true }
+      return { content: '', toolCalls: [], message: vertexErrorMessage(error), failed: true }
+    } finally {
+      clearTimeout(timer)
+      wait.signal?.removeEventListener('abort', onParentAbort)
+    }
+  }
   const firstByteMs = wait.firstByteMs ?? GENERATION_FIRST_BYTE_MS
   const idleMs = wait.idleMs ?? GENERATION_IDLE_MS
   const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
@@ -371,6 +465,41 @@ export async function judgeScreenshot(
   input: { screenshot: Buffer; reference: Buffer; regions?: string },
   fetchImpl: typeof fetch = fetch
 ): Promise<{ ok: true; match: boolean; differences: string[] } | { ok: false; message: string }> {
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { ok: false, message: configError }
+    let correction = ''
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let content: string
+      try {
+        content = await generateVertexVision(
+          provider.vertexVisionModel,
+          'Compare the browser screenshot with the Figma frame. Return JSON {"match":boolean,"differences":string[]}. match is true when the screenshot shows the same regions: sidebar, header, cards, charts, and sections, with the same colors and type. Spacing may differ. differences lists the missing or wrong regions, at most 8 items. Each item names the region and what is missing.',
+          judgeUserMessage(correction, input.regions),
+          [input.screenshot, input.reference],
+          { signal: AbortSignal.timeout(VISION_TIMEOUT_MS) }
+        )
+      } catch (error) {
+        return { ok: false, message: vertexErrorMessage(error) }
+      }
+      if (!content) {
+        correction = 'The response had no JSON object.'
+        continue
+      }
+      try {
+        const parsed = parseScreenshotJudge(JSON.parse(stripFences(content)))
+        if (!parsed) {
+          correction = 'The response had no match boolean.'
+          continue
+        }
+        return { ok: true, match: parsed.match, differences: parsed.differences }
+      } catch {
+        correction = 'The response was not a JSON object.'
+      }
+    }
+    return { ok: false, message: 'The screenshot could not be judged.' }
+  }
   const model = await listedVisionModel(fetchImpl)
   if (!model || model === 'down') return { ok: false, message: 'The screenshot could not be judged.' }
   let correction = ''
@@ -434,6 +563,29 @@ export async function describeFrameImage(
   image: Buffer,
   fetchImpl: typeof fetch = fetch
 ): Promise<{ ok: true; text: string } | { ok: false; message: string }> {
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { ok: false, message: configError }
+    try {
+      const content = await generateVertexVision(
+        provider.vertexVisionModel,
+        'Describe the Figma frame for a developer. Return JSON {"description":string}. Cover layout, visible text, and spacing.',
+        'Describe this frame.',
+        [image],
+        { signal: AbortSignal.timeout(VISION_TIMEOUT_MS) }
+      )
+      if (!content) return { ok: false, message: 'The frame image could not be described.' }
+      try {
+        const description = parseFrameDescription(JSON.parse(stripFences(content)))
+        return description ? { ok: true, text: description } : { ok: false, message: 'The frame image could not be described.' }
+      } catch {
+        return { ok: false, message: 'The frame image could not be described.' }
+      }
+    } catch (error) {
+      return { ok: false, message: vertexErrorMessage(error) }
+    }
+  }
   const model = await listedVisionModel(fetchImpl)
   if (model === 'down') return { ok: false, message: 'The frame image could not be described.' }
   if (!model) return { ok: false, message: VISION_SKIP }
@@ -484,30 +636,47 @@ function parseFrameDescription(value: unknown): string | null {
 
 export async function parseAnnotationIntent(input: unknown, fetchImpl: typeof fetch = fetch): Promise<IntentResult> {
   if (!isIntentInput(input)) return { ok: false, message: 'Enter a screen name, a brief, and the APIs to use.' }
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { ok: false, message: configError }
+  }
   const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
   let correction = ''
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let response: Response
-    try {
-      response = await fetchImpl(ENDPOINT, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model,
-          stream: false,
-          format: 'json',
-          messages: [
-            { role: 'system', content: SYSTEM },
-            { role: 'user', content: userMessage(input, correction) }
-          ]
-        }),
-        signal: AbortSignal.timeout(TIMEOUT_MS)
-      })
-    } catch (error) {
-      return { ok: false, message: failureMessage(error) }
+    let content: string | null
+    if (provider.cloudProvider) {
+      try {
+        content = await generateVertexText([
+          { role: 'system', content: SYSTEM },
+          { role: 'user', content: userMessage(input, correction) }
+        ], provider.vertexTextModel, { json: true, signal: AbortSignal.timeout(TIMEOUT_MS) })
+      } catch (error) {
+        return { ok: false, message: vertexErrorMessage(error) }
+      }
+    } else {
+      let response: Response
+      try {
+        response = await fetchImpl(ENDPOINT, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model,
+            stream: false,
+            format: 'json',
+            messages: [
+              { role: 'system', content: SYSTEM },
+              { role: 'user', content: userMessage(input, correction) }
+            ]
+          }),
+          signal: AbortSignal.timeout(TIMEOUT_MS)
+        })
+      } catch (error) {
+        return { ok: false, message: failureMessage(error) }
+      }
+      if (!response.ok) return { ok: false, message: await httpMessage(response) }
+      content = readContent(await response.json().catch(() => null))
     }
-    if (!response.ok) return { ok: false, message: await httpMessage(response) }
-    const content = readContent(await response.json().catch(() => null))
     if (!content) {
       correction = 'The response had no JSON object.'
       continue
@@ -565,34 +734,54 @@ export async function matchAnnotationVision(input: unknown, deps: VisionDeps): P
   } catch {
     return { ok: true, picks: [], note: IMAGE_SKIP }
   }
-  const model = await listedVisionModel(fetchImpl, deps.visionModel)
-  if (model === 'down') return { ok: true, picks: [], note: 'Ollama is not running at http://127.0.0.1:11434.' }
+  const provider = readAIProviderConfig()
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { ok: true, picks: [], note: configError }
+  }
+  const model = provider.cloudProvider ? provider.vertexVisionModel : await listedVisionModel(fetchImpl, deps.visionModel)
+  if (!provider.cloudProvider && model === 'down') return { ok: true, picks: [], note: 'Ollama is not running at http://127.0.0.1:11434.' }
   if (!model) return { ok: true, picks: [], note: VISION_SKIP }
   const offers = input.offers.map(toOffer)
   let correction = ''
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let response: Response
-    try {
-      response = await fetchImpl(ENDPOINT, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
+    let content: string | null
+    if (provider.cloudProvider) {
+      try {
+        content = await generateVertexVision(
           model,
-          stream: false,
-          think: false,
-          format: 'json',
-          messages: [
-            { role: 'system', content: VISION_SYSTEM },
-            { role: 'user', content: visionUserMessage(input.offers, correction), images: [bytes.toString('base64')] }
-          ]
-        }),
-        signal: AbortSignal.timeout(VISION_TIMEOUT_MS)
-      })
-    } catch (error) {
-      return { ok: true, picks: [], note: failureMessage(error) }
+          VISION_SYSTEM,
+          visionUserMessage(input.offers, correction),
+          [bytes],
+          { signal: AbortSignal.timeout(VISION_TIMEOUT_MS) }
+        )
+      } catch (error) {
+        return { ok: true, picks: [], note: vertexErrorMessage(error) }
+      }
+    } else {
+      let response: Response
+      try {
+        response = await fetchImpl(ENDPOINT, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            model,
+            stream: false,
+            think: false,
+            format: 'json',
+            messages: [
+              { role: 'system', content: VISION_SYSTEM },
+              { role: 'user', content: visionUserMessage(input.offers, correction), images: [bytes.toString('base64')] }
+            ]
+          }),
+          signal: AbortSignal.timeout(VISION_TIMEOUT_MS)
+        })
+      } catch (error) {
+        return { ok: true, picks: [], note: failureMessage(error) }
+      }
+      if (!response.ok) return { ok: true, picks: [], note: await httpMessage(response) }
+      content = readContent(await response.json().catch(() => null))
     }
-    if (!response.ok) return { ok: true, picks: [], note: await httpMessage(response) }
-    const content = readContent(await response.json().catch(() => null))
     if (!content) {
       correction = 'The response had no JSON object.'
       continue
@@ -656,26 +845,42 @@ export async function retrieveDocuments(input: unknown, fetchImpl: typeof fetch 
   if (!isRetrieveInput(input)) return { ok: false, message: 'Documents could not be searched.' }
   const chunks = chunkDocuments(input)
   if (chunks.length === 0) return { ok: true, passages: [], note: EMPTY_DOCUMENTS }
-  const listed = await embeddingModel(fetchImpl)
-  if (listed === 'down') return { ok: true, passages: [], note: 'Ollama is not running at http://127.0.0.1:11434.' }
-  if (!listed) return { ok: true, passages: [], note: EMBED_SKIP }
   const query = [input.query.trim(), ...input.labels.map((label) => label.trim()).filter(Boolean)].join('\n')
-  let response: Response
-  try {
-    response = await fetchImpl(EMBED_ENDPOINT, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: EMBED_MODEL, input: [query, ...chunks.map((chunk) => chunk.text)] }),
-      signal: AbortSignal.timeout(TIMEOUT_MS)
-    })
-  } catch (error) {
-    return { ok: true, passages: [], note: failureMessage(error) }
+  const provider = readAIProviderConfig()
+  let vectors: number[][] | null
+  if (provider.cloudProvider) {
+    const configError = vertexConfigurationError(provider)
+    if (configError) return { ok: true, passages: [], note: configError }
+    try {
+      const [queryVectors, documentVectors] = await Promise.all([
+        embedVertexTexts([query], provider.vertexEmbeddingModel, { taskType: 'RETRIEVAL_QUERY', signal: AbortSignal.timeout(TIMEOUT_MS) }),
+        embedVertexTexts(chunks.map((chunk) => chunk.text), provider.vertexEmbeddingModel, { taskType: 'RETRIEVAL_DOCUMENT', signal: AbortSignal.timeout(TIMEOUT_MS) })
+      ])
+      vectors = [...queryVectors, ...documentVectors]
+    } catch (error) {
+      return { ok: true, passages: [], note: vertexErrorMessage(error) }
+    }
+  } else {
+    const listed = await embeddingModel(fetchImpl)
+    if (listed === 'down') return { ok: true, passages: [], note: 'Ollama is not running at http://127.0.0.1:11434.' }
+    if (!listed) return { ok: true, passages: [], note: EMBED_SKIP }
+    let response: Response
+    try {
+      response = await fetchImpl(EMBED_ENDPOINT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: EMBED_MODEL, input: [query, ...chunks.map((chunk) => chunk.text)] }),
+        signal: AbortSignal.timeout(TIMEOUT_MS)
+      })
+    } catch (error) {
+      return { ok: true, passages: [], note: failureMessage(error) }
+    }
+    if (!response.ok) {
+      const message = await httpMessage(response)
+      return { ok: true, passages: [], note: /not found/i.test(message) ? EMBED_SKIP : message }
+    }
+    vectors = readEmbeddings(await response.json().catch(() => null))
   }
-  if (!response.ok) {
-    const message = await httpMessage(response)
-    return { ok: true, passages: [], note: /not found/i.test(message) ? EMBED_SKIP : message }
-  }
-  const vectors = readEmbeddings(await response.json().catch(() => null))
   if (!vectors || vectors.length !== chunks.length + 1) return { ok: true, passages: [], note: 'Document search did not return embeddings.' }
   const queryVector = vectors[0]
   if (!queryVector) return { ok: true, passages: [], note: 'Document search did not return embeddings.' }

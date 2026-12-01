@@ -2,6 +2,9 @@ node_modules/
 dist/
 dist-preload/
 out/
+.env
+.env.*
+!.env.example
 .DS_Store
 *.log
 npm-debug.log*

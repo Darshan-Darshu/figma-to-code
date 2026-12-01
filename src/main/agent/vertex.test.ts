@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import type { GoogleGenAI } from '@google/genai'
+import type { AgentMessage, ToolDefinition } from '../../shared/generation/agent-tools.ts'
+import { designAssetUrl } from '../figma/design-url.ts'
+import { completeAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
+import { setVertexClientFactoryForTesting } from './vertex.ts'
+
+const envKeys = ['CLOUD_PROVIDER', 'VERTEX_AI_PROJECT', 'VERTEX_AI_LOCATION', 'VERTEX_AI_TEXT_MODEL', 'VERTEX_AI_VISION_MODEL', 'VERTEX_AI_EMBEDDING_MODEL'] as const
+
+interface FakeModels {
+  generateContent?: (request: Record<string, unknown>) => Promise<unknown>
+  generateContentStream?: (request: Record<string, unknown>) => AsyncGenerator<unknown> | Promise<AsyncGenerator<unknown>>
+  embedContent?: (request: Record<string, unknown>) => Promise<unknown>
+}
+
+describe('Vertex AI provider', () => {
+  it('routes JSON planning and annotation through Vertex without calling Ollama', async (context) => {
+    const requests: Record<string, unknown>[] = []
+    const mentions = JSON.stringify({ mentions: [{ kind: 'control', label: 'Continue', event: 'click' }] })
+    useCloud(context, {
+      generateContent: async (request) => {
+        requests.push(request)
+        return textResponse(mentions)
+      }
+    })
+    let ollamaCalls = 0
+    const fetchImpl: typeof fetch = async () => {
+      ollamaCalls += 1
+      throw new Error('Ollama should not be called in cloud mode.')
+    }
+
+    const planned = await completeJson([{ role: 'user', content: 'Return JSON.' }], fetchImpl)
+    assert.equal(planned.ok, true)
+    if (planned.ok) assert.deepEqual(planned.body, { mentions: [{ kind: 'control', label: 'Continue', event: 'click' }] })
+    const draft = await completePlanDraft([{ role: 'system', content: 'Plan.' }, { role: 'user', content: 'Continue.' }], fetchImpl)
+    assert.equal(draft.ok, true)
+    const intent = await parseAnnotationIntent({
+      brief: 'A Continue button.',
+      screenName: 'Login',
+      operations: []
+    }, fetchImpl)
+
+    assert.equal(intent.ok, true)
+    assert.equal(ollamaCalls, 0)
+    assert.equal(requests.length, 3)
+    assert.equal(requests[0]?.model, 'vertex-text-test')
+    assert.equal((requests[0]?.config as { responseMimeType?: string }).responseMimeType, 'application/json')
+    assert.equal(requests[1]?.config && (requests[1]?.config as { systemInstruction?: string }).systemInstruction, 'Plan.')
+  })
+
+  it('maps Vertex generation and streamed function calls to existing turn types', async (context) => {
+    const requests: Record<string, unknown>[] = []
+    useCloud(context, {
+      generateContent: async (request) => {
+        requests.push(request)
+        return textResponse(JSON.stringify({ name: 'edit_file', input: { path: 'src/App.tsx', contents: 'export const App = () => null' } }))
+      },
+      generateContentStream: async function* (request) {
+        requests.push(request)
+        yield { candidates: [{ content: { parts: [{ text: 'Reading the file.' }, { functionCall: { name: 'read_file', args: { path: 'src/App.tsx' } } }] } }] }
+      }
+    })
+    const fetchImpl: typeof fetch = async () => {
+      throw new Error('Ollama should not be called in cloud mode.')
+    }
+
+    const generation = await completeGenerationTurn([{ role: 'user', content: 'Write App.tsx.' }], fetchImpl)
+    assert.equal(generation.tool?.name, 'edit_file')
+    assert.equal(generation.tool?.input.path, 'src/App.tsx')
+    const messages: AgentMessage[] = [{ role: 'system', content: 'Use tools.' }, { role: 'user', content: 'Read App.tsx.' }]
+    const tools: ToolDefinition[] = [{
+      type: 'function',
+      function: { name: 'read_file', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'File path.' } }, required: ['path'] } }
+    }]
+    const agent = await completeAgentTurn(messages, tools, fetchImpl, { firstByteMs: 1_000, idleMs: 1_000, deadlineMs: 5_000 })
+
+    assert.equal(agent.content, 'Reading the file.')
+    assert.deepEqual(agent.toolCalls[0], { id: 'vertex_call_1', name: 'read_file', arguments: { path: 'src/App.tsx' } })
+    assert.equal((requests[1]?.config as { tools?: unknown[] }).tools?.length, 1)
+  })
+
+  it('sends image bytes to Vertex for screenshot judging, description, and layer matching', async (context) => {
+    const requests: Record<string, unknown>[] = []
+    const responses = [
+      JSON.stringify({ match: true, differences: [] }),
+      JSON.stringify({ description: 'A form with a Continue button.' }),
+      JSON.stringify({ picks: [{ key: 'control:continue:0', nodeId: '2:8' }] })
+    ]
+    useCloud(context, {
+      generateContent: async (request) => {
+        requests.push(request)
+        return textResponse(responses.shift() ?? '{}')
+      }
+    })
+    let ollamaCalls = 0
+    const fetchImpl: typeof fetch = async () => {
+      ollamaCalls += 1
+      throw new Error('Ollama should not be called in cloud mode.')
+    }
+    const screenshot = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const judged = await judgeScreenshot({ screenshot, reference: screenshot }, fetchImpl)
+    const described = await describeFrameImage(screenshot, fetchImpl)
+    const matched = await matchAnnotationVision({
+      imageUrl: designAssetUrl('AbCd', '1', '1:2', 'png'),
+      offers: [{ key: 'control:continue:0', label: 'Continue', candidates: [{ nodeId: '2:8', nodeName: 'Continue', bounds: null }] }]
+    }, { cacheDir: '/tmp/cache', fetchImpl, readFile: async () => screenshot })
+
+    assert.deepEqual(judged, { ok: true, match: true, differences: [] })
+    assert.deepEqual(described, { ok: true, text: 'A form with a Continue button.' })
+    assert.deepEqual(matched, { ok: true, picks: [{ key: 'control:continue:0', nodeId: '2:8' }], note: null })
+    assert.equal(ollamaCalls, 0)
+    const firstContent = requests[0]?.contents as { parts?: { inlineData?: { mimeType?: string } }[] }[]
+    assert.equal(firstContent[0]?.parts?.[1]?.inlineData?.mimeType, 'image/png')
+  })
+
+  it('embeds retrieval query and documents using Vertex retrieval task types', async (context) => {
+    const taskTypes: string[] = []
+    useCloud(context, {
+      embedContent: async (request) => {
+        const taskType = (request.config as { taskType?: string }).taskType ?? ''
+        taskTypes.push(taskType)
+        return taskType === 'RETRIEVAL_QUERY'
+          ? { embeddings: [{ values: [1, 0] }] }
+          : { embeddings: [{ values: [1, 0] }, { values: [0, 1] }] }
+      }
+    })
+    let ollamaCalls = 0
+    const result = await retrieveDocuments({
+      query: 'login form',
+      labels: [],
+      documents: [{ name: 'login.md', text: 'login form details' }, { name: 'other.md', text: 'unrelated content' }]
+    }, async () => {
+      ollamaCalls += 1
+      throw new Error('Ollama should not be called in cloud mode.')
+    })
+
+    assert.equal(result.ok, true)
+    if (result.ok) assert.equal(result.passages[0]?.documentName, 'login.md')
+    assert.deepEqual(taskTypes.sort(), ['RETRIEVAL_DOCUMENT', 'RETRIEVAL_QUERY'])
+    assert.equal(ollamaCalls, 0)
+  })
+
+  it('fails closed when project configuration or ADC is unavailable', async (context) => {
+    const previous = new Map(envKeys.map((key) => [key, process.env[key]]))
+    context.after(() => restoreEnv(previous))
+    process.env.CLOUD_PROVIDER = 'true'
+    delete process.env.VERTEX_AI_PROJECT
+    process.env.VERTEX_AI_LOCATION = 'global'
+    let clientCalls = 0
+    let ollamaCalls = 0
+    setVertexClientFactoryForTesting(() => {
+      clientCalls += 1
+      throw new Error('Could not load the default credentials.')
+    })
+    const missingProject = await completeJson([], async () => {
+      ollamaCalls += 1
+      throw new Error('No fallback allowed.')
+    })
+    assert.deepEqual(missingProject, { ok: false, message: 'Set VERTEX_AI_PROJECT before using Vertex AI.' })
+    assert.equal(clientCalls, 0)
+
+    process.env.VERTEX_AI_PROJECT = 'project-test'
+    const missingCredentials = await completeJson([], async () => {
+      ollamaCalls += 1
+      throw new Error('No fallback allowed.')
+    })
+    assert.deepEqual(missingCredentials, {
+      ok: false,
+      message: 'Vertex AI authentication failed. Run `gcloud auth application-default login` and verify Vertex AI permissions.'
+    })
+    assert.equal(ollamaCalls, 0)
+  })
+})
+
+function useCloud(context: { after(callback: () => void): void }, models: FakeModels): void {
+  const previous = new Map(envKeys.map((key) => [key, process.env[key]]))
+  process.env.CLOUD_PROVIDER = 'true'
+  process.env.VERTEX_AI_PROJECT = 'project-test'
+  process.env.VERTEX_AI_LOCATION = 'global'
+  process.env.VERTEX_AI_TEXT_MODEL = 'vertex-text-test'
+  process.env.VERTEX_AI_VISION_MODEL = 'vertex-vision-test'
+  process.env.VERTEX_AI_EMBEDDING_MODEL = 'vertex-embedding-test'
+  setVertexClientFactoryForTesting(() => ({ models } as unknown as GoogleGenAI))
+  context.after(() => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    setVertexClientFactoryForTesting(null)
+  })
+}
+
+function restoreEnv(previous: Map<typeof envKeys[number], string | undefined>): void {
+  setVertexClientFactoryForTesting(null)
+  for (const [key, value] of previous) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+}
+
+function textResponse(text: string): unknown {
+  return { candidates: [{ content: { parts: [{ text }] } }] }
+}

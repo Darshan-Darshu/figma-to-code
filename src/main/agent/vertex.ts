@@ -1,0 +1,192 @@
+import { GoogleGenAI, Type } from '@google/genai'
+import type { AgentMessage, AgentToolCall, AgentTurn, ToolDefinition } from '../../shared/generation/agent-tools.js'
+import type { AIProviderConfig } from './provider-config.js'
+import { readAIProviderConfig, vertexConfigurationError } from './provider-config.js'
+
+type VertexPart = {
+  text?: string
+  inlineData?: { mimeType: string; data: string }
+  functionCall?: { name?: string; args?: Record<string, unknown> }
+  functionResponse?: { name: string; response: Record<string, unknown> }
+}
+
+type VertexContent = { role: 'user' | 'model'; parts: VertexPart[] }
+
+export type VertexClientFactory = (config: AIProviderConfig) => GoogleGenAI
+
+let clientFactory: VertexClientFactory = (config) => {
+  const error = vertexConfigurationError(config)
+  if (error) throw new Error(error)
+  return new GoogleGenAI({
+    vertexai: true,
+    project: config.vertexProject ?? undefined,
+    location: config.vertexLocation
+  })
+}
+
+export function createVertexClient(config: AIProviderConfig = readAIProviderConfig()): GoogleGenAI {
+  return clientFactory(config)
+}
+
+export function setVertexClientFactoryForTesting(factory: VertexClientFactory | null): void {
+  clientFactory = factory ?? ((config) => {
+    const error = vertexConfigurationError(config)
+    if (error) throw new Error(error)
+    return new GoogleGenAI({
+      vertexai: true,
+      project: config.vertexProject ?? undefined,
+      location: config.vertexLocation
+    })
+  })
+}
+
+export function vertexErrorMessage(error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error)
+  if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) return 'Vertex AI took too long to respond.'
+  if (/application default credentials|default credentials|could not load the default/i.test(detail)) {
+    return 'Vertex AI authentication failed. Run `gcloud auth application-default login` and verify Vertex AI permissions.'
+  }
+  return `Vertex AI request failed: ${detail || 'unknown error'}`
+}
+
+export async function generateVertexText(
+  messages: { role: string; content: string }[],
+  model: string,
+  options: { json?: boolean; signal?: AbortSignal } = {},
+  client: GoogleGenAI = createVertexClient()
+): Promise<string> {
+  const request = textContents(messages)
+  const response = await client.models.generateContent({
+    model,
+    contents: request.contents,
+    config: {
+      ...(request.systemInstruction ? { systemInstruction: request.systemInstruction } : {}),
+      ...(options.json ? { responseMimeType: 'application/json' } : {}),
+      ...(options.signal ? { abortSignal: options.signal } : {})
+    }
+  })
+  return response.candidates?.[0]?.content?.parts?.flatMap((part) => typeof part.text === 'string' ? [part.text] : []).join('') ?? ''
+}
+
+export async function generateVertexVision(
+  model: string,
+  systemInstruction: string,
+  prompt: string,
+  images: Buffer[],
+  options: { signal?: AbortSignal } = {},
+  client: GoogleGenAI = createVertexClient()
+): Promise<string> {
+  const parts: VertexPart[] = [
+    { text: prompt },
+    ...images.map((image) => ({ inlineData: { mimeType: imageMimeType(image), data: image.toString('base64') } }))
+  ]
+  const response = await client.models.generateContent({
+    model,
+    contents: [{ role: 'user', parts }],
+    config: {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      ...(options.signal ? { abortSignal: options.signal } : {})
+    }
+  })
+  return response.candidates?.[0]?.content?.parts?.flatMap((part) => typeof part.text === 'string' ? [part.text] : []).join('') ?? ''
+}
+
+export async function generateVertexAgentTurn(
+  messages: AgentMessage[],
+  tools: ToolDefinition[],
+  model: string,
+  signal: AbortSignal,
+  onChunk: () => void,
+  client: GoogleGenAI = createVertexClient()
+): Promise<AgentTurn> {
+  const request = agentContents(messages)
+  const stream = await client.models.generateContentStream({
+    model,
+    contents: request.contents,
+    config: {
+      ...(request.systemInstruction ? { systemInstruction: request.systemInstruction } : {}),
+      abortSignal: signal,
+      ...(tools.length > 0 ? { tools: [{ functionDeclarations: tools.map((tool) => ({
+        name: tool.function.name,
+        description: tool.function.description,
+        parameters: {
+          type: Type.OBJECT,
+          properties: Object.fromEntries(Object.entries(tool.function.parameters.properties).map(([name, value]) => [name, { type: Type.STRING, description: value.description }])),
+          required: tool.function.parameters.required
+        }
+      })) }] } : {})
+    }
+  })
+
+  let content = ''
+  const toolCalls: AgentToolCall[] = []
+  for await (const chunk of stream) {
+    onChunk()
+    const parts = chunk.candidates?.[0]?.content?.parts ?? []
+    for (const part of parts) {
+      if (typeof part.text === 'string') content += part.text
+      const call = part.functionCall
+      if (!call?.name) continue
+      const args: Record<string, string> = {}
+      for (const [key, value] of Object.entries(call.args ?? {})) {
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') args[key] = String(value)
+      }
+      const existing = toolCalls.find((item) => item.name === call.name)
+      if (existing) Object.assign(existing.arguments, args)
+      else toolCalls.push({ id: `vertex_call_${toolCalls.length + 1}`, name: call.name, arguments: args })
+    }
+  }
+  return { content, toolCalls }
+}
+
+export async function embedVertexTexts(
+  inputs: string[],
+  model: string,
+  options: { taskType?: string; signal?: AbortSignal } = {},
+  client: GoogleGenAI = createVertexClient()
+): Promise<number[][]> {
+  const response = await client.models.embedContent({
+    model,
+    contents: inputs,
+    config: {
+      ...(options.taskType ? { taskType: options.taskType } : {}),
+      ...(options.signal ? { abortSignal: options.signal } : {})
+    }
+  })
+  return response.embeddings?.map((embedding) => embedding.values ?? []) ?? []
+}
+
+function textContents(messages: { role: string; content: string }[]): { contents: VertexContent[]; systemInstruction: string } {
+  const systemInstruction = messages.filter((message) => message.role === 'system').map((message) => message.content).join('\n\n')
+  const contents = messages
+    .filter((message) => message.role !== 'system')
+    .map((message) => ({ role: message.role === 'assistant' ? 'model' as const : 'user' as const, parts: [{ text: message.content }] }))
+  return { contents, systemInstruction }
+}
+
+function agentContents(messages: AgentMessage[]): { contents: VertexContent[]; systemInstruction: string } {
+  const systemInstruction = messages.filter((message) => message.role === 'system').map((message) => message.content).join('\n\n')
+  const contents: VertexContent[] = []
+  for (const message of messages) {
+    if (message.role === 'system') continue
+    if (message.role === 'tool') {
+      contents.push({ role: 'user', parts: [{ functionResponse: { name: message.name ?? 'tool', response: { result: message.content } } }] })
+      continue
+    }
+    const parts: VertexPart[] = []
+    if (message.content) parts.push({ text: message.content })
+    if (message.role === 'assistant') {
+      for (const call of message.toolCalls ?? []) parts.push({ functionCall: { name: call.name, args: call.arguments } })
+    }
+    if (parts.length > 0) contents.push({ role: message.role === 'assistant' ? 'model' : 'user', parts })
+  }
+  return { contents, systemInstruction }
+}
+
+function imageMimeType(image: Buffer): string {
+  if (image[0] === 0x89 && image[1] === 0x50 && image[2] === 0x4e && image[3] === 0x47) return 'image/png'
+  if (image[0] === 0xff && image[1] === 0xd8) return 'image/jpeg'
+  if (image.toString('ascii', 0, 4) === 'RIFF' && image.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
+  return 'image/png'
+}
