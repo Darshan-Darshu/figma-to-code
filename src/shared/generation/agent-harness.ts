@@ -13,6 +13,7 @@ import {
   NO_EDIT_TEXT,
   READ_ONLY_TOOLS,
   STATIONARITY_NUDGE_TEXT,
+  TIMEOUT_TEXT,
   agentTools,
   closureOnly,
   compactMessages,
@@ -151,9 +152,23 @@ export async function runAgentHarness(input: {
     for (const note of notes) state.messages.push({ role: 'user', content: note })
     const closure = closureOnly(iteration)
     const tools = agentTools(closure)
-    let turn = await io.completeAgent(compactMessages(state.messages), tools)
-    if (turn.failed && !turn.timedOut) turn = await io.completeAgent(compactMessages(state.messages), tools)
+    state.messages = compactMessages(state.messages)
+    await save()
+    let turn = await io.completeAgent(state.messages, tools)
+    if (turn.timedOut) {
+      io.emit({ kind: 'feed', tone: 'note', line: TIMEOUT_TEXT })
+      state.messages = compactMessages(state.messages)
+      await save()
+      turn = await io.completeAgent(state.messages, tools)
+    } else if (turn.failed) {
+      turn = await io.completeAgent(state.messages, tools)
+    }
     if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
+    if (turn.timedOut) {
+      io.emit({ kind: 'feed', tone: 'note', line: TIMEOUT_TEXT })
+      state.blocked = { taskId: 'agent', reason: TIMEOUT_TEXT }
+      return finish(1, TIMEOUT_TEXT, 'blocked', 'Blocked')
+    }
     if (turn.failed) {
       const message = turn.message || 'The model did not answer.'
       state.blocked = { taskId: 'agent', reason: message }

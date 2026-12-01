@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { compactMessages, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
-import { emptyAgentState, readAgentState, runAgentHarness, type AgentIO, type AgentState } from './agent-harness.ts'
+import { TIMEOUT_TEXT, compactMessages, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
+import { agentStateText, emptyAgentState, readAgentState, runAgentHarness, type AgentIO, type AgentState } from './agent-harness.ts'
 import { reactConfig } from './config.ts'
 import type { DesignContract } from './design-contract.ts'
 import { NO_EDIT_TEXT } from './agent-tools.ts'
@@ -142,6 +142,59 @@ describe('runAgentHarness', () => {
     assert.equal(result.state.messages[0]?.content, 'keep me')
     assert.equal(result.state.messages.some((message) => message.content.includes('You are a coding agent')), false)
   })
+
+  it('retries one timeout and records it in the feed', async () => {
+    const ready = setup()
+    const script: AgentTurn[] = [
+      { content: '', toolCalls: [], failed: true, timedOut: true, message: 'Ollama took too long to respond.' },
+      turn([call('read_file', { path: 'src/App.tsx' })]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(box.calls, 4)
+    assert.equal(result.message, 'stop the script')
+    assert.equal(box.events.filter((event) => event.line === TIMEOUT_TEXT).length, 1)
+  })
+
+  it('blocks on a second timeout and leaves the notice in the feed', async () => {
+    const ready = setup()
+    const timeout: AgentTurn = { content: '', toolCalls: [], failed: true, timedOut: true, message: 'Ollama took too long to respond.' }
+    const box = harness(async () => timeout)
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(box.calls, 2)
+    assert.equal(result.code, 1)
+    assert.equal(result.message, TIMEOUT_TEXT)
+    assert.equal(result.state.blocked?.reason, TIMEOUT_TEXT)
+    assert.equal(box.events.filter((event) => event.line === TIMEOUT_TEXT).length, 2)
+  })
+
+  it('persists the compacted transcript for the next retry', async () => {
+    const ready = setup()
+    const body = 'z'.repeat(20_000)
+    const prior = bloatedHistory(body)
+    let sent = ''
+    const snapshots: string[] = []
+    const box = harness(async (messages) => {
+      sent = JSON.stringify(messages)
+      return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    })
+    const result = await runAgentHarness({
+      ...ready,
+      state: { ...emptyAgentState(), emptyBuild: true, messages: prior, edits: 8 },
+      io: box.io,
+      persist: async (state) => { snapshots.push(agentStateText(state)) }
+    })
+    assert.equal(sent.includes(body) && sent.includes('src/7.tsx'), true)
+    assert.equal(sent.includes('"path":"src/0.tsx"'), false)
+    assert.match(sent, /Earlier turns were compacted/)
+    assert.match(sent, /src\/0\.tsx/)
+    assert.match(sent, /error TS1005/)
+    const restored = readAgentState(JSON.parse(snapshots.at(-1) ?? '{}'))
+    assert.match(restored.messages.map((message) => message.content).join('\n'), /Earlier turns were compacted/)
+    assert.equal(JSON.stringify(restored.messages).includes('"path":"src/0.tsx"'), false)
+    assert.equal(result.state.messages.some((message) => message.toolCalls?.some((toolCall) => toolCall.arguments.path === 'src/7.tsx' && toolCall.arguments.old_string === body)), true)
+  })
 })
 
 describe('agent tool helpers', () => {
@@ -159,4 +212,56 @@ describe('agent tool helpers', () => {
     assert.equal(compacted[2]?.content, 'x'.repeat(500))
     assert.equal(compacted[7]?.content, 'x'.repeat(500))
   })
+
+  it('shrinks edit and write arguments older than the last six', () => {
+    const messages: AgentMessage[] = []
+    for (let index = 0; index < 8; index += 1) {
+      messages.push({
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { id: `e${index}`, name: 'edit_file', arguments: { path: `src/${index}.tsx`, old_string: 'before', new_string: 'after'.repeat(40) } },
+          { id: `w${index}`, name: 'write_file', arguments: { path: `src/new-${index}.tsx`, contents: 'file'.repeat(40) } }
+        ]
+      })
+    }
+    const compacted = compactMessages(messages, 100)
+    assert.equal(compacted[4]?.toolCalls?.[0]?.arguments.note, 'Edited src/4.tsx.')
+    assert.equal(compacted[4]?.toolCalls?.[0]?.arguments.old_string, undefined)
+    assert.equal(compacted[4]?.toolCalls?.[1]?.arguments.note, 'Wrote src/new-4.tsx.')
+    assert.equal(compacted[5]?.toolCalls?.[0]?.arguments.old_string, 'before')
+    assert.match(compacted[5]?.toolCalls?.[1]?.arguments.contents ?? '', /^file/)
+    assert.equal(compacted.some((message) => message.content.includes('Earlier turns were compacted.')), false)
+  })
+
+  it('replaces the prefix with a transcript summary above 85% of the window', () => {
+    const body = 'q'.repeat(20_000)
+    const compacted = compactMessages(bloatedHistory(body))
+    const summary = compacted.find((message) => message.role === 'user')?.content ?? ''
+    const calls = compacted.flatMap((message) => message.toolCalls ?? [])
+    assert.match(summary, /Earlier turns were compacted/)
+    assert.match(summary, /src\/0\.tsx/)
+    assert.match(summary, /error TS1005/)
+    assert.equal(calls.some((toolCall) => toolCall.arguments.path === 'src/0.tsx'), false)
+    assert.equal(calls.find((toolCall) => toolCall.arguments.path === 'src/7.tsx')?.arguments.old_string, body)
+    assert.equal(compacted[0]?.role, 'system')
+  })
 })
+
+function bloatedHistory(body: string): AgentMessage[] {
+  const messages: AgentMessage[] = [{ role: 'system', content: 'system prompt' }]
+  for (let index = 0; index < 8; index += 1) {
+    messages.push({
+      role: 'assistant',
+      content: '',
+      toolCalls: [{ id: `e${index}`, name: 'edit_file', arguments: { path: `src/${index}.tsx`, old_string: body, new_string: body } }]
+    })
+    messages.push({
+      role: 'tool',
+      name: 'edit_file',
+      toolCallId: `e${index}`,
+      content: index === 7 ? "src/App.tsx(94,1): error TS1005: ';' expected." : 'Wrote.'
+    })
+  }
+  return messages
+}

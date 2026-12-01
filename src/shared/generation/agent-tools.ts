@@ -4,6 +4,7 @@ export const STATIONARITY_STOP = 16
 export const EXPLORE_STREAK = 8
 export const CONTEXT_TOKENS = 32_768
 export const COMPACT_RATIO = 0.7
+export const SUMMARY_RATIO = 0.85
 export const KEEP_RECENT_TOOLS = 6
 export const CLOSURE_ITERATIONS = 2
 export const READ_LIMIT = 16_000
@@ -93,6 +94,10 @@ export function contextBudget(): number {
   return Math.floor(CONTEXT_TOKENS * CHARS_PER_TOKEN * COMPACT_RATIO)
 }
 
+export function summaryBudget(): number {
+  return Math.floor(CONTEXT_TOKENS * CHARS_PER_TOKEN * SUMMARY_RATIO)
+}
+
 export function toolFingerprint(call: AgentToolCall): string {
   const keys = Object.keys(call.arguments).sort()
   const args = keys.map((key) => `${key}=${call.arguments[key] ?? ''}`).join('&')
@@ -140,13 +145,108 @@ export function truncateToolResult(name: string, text: string): string {
 }
 
 export function compactMessages(messages: AgentMessage[], budget = contextBudget()): AgentMessage[] {
+  const shrunk = shrinkHistory(messages, budget)
+  if (estimate(shrunk) <= summaryBudget()) return shrunk
+  return summarizePrefix(shrunk)
+}
+
+function shrinkHistory(messages: AgentMessage[], budget: number): AgentMessage[] {
   if (estimate(messages) <= budget) return messages
   const toolIndexes = messages.flatMap((message, index) => message.role === 'tool' ? [index] : [])
-  const keep = new Set(toolIndexes.slice(-KEEP_RECENT_TOOLS))
+  const keepTools = new Set(toolIndexes.slice(-KEEP_RECENT_TOOLS))
+  const freshEdits = freshEditKeys(messages)
+  const keepEdits = new Set(freshEdits.slice(-KEEP_RECENT_TOOLS))
   return messages.map((message, index) => {
-    if (message.role !== 'tool' || keep.has(index) || message.content.length <= 400) return message
-    return { ...message, content: `${message.content.slice(0, 400)}\n…truncated` }
+    let next = message
+    if (message.role === 'tool' && !keepTools.has(index) && message.content.length > 400 && !message.content.endsWith('\n…truncated')) {
+      next = { ...message, content: `${message.content.slice(0, 400)}\n…truncated` }
+    }
+    if (next.toolCalls?.some((call) => isFreshEdit(call))) {
+      next = {
+        ...next,
+        toolCalls: next.toolCalls.map((call, callIndex) => keepEdits.has(`${index}:${callIndex}`) ? call : shrinkCall(call))
+      }
+    }
+    return next
   })
+}
+
+function freshEditKeys(messages: AgentMessage[]): string[] {
+  const keys: string[] = []
+  messages.forEach((message, index) => {
+    message.toolCalls?.forEach((call, callIndex) => {
+      if (isFreshEdit(call)) keys.push(`${index}:${callIndex}`)
+    })
+  })
+  return keys
+}
+
+function isFreshEdit(call: AgentToolCall): boolean {
+  if (call.name === 'edit_file') return typeof call.arguments.old_string === 'string' || typeof call.arguments.new_string === 'string'
+  if (call.name === 'write_file') return typeof call.arguments.contents === 'string'
+  return false
+}
+
+function shrinkCall(call: AgentToolCall): AgentToolCall {
+  if (call.name === 'edit_file' && isFreshEdit(call)) {
+    const path = call.arguments.path ?? ''
+    return { ...call, arguments: { path, note: `Edited ${path || 'a file'}.` } }
+  }
+  if (call.name === 'write_file' && isFreshEdit(call)) {
+    const path = call.arguments.path ?? ''
+    return { ...call, arguments: { path, note: `Wrote ${path || 'a file'}.` } }
+  }
+  return call
+}
+
+function summarizePrefix(messages: AgentMessage[]): AgentMessage[] {
+  const start = tailStart(messages)
+  if (start <= 0) return messages
+  const head = messages.slice(0, start)
+  const dropped = head.filter((message) => message.role !== 'system')
+  if (dropped.length === 0) return messages
+  const systems = head.filter((message) => message.role === 'system')
+  return [...systems, { role: 'user', content: summaryText(dropped, messages) }, ...messages.slice(start)]
+}
+
+function tailStart(messages: AgentMessage[]): number {
+  const starts: number[] = []
+  const toolIndexes = messages.flatMap((message, index) => message.role === 'tool' ? [index] : [])
+  if (toolIndexes.length > KEEP_RECENT_TOOLS) {
+    let start = toolIndexes[toolIndexes.length - KEEP_RECENT_TOOLS] ?? 0
+    if (start > 0 && messages[start - 1]?.role === 'assistant') start -= 1
+    starts.push(start)
+  }
+  const editIndexes = messages.flatMap((message, index) => message.toolCalls?.some((call) => call.name === 'edit_file' || call.name === 'write_file') ? [index] : [])
+  if (editIndexes.length > KEEP_RECENT_TOOLS) starts.push(editIndexes[editIndexes.length - KEEP_RECENT_TOOLS] ?? 0)
+  if (starts.length === 0) return 0
+  return Math.min(...starts)
+}
+
+function summaryText(dropped: AgentMessage[], all: AgentMessage[]): string {
+  const files: string[] = []
+  for (const message of dropped) {
+    for (const call of message.toolCalls ?? []) {
+      if ((call.name === 'edit_file' || call.name === 'write_file') && call.arguments.path) files.push(call.arguments.path)
+    }
+  }
+  const error = latestError(all)
+  return [
+    'Earlier turns were compacted.',
+    files.length > 0 ? `Files edited:\n${[...new Set(files)].join('\n')}` : '',
+    error ? `Latest error:\n${error}` : ''
+  ].filter(Boolean).join('\n\n')
+}
+
+function latestError(messages: AgentMessage[]): string {
+  let found = ''
+  for (const message of messages) {
+    if (message.role !== 'tool') continue
+    if (/error TS|expected .+actual|could not be measured|The project check failed|';' expected|Declaration or statement expected/i.test(message.content)) {
+      found = message.content.slice(0, 1500)
+    }
+  }
+  return found
 }
 
 export function splitCommand(line: string): { command: string; args: string[] } | null {
@@ -164,3 +264,4 @@ export const STATIONARITY_NUDGE_TEXT = 'The same tool call was repeated. Read a 
 export const EXPLORE_NUDGE_TEXT = 'You have enough context. Edit a file or call attempt_completion.'
 export const NO_EDIT_TEXT = 'attempt_completion was rejected because no edit has succeeded.'
 export const CLOSURE_TEXT = 'Only attempt_completion is available on this iteration.'
+export const TIMEOUT_TEXT = 'The model call timed out.'
