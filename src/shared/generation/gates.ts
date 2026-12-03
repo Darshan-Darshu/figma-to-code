@@ -62,7 +62,66 @@ export function browserStepMatches(step: BrowserStep, actual: string): boolean {
 export interface ScreenshotIO {
   frameImage?(screenId: string): string | null
   pixels?(screenshotPath: string, referencePath: string): Promise<number | null>
-  judge?(screenshotPath: string, referencePath: string, regions?: string): Promise<{ ok: true; match: boolean; differences: string[] } | { ok: false; message: string }>
+  judge?(screenshotPath: string, referencePath: string, regions?: string): Promise<VisualJudge>
+}
+
+export const PIXEL_PASS = 0.005
+export const PIXEL_JUDGE_MAX = 0.08
+export const VISUAL_ISSUE_LIMIT = 8
+
+export type VisualJudge =
+  | { ok: true; match: boolean; differences: string[] }
+  | { ok: false; message: string }
+
+export interface VisualVerdict {
+  check: CheckResult
+  issues: string[]
+}
+
+export function inVisionBand(difference: number | null): difference is number {
+  return difference != null && Number.isFinite(difference) && difference > PIXEL_PASS && difference <= PIXEL_JUDGE_MAX
+}
+
+export function visualVerdict(input: {
+  screenName: string
+  layoutIssues: readonly string[]
+  difference: number | null
+  judged?: VisualJudge | null
+}): VisualVerdict {
+  const layout = input.layoutIssues.map((issue) => issue.trim()).filter(Boolean).slice(0, VISUAL_ISSUE_LIMIT)
+  if (layout.length > 0) {
+    return { check: { id: 'screenshot', passed: false, detail: layout.join('\n') }, issues: layout }
+  }
+  const difference = input.difference
+  if (difference == null || !Number.isFinite(difference) || difference < 0 || difference > 1) {
+    const detail = `${input.screenName}: the screenshot comparison is unavailable. Visual matching has not been verified.`
+    return { check: { id: 'screenshot', passed: false, detail }, issues: [detail] }
+  }
+  if (difference <= PIXEL_PASS) {
+    const detail = difference === 0
+      ? `${input.screenName}: the decoded screenshot matches the Figma reference.`
+      : `${input.screenName}: the screenshot is within ${(PIXEL_PASS * 100).toFixed(1)}% of the Figma reference.`
+    return { check: { id: 'screenshot', passed: true, detail }, issues: [] }
+  }
+  const percent = `${(difference * 100).toFixed(2)}% of pixels`
+  if (difference <= PIXEL_JUDGE_MAX) {
+    const judged = input.judged
+    if (judged?.ok && judged.match) {
+      const detail = `${input.screenName}: the vision judge accepted the screenshot (${percent}).`
+      return { check: { id: 'screenshot', passed: true, detail }, issues: [] }
+    }
+    if (judged?.ok) {
+      const lines = judged.differences.map((item) => item.trim()).filter(Boolean).slice(0, VISUAL_ISSUE_LIMIT)
+      const detail = lines.length > 0 ? lines.join('\n') : `${input.screenName}: the screenshot differs from the Figma reference (${percent}).`
+      return { check: { id: 'screenshot', passed: false, detail }, issues: lines.length > 0 ? lines : [detail] }
+    }
+    const detail = judged && !judged.ok && judged.message
+      ? judged.message
+      : `${input.screenName}: the screenshot differs from the Figma reference (${percent}). Visual matching has not been verified.`
+    return { check: { id: 'screenshot', passed: false, detail }, issues: [detail] }
+  }
+  const detail = `${input.screenName}: the screenshot differs from the Figma reference (${percent}).`
+  return { check: { id: 'screenshot', passed: false, detail }, issues: [detail] }
 }
 
 export async function screenshotGate(screen: SpecScreen, io: ScreenshotIO): Promise<CheckResult> {
@@ -70,14 +129,11 @@ export async function screenshotGate(screen: SpecScreen, io: ScreenshotIO): Prom
   if (!reference) return { id: 'screenshot', passed: false, detail: `${screen.name}: import the Figma reference frame again.` }
   const screenshot = screenshotPath(screen.id)
   try {
-    const difference = await io.pixels?.(screenshot, reference)
-    if (difference == null || !Number.isFinite(difference) || difference < 0 || difference > 1) {
-      return { id: 'screenshot', passed: false, detail: `${screen.name}: the screenshot comparison is unavailable. Visual matching has not been verified.` }
-    }
-    if (difference === 0) return { id: 'screenshot', passed: true, detail: `${screen.name}: the decoded screenshot matches the Figma reference.` }
-    const judged = await io.judge?.(screenshot, reference, regionNames(screen)).catch(() => undefined)
-    const explanation = judged?.ok ? judged.differences.filter(Boolean).join('\n') : ''
-    return { id: 'screenshot', passed: false, detail: `${screen.name}: the screenshot differs from the Figma reference (${(difference * 100).toFixed(2)}% of pixels).${explanation ? `\n${explanation}` : ''}` }
+    const difference = await io.pixels?.(screenshot, reference) ?? null
+    const judged = inVisionBand(difference)
+      ? await io.judge?.(screenshot, reference, regionNames(screen)).catch(() => undefined)
+      : undefined
+    return visualVerdict({ screenName: screen.name, layoutIssues: [], difference, judged: judged ?? null }).check
   } catch {
     return { id: 'screenshot', passed: false, detail: `${screen.name}: the screenshot comparison failed. Visual matching has not been verified.` }
   }
@@ -85,6 +141,21 @@ export async function screenshotGate(screen: SpecScreen, io: ScreenshotIO): Prom
 
 export function screenshotPath(screenId: string): string {
   return `.generation/screenshots/${screenId}.png`
+}
+
+export function browserStepIssue(screenName: string, url: string, step: BrowserStep, detail: string): string {
+  const target = step.selector || step.expect || step.url || step.action
+  const place = url ? ` on ${url}` : ''
+  const reason = detail.trim()
+  return `${screenName} ${step.action} ${target}${place} failed.${reason ? ` ${reason}` : ''}`
+}
+
+export function browserExpectMiss(step: BrowserStep, text: string): string | null {
+  if (browserStepMatches(step, text)) return null
+  if (step.action === 'visible') return 'The element is not in the page.'
+  if (step.action === 'url') return 'The page URL does not match.'
+  if (step.action === 'text') return 'The page does not contain the expected text.'
+  return step.expect ? `expected ${step.expect}, actual ${text.slice(0, 200)}.` : null
 }
 
 export function parseScreenshotJudge(value: unknown): { match: boolean; differences: string[] } | null {

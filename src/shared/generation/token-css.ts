@@ -19,7 +19,7 @@ export function declarationsFromContracts(contracts: DesignContract[]): string[]
   for (const style of [...type.values()]) lines.push(...typeDeclarations(style))
   for (const value of [...space].sort((left, right) => left - right)) lines.push(`--space-${numericTokenName(value)}: ${value}px;`)
   for (const value of [...radii].sort((left, right) => left - right)) lines.push(`--radius-${numericTokenName(value)}: ${value}px;`)
-  for (const shadow of [...shadows].sort()) lines.push(`--shadow-${slug(shadow)}: ${shadow};`)
+  for (const shadow of [...shadows].sort()) lines.push(shadowDeclaration(shadow))
   return unique(lines)
 }
 
@@ -65,7 +65,7 @@ function colorDeclaration(value: string): string {
 
 function typeDeclarations(style: DesignContract['tokens']['type'][number]): string[] {
   const lines: string[] = []
-  if (style.fontFamily) lines.push(`--font-family-${slug(style.fontFamily)}: ${style.fontFamily};`)
+  if (style.fontFamily) lines.push(fontFamilyDeclaration(style.fontFamily))
   if (style.fontSize != null && Number.isFinite(style.fontSize)) lines.push(`--font-size-${numericTokenName(style.fontSize)}: ${style.fontSize}px;`)
   if (style.fontWeight != null && Number.isFinite(style.fontWeight)) lines.push(`--font-weight-${numericTokenName(style.fontWeight)}: ${style.fontWeight};`)
   if (style.lineHeight != null && Number.isFinite(style.lineHeight)) lines.push(`--line-height-${numericTokenName(style.lineHeight)}: ${style.lineHeight}px;`)
@@ -77,6 +77,34 @@ function numericTokenName(value: number): string {
   const [coefficient, exponent] = Math.abs(Object.is(value, -0) ? 0 : value).toString().toLowerCase().split('e')
   const exponentName = exponent === undefined ? '' : `-exp-${Number(exponent) < 0 ? `negative-${Math.abs(Number(exponent))}` : exponent}`
   return `${value < 0 ? 'negative-' : ''}${coefficient?.replace('.', '-') ?? '0'}${exponentName}`
+}
+
+export function invalidCustomProperties(css: string): { line: number; text: string }[] {
+  const found: { line: number; text: string }[] = []
+  css.split('\n').forEach((line, index) => {
+    const match = line.match(/--([^:;{}\s]+)\s*:/)
+    const name = match?.[1] ?? ''
+    if (!name || /^[A-Za-z_][A-Za-z0-9_-]*$/.test(name)) return
+    found.push({ line: index + 1, text: line.trim() })
+  })
+  return found
+}
+
+function fontFamilyDeclaration(family: string): string {
+  const parts = family.trim().split(/\s+/).filter(Boolean)
+  const plain = parts.length > 0 && parts.every((part) => /^[A-Za-z_][A-Za-z0-9-]*$/.test(part))
+  const value = plain ? family.trim() : `"${family.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+  return `--font-family-${slug(family)}: ${value};`
+}
+
+function shadowDeclaration(raw: string): string {
+  const value = raw.trim().split(/\s+/).map((part) => {
+    const parsed = Number(part)
+    if (!Number.isFinite(parsed)) return part
+    if (parsed === 0) return '0'
+    return `${Math.round(parsed)}px`
+  }).join(' ')
+  return `--shadow-${slug(value)}: ${value};`
 }
 
 function typeKey(style: DesignContract['tokens']['type'][number]): string {

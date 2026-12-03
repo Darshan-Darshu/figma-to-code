@@ -2,7 +2,7 @@ import { missingPackages, reviewBrowser, reviewEdit, reviewEnsureDir, reviewGit,
 import { summarizeCodebase } from './codebase.js'
 import { generationAllowed } from './config.js'
 import { evaluateChecks } from './checks.js'
-import { browserScript, firstProblemText, lineChange, screenshotPath } from './gates.js'
+import { browserScript, firstProblemText, lineChange, screenshotGate, screenshotPath, visualVerdict } from './gates.js'
 import { contractPrompt, sectionClassOf, type DesignContract } from './design-contract.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
 import { patchContents } from './patch.js'
@@ -11,7 +11,7 @@ import { missingMemberImport, repairAppRoutes, repairKnownIssues, repairMissingC
 import { knownUiSources } from './known-ui.js'
 import { knownRequestSource } from './request-client.js'
 import { stylesheetForCriteria } from './token-css.js'
-import { regionBrief, regionNames } from './regions.js'
+import { regionBrief } from './regions.js'
 import { classifyToolResult, rememberRejection } from './tool-result.js'
 import { pascalName, screenComponentFile, screenStyleFile } from './task-graph.js'
 import type { GenerationEvent, ToolCode, ToolResult } from './protocol.js'
@@ -1036,24 +1036,11 @@ async function runBrowser(
 async function runVisual(screen: SpecScreen, io: SessionIO, measuredText = ''): Promise<CheckResult> {
   const contract = io.designContract?.(screen.id) ?? null
   const measured = parseMeasurement(measuredText)
-  const reference = io.frameImage(screen.id)
-  const shot = screenshotPath(screen.id)
-  if (contract && measured && measured.length > 0) {
-    const issues = compareMeasurement(contract.nodes, measured)
-    const first = issues[0]
-    if (first) return { id: 'screenshot', passed: false, detail: formatIssue(first) }
-    if (!reference) return { id: 'screenshot', passed: false, detail: 'Import the frame image again.' }
-    const diff = io.pixels ? await io.pixels(shot, reference) : null
-    if (diff === 0 || diff === null) return { id: 'screenshot', passed: true, detail: 'The measured layout matches the design contract.' }
-    const judged = await io.judge(shot, reference, regionNames(screen))
-    if (judged.ok && !judged.match && judged.differences[0]) return { id: 'screenshot', passed: false, detail: judged.differences[0] }
-    return { id: 'screenshot', passed: false, detail: 'The screenshot differs from the Figma frame.' }
-  }
-  if (!reference) return { id: 'screenshot', passed: false, detail: 'Import the frame image again.' }
-  const judged = await io.judge(shot, reference, regionNames(screen))
-  if (!judged.ok) return { id: 'screenshot', passed: false, detail: judged.message || 'The screenshot could not be judged.' }
-  if (!judged.match) return { id: 'screenshot', passed: false, detail: judged.differences.filter((item) => item.trim()).join('\n') || 'The screenshot does not match the Figma frame.' }
-  return { id: 'screenshot', passed: true, detail: 'The screenshot matches the Figma frame.' }
+  const layoutIssues = contract && measured && measured.length > 0
+    ? compareMeasurement(contract.nodes, measured).map((issue) => formatIssue(issue))
+    : []
+  if (layoutIssues.length > 0) return visualVerdict({ screenName: screen.name, layoutIssues, difference: null }).check
+  return screenshotGate(screen, io)
 }
 
 async function commitTask(files: string[], title: string, config: GenerationConfig, io: SessionIO): Promise<string> {

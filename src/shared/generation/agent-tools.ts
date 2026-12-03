@@ -13,7 +13,10 @@ export const READ_LIMIT = 16_000
 export const GREP_LIMIT = 30
 export const CHARS_PER_TOKEN = 4
 
-export const READ_ONLY_TOOLS = new Set(['grep_repo', 'read_file', 'list_dir', 'glob_files'])
+export const SEARCH_SCATTER = 6
+export const REPEAT_ISSUE = 3
+
+export const READ_ONLY_TOOLS = new Set(['grep_repo', 'read_file', 'list_dir', 'glob_files', 'get_screen', 'get_nodes', 'read_region'])
 
 export interface AgentToolCall {
   id: string
@@ -58,13 +61,26 @@ function tool(name: string, description: string, properties: Record<string, { ty
 }
 
 export const AGENT_TOOLS: ToolDefinition[] = [
-  tool('grep_repo', 'Search the project for a pattern. Results stop at 30 matches.', {
+  tool('get_screen', 'Read one screen: its visible text, frame size, fields, actions, and section ids.', {
+    screenId: stringParam('Screen id from the design brief.')
+  }, ['screenId']),
+  tool('get_nodes', 'Read the text, auto-layout, and positioned nodes in one section. Omit parentId to list the top sections. Vectors and empty wrappers stay on read_region.', {
+    screenId: stringParam('Screen id from the design brief.'),
+    parentId: stringParam('Section node id or class. Leave empty for the top sections.')
+  }, ['screenId']),
+  tool('read_region', 'Read one design node and its latest measurement issue.', {
+    screenId: stringParam('Screen id from the design brief.'),
+    nodeId: stringParam('Node id from get_nodes.')
+  }, ['screenId', 'nodeId']),
+  tool('grep_repo', 'Search the project for a pattern. Pass glob to limit the files. Results stop at 30 matches.', {
     pattern: stringParam('Text or regular expression to find.'),
-    path: stringParam('Directory or file to search. Use . for the project root.')
+    path: stringParam('Directory or file to search. Use . for the project root.'),
+    glob: stringParam('Optional glob such as src/**/*.tsx.')
   }, ['pattern']),
-  tool('read_file', 'Read a project file. Pass start to begin at that line. Long reads are truncated.', {
+  tool('read_file', 'Read a project file. Pass start and end to read that inclusive range. A call returns at most 200 lines. Each line starts with its file line number and a pipe. That prefix is not part of the file. Do not copy it into old_string or new_string.', {
     path: stringParam('Path relative to the project root.'),
-    start: stringParam('Optional 1-based line. Returns 200 lines from there.')
+    start: stringParam('Optional 1-based line.'),
+    end: stringParam('Optional inclusive end line. The range is capped at 200 lines.')
   }, ['path']),
   tool('list_dir', 'List the immediate children of a directory.', {
     path: stringParam('Directory relative to the project root. Use . for the root.')
@@ -77,14 +93,20 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     old_string: stringParam('Exact text to replace, including enough surrounding lines to be unique.'),
     new_string: stringParam('Replacement text.')
   }, ['path', 'old_string', 'new_string']),
-  tool('write_file', 'Create a file that does not exist yet.', {
+  tool('write_file', 'Create a file. It can replace a file this run already created.', {
     path: stringParam('Path relative to the project root.'),
     contents: stringParam('Full file contents.')
   }, ['path', 'contents']),
+  tool('diagnostics', 'Read TypeScript errors for the named files. Use this while editing.', {
+    paths: stringParam('Project paths separated by newlines.')
+  }, ['paths']),
+  tool('measure_screen', 'Build if needed, open one screen, and report layout and pixel differences. This does not finish the run.', {
+    screenId: stringParam('Screen id from the design brief.')
+  }, ['screenId']),
   tool('run_command', 'Run npm run build, npm test, or npm install of one package.', {
     command: stringParam('The full command, for example npm run build.')
   }, ['command']),
-  tool('attempt_completion', 'Ask to finish after the screens are implemented.', {
+  tool('attempt_completion', 'Finish after measure_screen passes. This runs the full build and measures every screen.', {
     summary: stringParam('What was implemented.')
   }, ['summary'])
 ]
@@ -125,6 +147,17 @@ export function stationarityAction(fingerprints: string[]): 'ok' | 'nudge' | 'st
 export function explorationStreak(names: string[]): boolean {
   if (names.length < EXPLORE_STREAK) return false
   return names.slice(-EXPLORE_STREAK).every((name) => READ_ONLY_TOOLS.has(name))
+}
+
+export function searchScatter(names: string[], fingerprints: string[]): boolean {
+  if (names.length < SEARCH_SCATTER || fingerprints.length < SEARCH_SCATTER) return false
+  const recentNames = names.slice(-SEARCH_SCATTER)
+  if (!recentNames.every((name) => name === 'grep_repo')) return false
+  const patterns = fingerprints.slice(-SEARCH_SCATTER).map((fingerprint) => {
+    const match = fingerprint.match(/(?:^|&)pattern=([^&]*)/)
+    return match?.[1] ?? fingerprint
+  })
+  return new Set(patterns).size === patterns.length
 }
 
 export function iterationNudge(iteration: number, max = MAX_ITERATIONS): string | null {
@@ -254,7 +287,7 @@ function latestError(messages: AgentMessage[]): string {
   let found = ''
   for (const message of messages) {
     if (message.role !== 'tool') continue
-    if (/error TS|expected .+actual|could not be measured|The project check failed|';' expected|Declaration or statement expected/i.test(message.content)) {
+    if (/error TS|error during build|lightningcss|expected .+actual|could not be measured|The project check failed|';' expected|Declaration or statement expected/i.test(message.content)) {
       found = message.content
     }
   }
@@ -264,13 +297,23 @@ function latestError(messages: AgentMessage[]): string {
   return found.slice(Math.max(0, index - 200), Math.max(0, index - 200) + 1500)
 }
 
+export function checkFailedText(content: string): boolean {
+  return /error TS|error during build|lightningcss|The project check failed/i.test(content)
+}
+
 export function latestCheckFailed(messages: AgentMessage[]): boolean {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
     if (message?.role !== 'tool') continue
-    return message.content.includes('error TS')
+    return checkFailedText(message.content)
   }
   return false
+}
+
+export function buildStillFailingText(issue: string): string {
+  const named = issue.match(/([\w./-]+\.css:\d+)/)
+  const target = named?.[1] ?? 'the file named in the error'
+  return `attempt_completion was rejected because the build is still failing. Edit ${target}.`
 }
 
 export function splitCommand(line: string): { command: string; args: string[] } | null {
@@ -286,6 +329,8 @@ export function estimate(messages: AgentMessage[]): number {
 
 export const STATIONARITY_NUDGE_TEXT = 'The same tool call was repeated. Read a different file or edit the screen.'
 export const EXPLORE_NUDGE_TEXT = 'You have enough context. Edit a file or call attempt_completion.'
+export const SEARCH_SCATTER_TEXT = 'Several narrow searches missed. Pass a glob to grep_repo or read the file you already found.'
+export const REPEAT_ISSUE_TEXT = 'The same measurement issue came back three times. Call read_region for that node and edit it.'
 export const NO_EDIT_TEXT = 'attempt_completion was rejected because no edit has succeeded.'
 export const CLOSURE_TEXT = 'Only attempt_completion is available on this iteration.'
 export const TIMEOUT_TEXT = 'The model call timed out.'

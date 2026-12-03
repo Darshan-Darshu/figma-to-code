@@ -15,10 +15,10 @@ function resetTools() {
 async function executeTool(vscode, folder, blueprint, request) {
   const input = request.input || {}
   try {
-    if (request.name === 'read_file') return tag(readFile(folder, input.path, input.start))
+    if (request.name === 'read_file') return tag(readFile(folder, input.path, input.start, input.end))
     if (request.name === 'list_tree') return tag(listTree(folder, input.path || '.'))
     if (request.name === 'list_dir') return tag(listDir(folder, input.path || '.'))
-    if (request.name === 'grep_repo') return tag(grepRepo(folder, input.pattern, input.path || '.'))
+    if (request.name === 'grep_repo') return tag(grepRepo(folder, input.pattern, input.path || '.', input.glob || ''))
     if (request.name === 'glob_files') return tag(globFiles(folder, input.pattern))
     if (request.name === 'write_file') return tag(await writeNewFile(vscode, folder, input))
     if (request.name === 'edit_file' && input.scope === 'agent') return tag(await agentEdit(vscode, folder, input))
@@ -48,14 +48,20 @@ function tag(result) {
   return { ...result, code: 'failed' }
 }
 
-function readFile(folder, relative, startLine) {
+function readFile(folder, relative, startLine, endLine) {
   if (!inside(folder, relative)) return { ok: false, text: `Rejected ${relative}.` }
   const file = path.resolve(folder, relative)
   if (!fs.existsSync(file)) return { ok: true, text: '' }
   const text = fs.readFileSync(file, 'utf8')
   const start = Number(startLine)
-  if (!Number.isInteger(start) || start < 1) return { ok: true, text }
-  return { ok: true, text: text.split('\n').slice(start - 1, start - 1 + 200).join('\n') }
+  const end = Number(endLine)
+  const hasStart = Number.isInteger(start) && start >= 1
+  const hasEnd = Number.isInteger(end) && end >= 1
+  if (!hasStart && !hasEnd) return { ok: true, text }
+  const from = hasStart ? start : 1
+  const last = hasEnd ? end : from + 199
+  const count = Math.min(Math.max(last - from + 1, 0), 200)
+  return { ok: true, text: text.split('\n').slice(from - 1, from - 1 + count).join('\n') }
 }
 
 function listTree(folder, relative) {
@@ -247,7 +253,7 @@ function listDir(folder, relative) {
   return { ok: true, text: names.join('\n') }
 }
 
-function grepRepo(folder, pattern, relative) {
+function grepRepo(folder, pattern, relative, globPattern = '') {
   const rejection = reviewAgentList(folder, relative || '.')
   if (rejection) return { ok: false, text: rejection }
   if (!pattern) return { ok: false, text: 'The search needs a pattern.' }
@@ -261,13 +267,14 @@ function grepRepo(folder, pattern, relative) {
   const lines = []
   const collect = (full) => {
     if (lines.length >= 30) return
+    const rel = path.relative(folder, full)
+    if (globPattern && !globMatch(globPattern, rel)) return
     let text = ''
     try {
       text = fs.readFileSync(full, 'utf8')
     } catch {
       return
     }
-    const rel = path.relative(folder, full)
     text.split('\n').forEach((line, index) => {
       if (lines.length >= 30) return
       if (expression.test(line)) lines.push(`${rel}:${index + 1}:${line}`)
@@ -334,7 +341,7 @@ async function writeNewFile(vscode, folder, input) {
   const rejection = reviewAgentPath(folder, input.path)
   if (rejection) return { ok: false, text: rejection }
   const file = path.resolve(folder, input.path)
-  if (fs.existsSync(file)) return { ok: false, text: 'The file already exists. Use edit_file.', code: 'rejected' }
+  if (fs.existsSync(file) && input.overwrite !== '1') return { ok: false, text: 'The file already exists. Use edit_file.', code: 'rejected' }
   return editFile(vscode, folder, { path: input.path, contents: input.contents || '', allow: input.path })
 }
 
@@ -349,4 +356,4 @@ async function agentEdit(vscode, folder, input) {
   })
 }
 
-module.exports = { executeTool, globFiles, grepRepo, readFile, resetTools }
+module.exports = { executeTool, globFiles, grepRepo, readFile, resetTools, writeNewFile }

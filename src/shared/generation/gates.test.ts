@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { browserScript, browserStepMatches, diagnosticGate, parseScreenshotJudge, screenshotGate } from './gates.ts'
+import { browserExpectMiss, browserScript, browserStepIssue, browserStepMatches, diagnosticGate, parseScreenshotJudge, screenshotGate, visualVerdict } from './gates.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 import { compileProjectSpec } from './spec.ts'
 
@@ -45,6 +45,27 @@ describe('generation gates', () => {
     assert.equal(steps.some((step) => step.action === 'text' && step.expect?.includes('Invalid')), false)
   })
 
+  it('names the screen, url, and selector when a browser step fails', () => {
+    const issue = browserStepIssue('screen-01', 'http://127.0.0.1:5173/route-01', {
+      action: 'click',
+      selector: '[data-action="agent-54-3148-get-template"]'
+    }, 'page.click: Timeout 15000ms exceeded.')
+    assert.equal(issue, 'screen-01 click [data-action="agent-54-3148-get-template"] on http://127.0.0.1:5173/route-01 failed. page.click: Timeout 15000ms exceeded.')
+  })
+
+  it('rejects a missing screen marker, a wrong url, and missing text', () => {
+    const visible = { action: 'visible' as const, selector: '[data-screen="screen-4kmo9bul"]', expect: 'true' }
+    const url = { action: 'url' as const, expect: '/dashboard' }
+    const text = { action: 'text' as const, expect: 'Login error' }
+    assert.equal(browserExpectMiss(visible, 'false'), 'The element is not in the page.')
+    assert.equal(browserExpectMiss(visible, 'true'), null)
+    assert.equal(browserExpectMiss(url, 'http://127.0.0.1:5173/login'), 'The page URL does not match.')
+    assert.equal(browserExpectMiss(url, 'http://127.0.0.1:5173/dashboard'), null)
+    assert.equal(browserExpectMiss(text, 'Welcome'), 'The page does not contain the expected text.')
+    assert.match(browserStepIssue('screen-01', 'http://127.0.0.1:5173/route-01', visible, 'The element is not in the page.'), /data-screen="screen-4kmo9bul"/)
+    assert.match(browserStepIssue('Login', 'http://127.0.0.1:5173/login', url, 'The page URL does not match.'), /\/dashboard/)
+  })
+
   it('rejects a judge response that is not a match object', () => {
     assert.equal(parseScreenshotJudge({ match: false, differences: ['Spacing'] })?.match, false)
     assert.equal(parseScreenshotJudge({ differences: [] }), null)
@@ -66,6 +87,53 @@ describe('generation gates', () => {
     assert.equal((await screenshotGate(screen, { frameImage: () => 'reference.png', pixels: async () => null })).passed, false)
     assert.equal((await screenshotGate(screen, { frameImage: () => 'reference.png', pixels: async () => { throw new Error('decode failed') } })).passed, false)
     assert.equal((await screenshotGate(screen, { frameImage: () => 'reference.png', pixels: async () => 0 })).passed, true)
+  })
+
+  it('passes a small pixel difference, lets the judge decide inside the band, and fails above it', () => {
+    const layout = visualVerdict({ screenName: 'Login', layoutIssues: ['Email x: expected 1, actual 20, delta 19px.', 'Email y: expected 1, actual 30, delta 29px.'], difference: 0 })
+    assert.equal(layout.check.passed, false)
+    assert.match(layout.check.detail, /Email x/)
+    assert.match(layout.check.detail, /Email y/)
+    assert.equal(visualVerdict({ screenName: 'Login', layoutIssues: [], difference: 0.004 }).check.passed, true)
+    assert.equal(visualVerdict({ screenName: 'Login', layoutIssues: [], difference: 0.02, judged: { ok: true, match: true, differences: [] } }).check.passed, true)
+    const judged = visualVerdict({ screenName: 'Login', layoutIssues: [], difference: 0.02, judged: { ok: true, match: false, differences: ['Header is missing.'] } })
+    assert.equal(judged.check.passed, false)
+    assert.match(judged.check.detail, /Header is missing/)
+    const silent = visualVerdict({ screenName: 'Login', layoutIssues: [], difference: 0.02, judged: { ok: false, message: 'The screenshot could not be judged.' } })
+    assert.equal(silent.check.passed, false)
+    assert.match(silent.check.detail, /could not be judged/)
+    const wide = visualVerdict({ screenName: 'Login', layoutIssues: [], difference: 0.1, judged: { ok: true, match: true, differences: [] } })
+    assert.equal(wide.check.passed, false)
+    assert.match(wide.check.detail, /10\.00% of pixels/)
+    assert.equal(visualVerdict({ screenName: 'Login', layoutIssues: [], difference: null }).check.passed, false)
+    const many = Array.from({ length: 10 }, (_, index) => `Issue ${index}`)
+    assert.equal(visualVerdict({ screenName: 'Login', layoutIssues: many, difference: null }).issues.length, 8)
+  })
+
+  it('asks the vision judge only inside the pixel band', async () => {
+    const screen = compileProjectSpec(loginGenerationInput()).screens[0]!
+    let judged = 0
+    const close = await screenshotGate(screen, {
+      frameImage: () => 'reference.png',
+      pixels: async () => 0.004,
+      judge: async () => { judged += 1; return { ok: true, match: false, differences: ['nope'] } }
+    })
+    assert.equal(close.passed, true)
+    assert.equal(judged, 0)
+    const band = await screenshotGate(screen, {
+      frameImage: () => 'reference.png',
+      pixels: async () => 0.02,
+      judge: async () => { judged += 1; return { ok: true, match: true, differences: [] } }
+    })
+    assert.equal(band.passed, true)
+    assert.equal(judged, 1)
+    const above = await screenshotGate(screen, {
+      frameImage: () => 'reference.png',
+      pixels: async () => 0.1,
+      judge: async () => { judged += 1; return { ok: true, match: true, differences: [] } }
+    })
+    assert.equal(above.passed, false)
+    assert.equal(judged, 1)
   })
 
   it('keeps eight short differences', () => {

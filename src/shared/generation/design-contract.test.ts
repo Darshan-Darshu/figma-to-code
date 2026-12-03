@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { compileDesignContract, contractPrompt, sectionClassOf } from './design-contract.ts'
+import { compileDesignContract, contractNodeText, contractPrompt, contractQuery, sectionClassOf } from './design-contract.ts'
 import type { DesignNode } from '../design.ts'
 
 describe('compileDesignContract', () => {
@@ -107,6 +107,27 @@ describe('compileDesignContract', () => {
     assert.doesNotMatch(prompt, /Do not render this/)
     assert.doesNotMatch(prompt, /data-node="2:3"/)
     assert.doesNotMatch(prompt, /data-node="2:4"/)
+  })
+
+  it('omits vectors and empty wrappers from an agent section query', () => {
+    const contract = compileDesignContract(loginNodes(), '2:1', 'screen-login')
+    assert.ok(contract)
+    const email = contract.nodes.find((node) => node.nodeId === '2:2')
+    assert.ok(email)
+    contract.nodes.push(
+      { ...email, nodeId: 'vec', name: 'Icon vector', className: 'region-vector', kind: 'image', text: null, layout: null, positioned: false, parentId: '2:2' },
+      { ...email, nodeId: 'wrap', name: 'Empty wrapper', className: 'region-empty-wrapper', kind: 'frame', text: null, layout: null, positioned: false, parentId: '2:2' },
+      { ...email, nodeId: 'badge', name: 'Badge', className: 'region-badge', kind: 'section', text: null, layout: null, positioned: true, parentId: '2:2' }
+    )
+    const queried = contractQuery(contract, '2:2')
+    assert.ok(queried)
+    assert.match(queried, /Email/)
+    assert.match(queried, /Badge/)
+    assert.match(queried, /Set position with \[data-node="the node id"\]/)
+    assert.doesNotMatch(queried, /Icon vector/)
+    assert.doesNotMatch(queried, /Empty wrapper/)
+    assert.match(contractNodeText(contract, 'vec') ?? '', /Icon vector/)
+    assert.match(contractPrompt(contract), /Icon vector/)
   })
 })
 

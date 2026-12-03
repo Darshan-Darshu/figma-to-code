@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { evaluateChecks } from './checks.ts'
-import { declarationsFromContracts, stylesheetForCriteria } from './token-css.ts'
+import { declarationsFromContracts, invalidCustomProperties, stylesheetForCriteria } from './token-css.ts'
 import { compileDesignContract } from './design-contract.ts'
+import type { DesignContract } from './design-contract.ts'
 import type { DesignNode } from '../design.ts'
 import type { GenerationTask, ProjectSpec } from './types.ts'
 
@@ -61,4 +62,46 @@ describe('stylesheetForCriteria', () => {
     assert.ok(declarations.includes('--shadow-0px-8px-30px-0px-111111: 0px 8px 30px 0px #111111;'))
     assert.ok(contract.tokens.shadows.includes('0px 8px 30px 0px #111111'))
   })
+
+  it('writes a legal custom property name for fractional space', () => {
+    const css = declarationsFromContracts([contract({ space: [6.230768203735352, 6] })]).join('\n')
+    assert.match(css, /--space-6: 6px;/)
+    assert.match(css, /--space-6-230768203735352: 6\.230768203735352px;/)
+    assert.equal(invalidCustomProperties(css).length, 0)
+    assert.doesNotMatch(css, /--space-6\./)
+  })
+
+  it('keeps a fractional font size exact and removes the dot from its name', () => {
+    const css = stylesheetForCriteria(['fontSize 13.5'])
+    assert.match(css, /--font-size-13-5: 13\.5px;/)
+    assert.doesNotMatch(css, /--font-size-13\.5/)
+    assert.equal(invalidCustomProperties(css).length, 0)
+  })
+
+  it('leaves a two-word family unquoted and quotes a family that is not an ident', () => {
+    const css = declarationsFromContracts([contract({
+      type: [
+        { fontFamily: 'Buenos Aires', fontSize: null, fontWeight: null, lineHeight: null, letterSpacing: null },
+        { fontFamily: '01 Display', fontSize: null, fontWeight: null, lineHeight: null, letterSpacing: null }
+      ]
+    })]).join('\n')
+    assert.match(css, /--font-family-buenos-aires: Buenos Aires;/)
+    assert.match(css, /--font-family-01-display: "01 Display";/)
+  })
+
+  it('gives a unitless shadow pixel lengths and a name without dots', () => {
+    const css = declarationsFromContracts([contract({ shadows: ['0 21.6 32.4 0'] })]).join('\n')
+    assert.equal(css, '--shadow-0-22px-32px-0: 0 22px 32px 0;')
+    assert.equal(invalidCustomProperties(`  --space-6.23: 6.23px;`).map((item) => `${item.line}:${item.text}`).join('\n'), '1:--space-6.23: 6.23px;')
+  })
 })
+
+function contract(tokens: Partial<DesignContract['tokens']>): DesignContract {
+  return {
+    screenId: 'screen',
+    frame: { nodeId: '1', width: 1, height: 1, fill: null },
+    tokens: { colors: [], type: [], space: [], radii: [], shadows: [], ...tokens },
+    nodes: [],
+    sections: []
+  }
+}

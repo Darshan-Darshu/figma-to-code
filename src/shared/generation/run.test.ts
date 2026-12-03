@@ -410,6 +410,7 @@ describe('runGenerationSession', () => {
         return { tool: { name: 'edit_file', input: { path: cssFile, contents: '.region-email { color: #111111; }\n' } } }
       },
       frameImage: () => '/tmp/frame.png',
+      pixels: async () => 0.02,
       judge: async (_screenshot, _reference, named) => {
         regions = named ?? ''
         return { ok: true, match: false, differences: ['Spacing is wider.', 'The title is missing.'] }
@@ -547,6 +548,7 @@ describe('runGenerationSession', () => {
         return { message: 'done' }
       },
       frameImage: () => '/tmp/frame.png',
+      pixels: async () => 0.02,
       judge: async () => {
         judgeCalls += 1
         return { ok: true, match: false, differences: ['Spacing is wider.', 'The title is missing.'] }
@@ -650,7 +652,7 @@ describe('runGenerationSession', () => {
     })
     const result = await runGenerationSession({ ...ready, state: beforeChecks(ready.graph), io: box.io })
     assert.equal(judged, false)
-    assert.match(result.message, /Import the frame image again/)
+    assert.match(result.message, /import the Figma reference frame again/)
     assert.equal(result.state.verified.includes('login-checks'), false)
   })
 
@@ -660,6 +662,7 @@ describe('runGenerationSession', () => {
     const box = harness({
       complete: async () => ({ message: 'done' }),
       frameImage: () => '/tmp/frame.png',
+      pixels: async () => 0.02,
       judge: async () => ({ ok: false, message: 'The screenshot could not be judged.' }),
       call: (name, input) => sharedCall(name, input, files)
     })
@@ -1365,6 +1368,7 @@ function harness(options: {
   judge?: SessionIO['judge']
   designContract?: SessionIO['designContract']
   frameImage?: SessionIO['frameImage']
+  pixels?: SessionIO['pixels']
   frameTree?: SessionIO['frameTree']
   describeFrame?: SessionIO['describeFrame']
   git?: ToolResult
@@ -1395,6 +1399,7 @@ function harness(options: {
     judge: options.judge ?? (async () => ({ ok: true, match: true, differences: [] })),
     designContract: options.designContract,
     frameImage: options.frameImage ?? (() => null),
+    pixels: options.pixels ?? (async () => 0),
     frameTree: options.frameTree ?? (() => ''),
     describeFrame: options.describeFrame ?? (async () => 'Import the frame image again.'),
     cancelled: () => cancelled,

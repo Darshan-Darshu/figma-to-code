@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { BUILD_FAILED_TEXT, TIMEOUT_TEXT, compactMessages, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
+import { BUILD_FAILED_TEXT, SEARCH_SCATTER_TEXT, TIMEOUT_TEXT, compactMessages, searchScatter, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
 import { agentStateText, emptyAgentState, readAgentState, runAgentHarness, type AgentIO, type AgentState } from './agent-harness.ts'
 import { reactConfig } from './config.ts'
 import type { DesignContract } from './design-contract.ts'
@@ -219,10 +219,8 @@ describe('runAgentHarness', () => {
       state: { ...emptyAgentState(), emptyBuild: true },
       io: box.io
     })
-    assert.match(prompt, /"fields":\[/)
-    assert.match(prompt, /"actions":\[/)
+    assert.match(prompt, /screen-login/)
     assert.match(prompt, /\/api\/auth\/login/)
-    assert.match(prompt, /"requestMap":/)
     assert.match(prompt, /Keep the approved component library/)
     assert.match(prompt, /Do not substitute another framework or component library/)
     assert.equal(prompt.includes('Screen specification:'), true)
@@ -232,6 +230,167 @@ describe('runAgentHarness', () => {
     assert.match(prompt, /Preserve the reviewed keyboard journey/)
     assert.match(prompt, /Task acceptance contracts/)
     assert.match(prompt, /acceptanceCriteria/)
+    assert.match(prompt, /get_nodes/)
+    assert.match(prompt, /The default frame is what must be visible/)
+    assert.equal(prompt.indexOf('The default frame') < prompt.indexOf('API contracts:'), true)
+    assert.match(prompt, /Email/)
+    assert.equal(prompt.includes('data-node='), false)
+  })
+
+  it('reads one screen and one section without putting the node tree in the brief', async () => {
+    const ready = setup()
+    const base = contract()
+    const section: DesignContract['nodes'][number] = {
+      ...base.nodes[0]!,
+      nodeId: 'sec',
+      name: 'Header',
+      className: 'region-header',
+      kind: 'frame',
+      parentId: null,
+      childIds: ['2:2'],
+      text: null
+    }
+    const child: DesignContract['nodes'][number] = { ...base.nodes[0]!, parentId: 'sec', text: 'Email label' }
+    const vector: DesignContract['nodes'][number] = {
+      ...base.nodes[0]!,
+      nodeId: 'vec',
+      name: 'Icon vector',
+      className: 'region-vector',
+      kind: 'image',
+      parentId: 'sec',
+      text: null,
+      positioned: false,
+      layout: null
+    }
+    const design: DesignContract = { ...base, sections: [section], nodes: [section, child, vector] }
+    const script = [
+      turn([call('get_screen', { screenId: 'screen-login' }, 'screen')]),
+      turn([call('get_nodes', { screenId: 'screen-login', parentId: 'sec' }, 'nodes')]),
+      turn([call('get_nodes', { screenId: 'screen-login' }, 'top')]),
+      turn([call('read_region', { screenId: 'screen-login', nodeId: 'vec' }, 'vector')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
+    box.io.designContract = () => design
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const brief = result.state.messages.find((message) => message.name === 'design_context')?.content ?? ''
+    const screen = result.state.messages.find((message) => message.toolCallId === 'screen')?.content ?? ''
+    const nodes = result.state.messages.find((message) => message.toolCallId === 'nodes')?.content ?? ''
+    const top = result.state.messages.find((message) => message.toolCallId === 'top')?.content ?? ''
+    const region = result.state.messages.find((message) => message.toolCallId === 'vector')?.content ?? ''
+    assert.doesNotMatch(brief, /data-node=/)
+    assert.match(brief, /The default frame is what must be visible/)
+    assert.match(screen, /"visibleText":/)
+    assert.match(screen, /A fetch must not replace the recorded text/)
+    assert.match(screen, /"fields":\[/)
+    assert.match(screen, /"actions":\[/)
+    assert.match(nodes, /Email label/)
+    assert.match(nodes, /Set position with \[data-node="the node id"\]/)
+    assert.doesNotMatch(nodes, /Icon vector/)
+    assert.match(region, /Icon vector/)
+    assert.doesNotMatch(top, /Email label/)
+    assert.match(top, /Header/)
+  })
+
+  it('keeps going when measure_screen fails and nudges on the third identical issue', async () => {
+    const ready = setup()
+    const script = [
+      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' })]),
+      turn([call('measure_screen', { screenId: 'screen-login' }, 'm1')]),
+      turn([call('measure_screen', { screenId: 'screen-login' }, 'm2')]),
+      turn([call('measure_screen', { screenId: 'screen-login' }, 'm3')]),
+      turn([call('read_region', { screenId: 'screen-login', nodeId: '2:2' }, 'region')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'browser' && input.action === 'measure') return { ok: true, text: WIDE }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const text = result.state.messages.map((message) => message.content).join('\n')
+    assert.equal(result.state.matched, false)
+    assert.equal(result.message, 'stop the script')
+    const region = result.state.messages.find((message) => message.toolCallId === 'region')?.content ?? ''
+    assert.match(text, /Email width/)
+    assert.match(region, /data-node="2:2"/)
+    assert.match(region, /Email width/)
+    assert.equal(text.split('Call read_region for that node').length - 1, 1)
+  })
+
+  it('asks for a glob after six different searches', async () => {
+    const ready = setup()
+    let step = 0
+    const box = harness(async (messages) => {
+      if (step < 6) {
+        const pattern = `term-${step}`
+        step += 1
+        return turn([call('grep_repo', { pattern }, pattern)])
+      }
+      assert.match(messages.map((message) => message.content).join('\n'), new RegExp(SEARCH_SCATTER_TEXT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+      return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    })
+    const names = Array.from({ length: 6 }, () => 'grep_repo')
+    const prints = Array.from({ length: 6 }, (_, index) => `grep_repo?pattern=term-${index}`)
+    assert.equal(searchScatter(names, prints), true)
+    assert.equal(searchScatter(names, Array.from({ length: 6 }, () => prints[0]!)), false)
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.message, 'stop the script')
+  })
+
+  it('overwrites a file created in the run and refuses another existing file', async () => {
+    const ready = setup()
+    const files = new Set(['src/Existing.tsx'])
+    const writes: Record<string, string>[] = []
+    let diagnostics = ''
+    const script = [
+      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' }, 'first')]),
+      turn([call('write_file', { path: 'src/App.tsx', contents: 'export const next = 1\n' }, 'second')]),
+      turn([call('write_file', { path: 'src/Existing.tsx', contents: 'nope\n' }, 'third')]),
+      turn([call('diagnostics', { paths: 'src/App.tsx' }, 'diagnostics')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'write_file') {
+        writes.push(input)
+        if (files.has(input.path) && input.overwrite !== '1') return { ok: false, text: 'The file already exists. Use edit_file.', code: 'rejected' }
+        files.add(input.path)
+        return { ok: true, text: `Wrote ${input.path}.` }
+      }
+      if (name === 'diagnostics') {
+        diagnostics = input.paths
+        return { ok: true, text: '' }
+      }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(writes[0]?.overwrite, undefined)
+    assert.equal(writes[1]?.overwrite, '1')
+    assert.equal(writes[2]?.overwrite, undefined)
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /already exists/)
+    assert.equal(diagnostics, 'src/App.tsx')
+    assert.deepEqual(result.state.createdFiles, ['src/App.tsx'])
+  })
+
+  it('numbers a model file read from the requested line and sends the edit snippet without that prefix', async () => {
+    const ready = setup()
+    const edits: Record<string, string>[] = []
+    const script = [
+      turn([call('read_file', { path: 'src/App.tsx', start: '2' }, 'read')]),
+      turn([call('edit_file', { path: 'src/App.tsx', old_string: 'second', new_string: 'changed' }, 'edit')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'read_file') return { ok: true, text: 'second\nthird' }
+      if (name === 'edit_file') {
+        edits.push(input)
+        return { ok: true, text: 'Edited src/App.tsx.' }
+      }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.state.messages.find((message) => message.toolCallId === 'read')?.content, '2|second\n3|third')
+    assert.equal(edits[0]?.old_string, 'second')
+    assert.equal(edits[0]?.new_string, 'changed')
   })
 
   it('bounds repeated exploration after the implementation limit', async () => {
@@ -376,6 +535,68 @@ describe('runAgentHarness', () => {
     assert.match(result.state.messages.map((message) => message.content).join('\n'), /width/)
     assert.equal(box.events.some((event) => event.tone === 'measure'), true)
     assert.equal(box.events.some((event) => event.label === 'Matched'), true)
+  })
+
+  it('names the click selector and the open url when the click times out', async () => {
+    const ready = setup()
+    const script: AgentTurn[] = [
+      turn([call('write_file', { path: firstScreenFile(ready), contents: 'export {}\n' }, 'write')]),
+      turn([call('attempt_completion', { summary: 'done' }, 'done')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'write_file') return { ok: true, text: 'Wrote src/App.tsx.' }
+      if (name === 'browser' && input.action === 'click') return { ok: false, text: 'page.click: Timeout 15000ms exceeded.' }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const issue = result.state.messages.find((message) => message.name === 'attempt_completion')?.content ?? ''
+    assert.match(issue, /data-action=/)
+    assert.match(issue, /http:\/\/127\.0\.0\.1:5173\/login/)
+    assert.match(issue, /page\.click: Timeout 15000ms exceeded\./)
+    assert.notEqual(issue, 'page.click: Timeout 15000ms exceeded.')
+    assert.equal(result.state.matched, false)
+  })
+
+  it('names a missing screen marker and a url that misses the plan', async () => {
+    const ready = setup()
+    const wrongUrl: AgentTurn[] = [
+      turn([call('write_file', { path: firstScreenFile(ready), contents: 'export {}\n' }, 'write')]),
+      turn([call('attempt_completion', { summary: 'done' }, 'done')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const urlBox = harness(async () => wrongUrl.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'write_file') return { ok: true, text: 'Wrote src/App.tsx.' }
+      if (name === 'browser' && input.action === 'url') return { ok: true, text: 'http://127.0.0.1:5173/login' }
+      return null
+    })
+    const urlResult = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: urlBox.io })
+    const urlIssue = urlResult.state.messages.find((message) => message.name === 'attempt_completion')?.content ?? ''
+    assert.match(urlIssue, /\/dashboard/)
+    assert.match(urlIssue, /http:\/\/127\.0\.0\.1:5173\/login/)
+    assert.equal(urlResult.state.matched, false)
+
+    const missing: AgentTurn[] = [
+      turn([call('write_file', { path: firstScreenFile(ready), contents: 'export {}\n' }, 'write')]),
+      turn([call('attempt_completion', { summary: 'done' }, 'done')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    let measures = 0
+    const visibleBox = harness(async () => missing.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'write_file') return { ok: true, text: 'Wrote src/App.tsx.' }
+      if (name === 'browser' && input.action === 'url') return { ok: true, text: 'http://127.0.0.1:5173/dashboard' }
+      if (name === 'browser' && input.action === 'visible') return { ok: true, text: 'false' }
+      if (name === 'browser' && input.action === 'measure') {
+        measures += 1
+        return { ok: true, text: MEASURED }
+      }
+      return null
+    })
+    const visibleResult = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: visibleBox.io })
+    const visibleIssue = visibleResult.state.messages.find((message) => message.name === 'attempt_completion')?.content ?? ''
+    assert.match(visibleIssue, /data-screen=/)
+    assert.equal(measures, 0)
+    assert.equal(visibleResult.state.matched, false)
   })
 
   it('resumes a saved transcript instead of starting over', async () => {
@@ -590,6 +811,80 @@ describe('runAgentHarness', () => {
     })
     assert.equal(names.includes('edit_file'), true)
     assert.equal(names.includes('attempt_completion'), true)
+  })
+
+  it('names the CSS declaration when a build error has no file', async () => {
+    const ready = setup()
+    const css = ':root {\n  --space-6.230768203735352: 6.230768203735352px;\n}\n'
+    const log = 'error during build:\nSyntaxError: [lightningcss minify] Unexpected token Number { has_sign: false, value: 0.2307682, int_value: None }'
+    let shells = 0
+    const script: AgentTurn[] = [
+      turn([call('attempt_completion', { summary: 'done' }, 'first')]),
+      turn([call('attempt_completion', { summary: 'done again' }, 'second')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
+      if (name === 'shell') {
+        shells += 1
+        return { ok: false, text: log }
+      }
+      if (name === 'glob_files') return { ok: true, text: 'src/lib/tokens/tokens.css' }
+      if (name === 'read_file' && input.path === 'src/lib/tokens/tokens.css') return { ok: true, text: css }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true, edits: 1, screenEdits: 1 }, io: box.io })
+    const text = result.state.messages.map((message) => message.content).join('\n')
+    assert.equal(shells, 1)
+    assert.match(text, /src\/lib\/tokens\/tokens\.css:2: --space-6\.230768203735352: 6\.230768203735352px;/)
+    assert.match(text, /build is still failing\. Edit src\/lib\/tokens\/tokens\.css:2\./)
+    assert.equal(result.state.matched, false)
+  })
+
+  it('blocks a run that keeps calling attempt_completion', async () => {
+    const ready = setup()
+    let shells = 0
+    let turn = 0
+    const box = harness(async () => {
+      turn += 1
+      return { content: '', toolCalls: [call('attempt_completion', { summary: `pass ${turn}` }, `done-${turn}`)] }
+    }, (name) => {
+      if (name === 'shell') {
+        shells += 1
+        return { ok: false, text: 'error during build:\nSyntaxError: [lightningcss minify] Unexpected token' }
+      }
+      if (name === 'glob_files') return { ok: true, text: '' }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true, edits: 1, screenEdits: 1 }, io: box.io })
+    assert.equal(box.calls, 16)
+    assert.equal(shells, 1)
+    assert.equal(result.code, 1)
+    assert.match(result.message, /repeated/)
+  })
+
+  it('treats a CSS build failure as a failed check', async () => {
+    const ready = setup()
+    let note = ''
+    const box = harness(async (messages, tools) => {
+      note = messages.filter((message) => message.role === 'user' && message.name !== 'design_context').map((message) => message.content).join('\n')
+      assert.equal(tools.some((tool) => tool.function.name === 'edit_file'), true)
+      return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    })
+    const result = await runAgentHarness({
+      ...ready,
+      state: {
+        ...emptyAgentState(),
+        emptyBuild: true,
+        iteration: 98,
+        edits: 2,
+        builtEdits: 0,
+        messages: [{ role: 'tool', name: 'attempt_completion', content: 'error during build:\nSyntaxError: [lightningcss minify] Unexpected token' }]
+      },
+      io: box.io
+    })
+    assert.match(note, new RegExp(BUILD_FAILED_TEXT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    assert.equal(note.includes('call attempt_completion'), false)
+    assert.equal(result.code, 1)
   })
 })
 

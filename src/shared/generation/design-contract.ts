@@ -94,7 +94,7 @@ export function compileDesignContract(
   }
 }
 
-export function contractPrompt(contract: DesignContract, focusClass = ''): string {
+export function contractPrompt(contract: DesignContract, focusClass = '', audience: 'task' | 'agent' = 'task'): string {
   const focus = focusClass ? contract.sections.filter((section) => section.className === focusClass || section.nodeId === focusClass) : []
   const selected = new Set(focus.map((node) => node.nodeId))
   for (const node of contract.nodes) {
@@ -103,6 +103,8 @@ export function contractPrompt(contract: DesignContract, focusClass = ''): strin
   const listed = focus.length > 0
     ? contract.nodes.filter((node) => node.nodeId === contract.frame.nodeId || selected.has(node.nodeId))
     : contract.nodes
+  const roots = new Set(focus.length > 0 ? focus.map((node) => node.nodeId) : listed.map((node) => node.nodeId))
+  const shown = audience === 'agent' ? listed.filter((node) => roots.has(node.nodeId) || affectsScreen(node)) : listed
   const lines = [
     `Frame ${contract.frame.width}x${contract.frame.height}${contract.frame.fill ? ` fill ${contract.frame.fill}` : ''}.`,
     `Colors: ${contract.tokens.colors.join(', ') || 'none'}.`,
@@ -113,12 +115,49 @@ export function contractPrompt(contract: DesignContract, focusClass = ''): strin
   ]
   if (focus.length > 0) lines.push('Implement this section before the later ones. Keep its root layout constraints.')
   else if (contract.sections.length > 1) lines.push('Implement the first section, then the next.')
-  for (const node of listed) lines.push(nodeLine(node))
+  for (const node of shown) lines.push(nodeLine(node))
   lines.push('Use the custom properties in src/lib/tokens/tokens.css for color, type, space, radius, and shadow.')
   lines.push('Use flex when the node has auto-layout. Position a node only when the contract says it is positioned.')
+  if (audience === 'agent') lines.push('Set position with [data-node="the node id"]. Use the shared class only for the repeated look.')
   lines.push('Coordinates are relative to the frame. Preserve the parent hierarchy and exact text, including repeated labels.')
   lines.push('Put data-node on each contract node, using its node id.')
   return lines.join('\n')
+}
+
+function affectsScreen(node: ContractNode): boolean {
+  if (node.kind === 'text' || (node.text != null && node.text !== '')) return true
+  if (node.layout) return true
+  return node.positioned
+}
+
+export function contractNodeText(contract: DesignContract, nodeId: string): string | null {
+  const node = contract.nodes.find((item) => item.nodeId === nodeId || item.className === nodeId)
+  if (!node) return null
+  return nodeLine(node)
+}
+
+export function contractQuery(contract: DesignContract, parentId = ''): string | null {
+  if (!parentId) {
+    const sections = contract.sections.length > 0 ? contract.sections : contract.nodes.filter((node) => !node.parentId)
+    return contractPrompt({ ...contract, nodes: sections, sections: contract.sections.length > 0 ? contract.sections : sections }, '', 'agent')
+  }
+  const root = contract.nodes.find((node) => node.nodeId === parentId || node.className === parentId)
+  if (!root) return null
+  const section = contract.sections.find((node) => node.nodeId === root.nodeId || node.className === parentId)
+  if (section) return contractPrompt(contract, parentId, 'agent')
+  const selected = new Set<string>([root.nodeId])
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const node of contract.nodes) {
+      if (node.parentId && selected.has(node.parentId) && !selected.has(node.nodeId)) {
+        selected.add(node.nodeId)
+        grew = true
+      }
+    }
+  }
+  const nodes = contract.nodes.filter((node) => selected.has(node.nodeId))
+  return contractPrompt({ ...contract, sections: [root], nodes }, root.nodeId, 'agent')
 }
 
 export function sectionClassOf(taskId: string): string {
