@@ -1,4 +1,4 @@
-import { reactRules } from './adapter.js'
+import { frameworkAdapter } from './adapter.js'
 import type { PlanModel, TaskContext } from './types.js'
 
 export function taskContext(model: PlanModel, taskId: string): TaskContext | null {
@@ -26,6 +26,6 @@ export function taskContext(model: PlanModel, taskId: string): TaskContext | nul
     existingFiles: dependencies.flatMap((item) => item.files),
     dependencyOutputs: dependencies.map((item) => item.id),
     acceptanceCriteria: task.acceptanceCriteria,
-    adapterRules: model.decisions.adapterId === 'react' ? reactRules() : []
+    adapterRules: frameworkAdapter(model.decisions.framework)?.rules ?? []
   }
 }

@@ -5,6 +5,7 @@ const vscode = require('vscode')
 const net = require('node:net')
 const { createPlanPanel } = require('./plan-host')
 const { createGenerationPanel } = require('./generation-host')
+const { createBugsPanel } = require('./sidebar-host')
 const { inside } = require('./allow')
 const { startApp } = require('./browser')
 
@@ -37,11 +38,16 @@ function activate(context) {
     fs,
     path
   })
+  const bugs = createBugsPanel({ vscode, fs, workspaceFolder, context })
   applyTheme()
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VIEW_ID, panel, { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.window.registerWebviewViewProvider('figmaGeneration.generate', generation, { webviewOptions: { retainContextWhenHidden: true } }),
-    vscode.commands.registerCommand('figmaGeneration.showPlan', () => showPlan()),
+    vscode.window.registerWebviewViewProvider('figmaGeneration.bugs', bugs, { webviewOptions: { retainContextWhenHidden: true } }),
+    vscode.commands.registerCommand('figmaGeneration.showPlan', () => {
+      void vscode.commands.executeCommand(`${VIEW_ID}.focus`)
+      showPlan()
+    }),
     vscode.commands.registerCommand('figmaGeneration.scaffold', () => runScaffold()),
     vscode.commands.registerCommand('figmaGeneration.generate', () => generation.start()),
     vscode.commands.registerCommand('figmaGeneration.selectFolder', () => chooseProjectFolder())

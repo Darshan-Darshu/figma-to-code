@@ -3,12 +3,27 @@ const path = require('node:path')
 
 const SKIP = new Set(['node_modules', '.generation', '.git'])
 
+function createCommandArgs(command, args) {
+  const vite = command === 'npm' && args.includes('vite@latest')
+  if (vite && !args.includes('--no-interactive')) return [...args, '--no-interactive']
+  return args
+}
+
+function scaffoldSource(dir) {
+  if (fs.existsSync(path.join(dir, 'package.json'))) return dir
+  const children = fs.readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.') && !SKIP.has(entry.name))
+  const found = children.filter((entry) => fs.existsSync(path.join(dir, entry.name, 'package.json')))
+  return found.length === 1 ? path.join(dir, found[0].name) : dir
+}
+
 function placeScaffold(from, to, packageName) {
+  const source = scaffoldSource(from)
   const packageFile = path.join(to, 'package.json')
   const packageExisted = fs.existsSync(packageFile)
-  copyTree(from, to)
+  copyTree(source, to)
   if (!fs.existsSync(packageFile)) return
-  if (packageExisted) mergePackage(packageFile, path.join(from, 'package.json'))
+  if (packageExisted) mergePackage(packageFile, path.join(source, 'package.json'))
   else if (packageName) renamePackage(packageFile, packageName)
 }
 
@@ -44,4 +59,4 @@ function mergePackage(destination, source) {
   fs.writeFileSync(destination, `${JSON.stringify(current, null, 2)}\n`)
 }
 
-module.exports = { placeScaffold }
+module.exports = { createCommandArgs, placeScaffold, scaffoldSource }

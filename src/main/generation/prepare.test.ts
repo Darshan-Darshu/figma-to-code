@@ -9,6 +9,7 @@ import { compileProjectSpec } from '../../shared/generation/spec.ts'
 import { readSnapshot } from '../../shared/generation/snapshot.ts'
 import { editorMissingMessage, launchEditor, resolveEditor } from './launch.ts'
 import { prepareGeneration } from './prepare.ts'
+import { listStoredPlans } from './plan-store.ts'
 import { saveProjectFolder } from './project-folder.ts'
 import { saveAnnotationVersion } from '../figma/version-store.ts'
 
@@ -169,6 +170,62 @@ describe('prepareGeneration', () => {
     assert.match(secondPlan, /Plan B/)
     assert.match(secondPlan, /Version 2/)
     assert.match(await readFile(path.join(planA.blueprintDir, 'planning', 'implementation-plan.md'), 'utf8'), /Plan A/)
+  })
+
+  it('opens a versioned plan with the project folder saved for the file', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-open-version-'))
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'generation-open-version-cache-'))
+    const input = loginGenerationInput()
+    const saved = await saveAnnotationVersion(cacheDir, input.project)
+    assert.equal(saved.ok, true)
+    if (!saved.ok) return
+    const editor = path.join(root, 'code.sh')
+    const project = await mkdtemp(path.join(root, 'project-'))
+    assert.equal((await saveProjectFolder(root, input.project.fileKey, project)).ok, true)
+    const request = {
+      action: 'open' as const,
+      project: input.project,
+      design: input.design ?? null,
+      edits: null,
+      knownIds: [...(input.knownIds ?? [])],
+      selectedRootIds: ['2:1'],
+      annotationVersionId: saved.entry.id
+    }
+    let spawned: string[] = []
+    const opened = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      cacheDir,
+      request,
+      env: { FIGMA_CODE_EDITOR: editor },
+      exists: (file) => file === editor || file === root,
+      spawnProcess: (command, args) => {
+        spawned = [command, ...(args ?? [])]
+        return { unref() {} } as ChildProcess
+      }
+    })
+    assert.equal(opened.ok, true, opened.message)
+    if (!opened.ok) return
+    assert.match(opened.blueprintDir, /plans\/plan-/)
+    assert.equal(spawned.includes(project), true)
+    const [stored] = await listStoredPlans(root, input.project.fileKey)
+    assert.ok(stored)
+    const again = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      cacheDir,
+      request: { ...request, planId: stored.id, annotationVersionId: undefined, selectedRootIds: undefined },
+      env: { FIGMA_CODE_EDITOR: editor },
+      exists: (file) => file === editor || file === root,
+      spawnProcess: (command, args) => {
+        spawned = [command, ...(args ?? [])]
+        return { unref() {} } as ChildProcess
+      }
+    })
+    assert.equal(again.ok, true, again.message)
+    assert.equal(spawned.includes(project), true)
   })
 })
 

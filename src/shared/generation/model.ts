@@ -1,10 +1,10 @@
 import { projectDiagnostics } from '../annotation/readiness.js'
 import type { CatalogOperation, NodeBinding, RuleEffect } from '../annotation/types.js'
 import type { DesignNode } from '../design.js'
-import { adapterFor, commandText, REACT_CREATE, REACT_DIRECTORIES, REACT_INSTALL, REACT_TOKEN_FILE, REACT_VERIFY } from './adapter.js'
+import { adapterFor, commandText, frameworkAdapter } from './adapter.js'
 import { compileDesignContract } from './design-contract.js'
 import { declarationsFromContracts, declarationsFromTokens } from './token-css.js'
-import { reactConfig } from './config.js'
+import { frameworkConfig } from './config.js'
 import { compileProjectSpec } from './spec.js'
 import { scopedInput } from './scope.js'
 import { applyScreenDelta, compareScreenSources } from './screen-delta.js'
@@ -58,7 +58,7 @@ export function compilePlanModel(input: CompileInput, status: GenerationConfig['
     tokens,
     rules: referencedRules(input, spec),
     graph,
-    config: adapterFor(plan.framework) ? reactConfig(spec.revision, status) : null,
+    config: frameworkConfig(plan.framework, spec.revision, status),
     planIdentity: input.planIdentity,
     planDelta: delta ? { omitted: delta.omitted, planned: delta.planned } : undefined
   }
@@ -349,14 +349,16 @@ function documentRequirements(input: CompileInput): Requirement[] {
 }
 
 function adapterRequirements(framework: string | null): Requirement[] {
-  if (framework !== 'react') return []
-  const decision = { type: 'decision' as const, id: 'react' }
+  const adapter = frameworkAdapter(framework)
+  if (!adapter) return []
+  const decision = { type: 'decision' as const, id: adapter.id }
+  const configLine = adapter.writeTokenStub ? `Write ${adapter.tokenFile}` : `Use ${adapter.tokenFile} for design tokens`
   return [
-    requirement('REQ-react-create', 'Create the project', `Create the project with ${commandText(REACT_CREATE)}`, decision),
-    requirement('REQ-react-install', 'Install packages', `Install packages with ${commandText(REACT_INSTALL)}`, decision),
-    requirement('REQ-react-structure', 'Structure the project', REACT_DIRECTORIES.map((dir) => `Create ${dir}`).join('\n'), decision, REACT_DIRECTORIES.map((dir) => `Create ${dir}`)),
-    requirement('REQ-react-config', 'Add config', `Write ${REACT_TOKEN_FILE}`, decision),
-    requirement('REQ-react-verify', 'Empty project check', `The project check is ${commandText(REACT_VERIFY)}`, decision)
+    requirement(`REQ-${adapter.id}-create`, 'Create the project', `Create the project with ${commandText(adapter.create)}`, decision),
+    requirement(`REQ-${adapter.id}-install`, 'Install packages', `Install packages with ${commandText(adapter.install)}`, decision),
+    requirement(`REQ-${adapter.id}-structure`, 'Structure the project', adapter.directories.map((dir) => `Create ${dir}`).join('\n'), decision, adapter.directories.map((dir) => `Create ${dir}`)),
+    requirement(`REQ-${adapter.id}-config`, 'Add config', configLine, decision),
+    requirement(`REQ-${adapter.id}-verify`, 'Empty project check', `The project check is ${commandText(adapter.verify)}`, decision)
   ]
 }
 

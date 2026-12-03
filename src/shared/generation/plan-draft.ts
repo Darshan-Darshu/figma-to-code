@@ -1,4 +1,4 @@
-import { commandText, REACT_CREATE, REACT_DIRECTORIES, REACT_INSTALL, REACT_VERIFY } from './adapter.js'
+import { commandText, frameworkAdapter, type FrameworkId } from './adapter.js'
 import { compilerPlanning, compilerSections } from './documents.js'
 import type { CompileInput, PlanModel } from './types.js'
 import { compileDesignContract } from './design-contract.js'
@@ -156,7 +156,7 @@ export function planQuestion(input: CompileInput, model: PlanModel): PlanQuestio
       ...screenContext(input, route.screenId)
     }
   }
-  if (model.decisions.framework !== 'react') {
+  if (!frameworkAdapter(model.decisions.framework)) {
     const screenId = model.spec.screens[0]?.id ?? input.project.screens[0]?.id
     return {
       kind: 'framework',
@@ -171,7 +171,7 @@ export function planQuestion(input: CompileInput, model: PlanModel): PlanQuestio
 export function planBlock(model: PlanModel): string | null {
   const route = model.unknowns.find((item) => item.kind === 'route' && item.screenId)
   if (route) return route.message
-  if (model.decisions.framework !== 'react') return 'Select a framework before approving the plan.'
+  if (!frameworkAdapter(model.decisions.framework)) return 'Select a framework before approving the plan.'
   return null
 }
 
@@ -332,18 +332,35 @@ function screenContext(input: CompileInput, screenId: string | undefined): Pick<
   }
 }
 
+const FRAMEWORK_NAMES: { id: FrameworkId; pattern: RegExp }[] = [
+  { id: 'vue', pattern: /\bvue\b/i },
+  { id: 'angular', pattern: /\bangular\b/i },
+  { id: 'next', pattern: /\bnext\.js\b|\bnextjs\b/i },
+  { id: 'react', pattern: /\breact\b/i }
+]
+
 export function namesUnrecordedStructure(text: string, model: PlanModel): boolean {
-  if (/\bvue\b|\bangular\b|\bnext\.js\b|\bnextjs\b/i.test(text)) return true
-  if (model.decisions.framework !== 'react' && /\breact\b/i.test(text)) return true
+  const adapter = frameworkAdapter(model.decisions.framework)
+  if (FRAMEWORK_NAMES.some((item) => item.id !== adapter?.id && item.pattern.test(text))) return true
+  const directories = adapter?.directories ?? []
+  const tokenFile = adapter?.tokenFile ?? ''
+  const extraPaths = adapter?.extraPaths ?? []
   for (const match of text.matchAll(/(?:src|app|pages|components|lib)\/[A-Za-z0-9_./-]+/g)) {
     const folder = match[0].replace(/[.,;:]+$/, '')
-    if (!REACT_DIRECTORIES.includes(folder)) return true
+    if (!recordedPath(folder, directories, tokenFile, extraPaths)) return true
   }
   if (/\b(npm|pnpm|yarn|npx)\b/.test(text)) {
-    const recorded = [commandText(REACT_CREATE), commandText(REACT_INSTALL), commandText(REACT_VERIFY)]
+    const recorded = adapter ? [commandText(adapter.create), commandText(adapter.install), commandText(adapter.verify)] : []
     if (!recorded.some((command) => text.includes(command))) return true
   }
   return false
+}
+
+function recordedPath(folder: string, directories: string[], tokenFile: string, extraPaths: string[]): boolean {
+  if (folder.includes('..')) return false
+  if (tokenFile && (folder === tokenFile || folder.startsWith(`${tokenFile}/`))) return true
+  if (extraPaths.some((file) => folder === file || folder.startsWith(`${file}/`))) return true
+  return directories.some((dir) => folder === dir || folder.startsWith(`${dir}/`))
 }
 
 function block(title: string, body: string): string {

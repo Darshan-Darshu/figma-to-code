@@ -1,4 +1,4 @@
-import { commandText, REACT_TOKEN_FILE } from './adapter.js'
+import { commandText, frameworkAdapter, projectReady } from './adapter.js'
 import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
 import { contractNodeText, contractQuery, type DesignContract } from './design-contract.js'
 import { browserExpectMiss, browserScript, browserStepIssue, lineChange, screenshotGate, screenshotPath, visualVerdict, type ScreenshotIO } from './gates.js'
@@ -191,7 +191,7 @@ export async function runAgentHarness(input: {
     await save()
   }
   state.emptyBuild = true
-  const tokenIssue = await writeTokens(input.spec, io)
+  const tokenIssue = await writeTokens(input.spec, input.config, io)
   if (tokenIssue) {
     state.matched = false
     state.blocked = { taskId: 'design-tokens', reason: tokenIssue }
@@ -695,14 +695,15 @@ async function measureScreen(screen: ProjectSpec['screens'][number], io: AgentIO
   return { ok: true, detail }
 }
 
-async function writeTokens(spec: ProjectSpec, io: AgentIO): Promise<string | null> {
+async function writeTokens(spec: ProjectSpec, config: GenerationConfig, io: AgentIO): Promise<string | null> {
+  const tokenFile = frameworkToken(config.framework)
   const contracts = spec.screens.flatMap((screen) => {
     const contract = io.designContract(screen.id)
     return contract ? [contract] : []
   })
   const css = renderTokenCss(declarationsFromContracts(contracts))
   if (!css) return null
-  const current = await io.call('read_file', { path: REACT_TOKEN_FILE })
+  const current = await io.call('read_file', { path: tokenFile })
   const previous = current.ok ? current.text : ''
   const startMarker = '/* Figma design tokens: start */'
   const endMarker = '/* Figma design tokens: end */'
@@ -713,8 +714,12 @@ async function writeTokens(spec: ProjectSpec, io: AgentIO): Promise<string | nul
     ? `${previous.slice(0, start)}${block}${previous.slice(end + endMarker.length)}`
     : `${previous}${previous.endsWith('\n') || !previous ? '' : '\n'}${block}\n`
   if (contents === previous) return null
-  const written = await io.call('edit_file', { path: REACT_TOKEN_FILE, contents, allow: REACT_TOKEN_FILE })
+  const written = await io.call('edit_file', { path: tokenFile, contents, allow: tokenFile })
   return written.ok ? null : written.text || 'The Figma design tokens could not be written.'
+}
+
+function frameworkToken(framework: string): string {
+  return frameworkAdapter(framework)?.tokenFile ?? 'src/lib/tokens/tokens.css'
 }
 
 function openingMessages(spec: ProjectSpec, graph: TaskGraph, config: GenerationConfig, contexts: Record<string, TaskContext | undefined> | undefined, io: AgentIO, planning?: ApprovedPlanningContext): AgentMessage[] {
@@ -734,7 +739,7 @@ function openingMessages(spec: ProjectSpec, graph: TaskGraph, config: Generation
       role: 'user',
       name: 'design_context',
       content: [
-        `Implement this approved Figma plan using the recorded project configuration: ${JSON.stringify({ framework: config.framework, packages: config.packages, tokens: REACT_TOKEN_FILE })}. Do not substitute another framework or component library.`,
+        `Implement this approved Figma plan using the recorded project configuration: ${JSON.stringify({ framework: config.framework, packages: config.packages, tokens: frameworkToken(config.framework) })}. Do not substitute another framework or component library.`,
         screens,
         'The default frame is what must be visible. A fetch must not replace these strings.',
         `API contracts: ${JSON.stringify(spec.operations)}`,
@@ -798,8 +803,8 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
     const listed = await io.call('list_tree', { path: '.' })
     if (!listed.ok) return { ok: false, detail: listed.text || 'The project folder could not be read.' }
     const entries = new Set(listed.text.split('\n').map((item) => item.trim()).filter((item) => item && item !== 'generation-state.json' && item !== '.figma-blueprint.json' && item !== '.generation'))
-    if (entries.has('package.json') && (entries.has('vite.config.ts') || entries.has('vite.config.js'))) {
-      return { ok: true, detail: 'The React project is already in this folder.' }
+    if (projectReady(config.framework, entries)) {
+      return { ok: true, detail: 'The project is already in this folder.' }
     }
     return shellStep(io, config.create)
   }

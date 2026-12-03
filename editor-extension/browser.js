@@ -3,18 +3,30 @@ const fs = require('node:fs')
 const net = require('node:net')
 const path = require('node:path')
 const { inside, reviewBrowser } = require('./allow')
+const { browserView } = require('./browser-view')
 const { nodeBin } = require('./node-bin')
 
 let browser
 let page
 let appTerminal
 let runtimeErrors = []
+let mirror
+let editor
+let pageFactory
 
 function reset() {
+  if (mirror?.detach) void mirror.detach().catch(() => undefined)
   browser = null
   page = null
   appTerminal = null
   runtimeErrors = []
+  mirror = null
+  editor = null
+  pageFactory = null
+}
+
+function setPageFactory(factory) {
+  pageFactory = factory
 }
 
 async function act(vscode, folder, input) {
@@ -29,6 +41,7 @@ async function act(vscode, folder, input) {
 
 async function perform(vscode, folder, input) {
   if (input.action === 'start') {
+    beginLiveView(vscode)
     if (await portOpen(5173)) return appTerminal && path.resolve(appTerminal.creationOptions.cwd) === path.resolve(folder) ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'Port 5173 is occupied by an unverified server. Stop it before verification.' }
     const started = await startApp(vscode, folder)
     return started ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'The dev server did not start.' }
@@ -44,7 +57,7 @@ async function perform(vscode, folder, input) {
   if (input.action === 'preview') return openEditorPreview(vscode, folder, input.url)
   if (input.action === 'reset') { await closeBrowser(); runtimeErrors = []; return { ok: true, text: 'reset' } }
   if (input.action === 'errors') return { ok: true, text: JSON.stringify(runtimeErrors) }
-  const ready = await ensurePage()
+  const ready = await ensurePage(vscode)
   if (!ready.ok) return ready
   if (input.action === 'open') {
     const width = Number(input.width)
@@ -161,8 +174,27 @@ function loadPlaywright() {
   return require('playwright')
 }
 
-async function ensurePage() {
-  if (page) return { ok: true, text: 'ready' }
+function beginLiveView(vscode) {
+  if (vscode) editor = vscode
+  try { browserView(vscode).show('Starting the app') } catch { /* validation continues without the tab */ }
+}
+
+function revealLive(vscode, activePage) {
+  try {
+    const view = browserView(vscode)
+    if (view.isOpen()) return
+    const current = typeof activePage?.url === 'function' ? activePage.url() : ''
+    view.show(current && current !== 'about:blank' ? current : 'Starting the app')
+  } catch { /* validation continues without the tab */ }
+}
+
+async function ensurePage(vscode) {
+  if (vscode) editor = vscode
+  if (page) {
+    revealLive(vscode, page)
+    return { ok: true, text: 'ready' }
+  }
+  if (pageFactory) return adoptPage(vscode, pageFactory)
   let chromium
   try {
     chromium = loadPlaywright().chromium
@@ -180,6 +212,7 @@ async function ensurePage() {
       page = await browser.newPage({ deviceScaleFactor: 1, reducedMotion: 'reduce' })
       collectRuntimeErrors(page, runtimeErrors)
       page.setDefaultTimeout(15000)
+      await startMirror(vscode, page)
       return { ok: true, text: 'ready' }
     } catch (error) {
       last = error instanceof Error ? error.message.split('\n')[0] : last
@@ -189,11 +222,62 @@ async function ensurePage() {
   return { ok: false, text: last }
 }
 
+async function adoptPage(vscode, factory) {
+  try {
+    const created = await factory()
+    browser = created.browser || { async close() {} }
+    page = created.page || created
+    collectRuntimeErrors(page, runtimeErrors)
+    if (page.setDefaultTimeout) page.setDefaultTimeout(15000)
+    await startMirror(vscode, page)
+    return { ok: true, text: 'ready' }
+  } catch (error) {
+    await closeBrowser()
+    return { ok: false, text: error instanceof Error ? error.message.split('\n')[0] : 'Playwright could not start.' }
+  }
+}
+
+async function startMirror(vscode, activePage) {
+  let view
+  let session
+  try {
+    view = browserView(vscode)
+    const current = typeof activePage.url === 'function' ? activePage.url() : ''
+    view.show(current && current !== 'about:blank' ? current : 'Starting the app')
+    session = await activePage.context().newCDPSession(activePage)
+    mirror = session
+    session.on('Page.screencastFrame', (frame) => {
+      try { view.frame(frame.data) } catch { /* a dropped frame does not stop validation */ }
+      Promise.resolve(session.send('Page.screencastFrameAck', { sessionId: frame.sessionId })).catch(() => undefined)
+    })
+    if (typeof activePage.on === 'function') {
+      activePage.on('framenavigated', (frame) => {
+        try {
+          if (frame?.parentFrame?.()) return
+          const url = typeof frame?.url === 'function' ? frame.url() : activePage.url()
+          if (url) view.status(url)
+        } catch { /* status is optional */ }
+      })
+    }
+    await session.send('Page.startScreencast', { format: 'jpeg', quality: 50, maxWidth: 1200, everyNthFrame: 2 })
+  } catch {
+    mirror = null
+    if (session?.detach) await session.detach().catch(() => undefined)
+    try { view?.status('Live view unavailable') } catch { /* validation continues */ }
+  }
+}
+
 async function closeBrowser() {
   const current = browser
+  const session = mirror
   browser = null
   page = null
+  mirror = null
+  if (session?.detach) await session.detach().catch(() => undefined)
+  else if (session?.send) await session.send('Page.stopScreencast').catch(() => undefined)
   if (current) await current.close().catch(() => undefined)
+  if (!editor) return
+  try { browserView(editor).status('Browser session ended') } catch { /* the tab is optional */ }
 }
 
 function waitCode(codeFile, logFile) {
@@ -315,4 +399,4 @@ function collectRuntimeErrors(activePage, errors) {
   activePage.on('requestfailed', (request) => record('requestfailed', `${request.method()} ${new URL(request.url()).pathname}`))
 }
 
-module.exports = { act, collectRuntimeErrors, commandResultText, gitCommit, prepareCapture, reset, runTerminal, startApp, visible }
+module.exports = { act, beginLiveView, closeBrowser, collectRuntimeErrors, commandResultText, gitCommit, prepareCapture, reset, runTerminal, setPageFactory, startApp, visible }

@@ -100,17 +100,46 @@ describe('compiled plan', () => {
     assert.equal(missing.graph.tasks.some((task) => task.id === 'create-project'), false)
 
     const input = loginGenerationInput()
-    input.project.plan.framework = 'vue'
-    const vue = compileBlueprint(input, 'approved')
-    assert.equal(vue.validation.ok, false)
-    assert.match(vue.validation.message, /vue/)
-    assert.equal(vue.config, null)
-    assert.equal(vue.graph.tasks.some((task) => task.files.some((file) => file.startsWith('src/'))), false)
+    input.project.plan.framework = 'svelte'
+    const svelte = compileBlueprint(input, 'approved')
+    assert.equal(svelte.validation.ok, false)
+    assert.match(svelte.validation.message, /svelte/)
+    assert.equal(svelte.config, null)
+    assert.equal(svelte.graph.tasks.some((task) => task.files.some((file) => file.startsWith('src/'))), false)
 
     input.project.plan.framework = 'react'
     const approved = compileBlueprint(input, 'approved')
     assert.equal(approved.validation.ok, true, approved.validation.message)
     assert.deepEqual(approved.config?.directories, ['src/components/ui', 'src/components/screens', 'src/lib/api', 'src/lib/tokens'])
+  })
+
+  it('approves Next.js, Vue, and Angular with their screen files', () => {
+    const next = approvedStack('next')
+    assert.equal(next.validation.ok, true, next.validation.message)
+    assert.equal(next.config?.styling, 'tailwind')
+    assert.equal(next.config?.configFiles.length, 0)
+    assert.match(next.config?.create.args.join(' ') ?? '', /--tailwind/)
+    assert.match(next.config?.create.args.join(' ') ?? '', /--no-src-dir/)
+    assert.deepEqual(next.graph.tasks.find((task) => task.id === 'login-screen')?.files, ['app/login/page.tsx'])
+    assert.match(next.documents['PROJECT_SPEC.md'] ?? '', /Framework: Next\.js/)
+    assert.match(next.documents['PROJECT_SPEC.md'] ?? '', /Styling: Tailwind/)
+    assert.doesNotMatch(next.documents['PROJECT_SPEC.md'] ?? '', /Vue/)
+
+    const vue = approvedStack('vue')
+    assert.equal(vue.validation.ok, true, vue.validation.message)
+    assert.deepEqual(vue.graph.tasks.find((task) => task.id === 'login-screen')?.files, ['src/components/screens/LoginScreen.vue'])
+    assert.match(vue.documents['PROJECT_SPEC.md'] ?? '', /vue-ts/)
+
+    const angular = approvedStack('angular')
+    assert.equal(angular.validation.ok, true, angular.validation.message)
+    assert.equal(angular.config?.data, 'httpclient')
+    assert.deepEqual(angular.graph.tasks.find((task) => task.id === 'login-screen')?.files, [
+      'src/app/screens/login/login.component.ts',
+      'src/app/screens/login/login.component.html',
+      'src/app/screens/login/login.component.css',
+      'src/app/app.routes.ts'
+    ])
+    assert.match(angular.documents['PROJECT_SPEC.md'] ?? '', /HttpClient/)
   })
 
   it('gives the login form task only the login operation', () => {
@@ -137,3 +166,9 @@ describe('compiled plan', () => {
     assert.equal(context.screenSpecifications[0]?.name, 'Login')
   })
 })
+
+function approvedStack(framework: string) {
+  const input = loginGenerationInput()
+  input.project.plan.framework = framework
+  return compileBlueprint(input, 'approved')
+}

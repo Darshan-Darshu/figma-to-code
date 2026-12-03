@@ -1,4 +1,4 @@
-import { commandText, reactRules, REACT_CREATE, REACT_DIRECTORIES, REACT_INSTALL, REACT_TOKEN_FILE, REACT_VERIFY } from './adapter.js'
+import { commandText, frameworkAdapter, type FrameworkAdapter } from './adapter.js'
 import type { PlanModel, SpecScreen } from './types.js'
 
 const NONE = 'Nothing is recorded.'
@@ -72,8 +72,8 @@ export function renderPlanDocuments(model: PlanModel): Record<string, string> {
     'architecture/architecture-decisions.md': doc('Architecture decisions', decisions),
     'planning/implementation-plan.md': implementationPlan(model),
     'planning/task-breakdown.md': taskBreakdown(model),
-    'generation/generation-rules.md': doc('Generation rules', model.decisions.adapterId === 'react' ? reactRules().map((rule) => `- ${rule}`).join('\n') : NO_FRAMEWORK),
-    'generation/coding-conventions.md': doc('Coding conventions', model.decisions.adapterId === 'react' ? reactRules().map((rule) => `- ${rule}`).join('\n') : NO_FRAMEWORK)
+    'generation/generation-rules.md': doc('Generation rules', rulesText(model)),
+    'generation/coding-conventions.md': doc('Coding conventions', rulesText(model))
   }
 }
 
@@ -115,22 +115,42 @@ function objectivesText(model: PlanModel): string {
   return lines.length > 0 ? lines.join('\n') : NONE
 }
 
+function selectedAdapter(model: PlanModel): FrameworkAdapter | null {
+  return frameworkAdapter(model.decisions.framework)
+}
+
+function rulesText(model: PlanModel): string {
+  const adapter = selectedAdapter(model)
+  if (!adapter) return NO_FRAMEWORK
+  return adapter.rules.map((rule) => `- ${rule}`).join('\n')
+}
+
+function stylingLabel(adapter: FrameworkAdapter): string {
+  return adapter.styling === 'tailwind' ? 'Tailwind' : 'CSS'
+}
+
+function dataLabel(adapter: FrameworkAdapter): string {
+  return adapter.data === 'httpclient' ? 'HttpClient' : 'fetch'
+}
+
 function stackText(model: PlanModel): string {
-  if (model.decisions.adapterId !== 'react') return NO_FRAMEWORK
+  const adapter = selectedAdapter(model)
+  if (!adapter) return NO_FRAMEWORK
   return [
-    'Framework: React',
-    `Create: ${commandText(REACT_CREATE)}`,
-    `Install: ${commandText(REACT_INSTALL)}`,
-    `Check: ${commandText(REACT_VERIFY)}`,
+    `Framework: ${adapter.label}`,
+    `Create: ${commandText(adapter.create)}`,
+    `Install: ${commandText(adapter.install)}`,
+    `Check: ${commandText(adapter.verify)}`,
     'Language: TypeScript',
-    'Styling: CSS',
-    'Data: fetch'
+    `Styling: ${stylingLabel(adapter)}`,
+    `Data: ${dataLabel(adapter)}`
   ].join('\n')
 }
 
 function structureText(model: PlanModel): string {
-  if (model.decisions.adapterId !== 'react') return NO_FRAMEWORK
-  return REACT_DIRECTORIES.map((dir) => `- ${dir}`).join('\n')
+  const adapter = selectedAdapter(model)
+  if (!adapter) return NO_FRAMEWORK
+  return adapter.directories.map((dir) => `- ${dir}`).join('\n')
 }
 
 function screenText(model: PlanModel): string {
@@ -224,10 +244,11 @@ function componentText(model: PlanModel): string {
 
 function decisionText(model: PlanModel): string {
   const lines: string[] = []
-  if (model.decisions.adapterId === 'react') {
-    lines.push('Framework: React')
-    lines.push(`Token file: ${REACT_TOKEN_FILE}`)
-    lines.push(...REACT_DIRECTORIES.map((dir) => `Directory: ${dir}`))
+  const adapter = selectedAdapter(model)
+  if (adapter) {
+    lines.push(`Framework: ${adapter.label}`)
+    lines.push(`Token file: ${adapter.tokenFile}`)
+    lines.push(...adapter.directories.map((dir) => `Directory: ${dir}`))
   } else lines.push(NO_FRAMEWORK)
   for (const choice of model.enrichment?.decisions ?? []) {
     const accepted = model.knowledge?.some((entry) => entry.topic === choice.topic && entry.category === 'decision' && entry.approved)
@@ -265,19 +286,20 @@ function criteriaText(model: PlanModel): string {
 }
 
 function architectureText(model: PlanModel): string {
-  if (model.decisions.adapterId !== 'react') return NO_FRAMEWORK
+  const adapter = selectedAdapter(model)
+  if (!adapter) return NO_FRAMEWORK
   const routes = model.spec.screens.map((screen) => `- ${screen.name}: ${screen.route ?? 'none'}`)
   const states = model.spec.screens.flatMap((screen) => screen.frames.map((frame) => `- ${screen.name} ${frame.role}`))
   return [
-    'Framework: React',
+    `Framework: ${adapter.label}`,
     'Routing:',
     routes.join('\n') || NONE,
     'Folders:',
-    REACT_DIRECTORIES.map((dir) => `- ${dir}`).join('\n'),
-    'API calls use fetch.',
+    adapter.directories.map((dir) => `- ${dir}`).join('\n'),
+    `API calls use ${dataLabel(adapter)}.`,
     'Recorded UI states:',
     states.join('\n') || NONE,
-    `Project check: ${commandText(REACT_VERIFY)}`,
+    `Project check: ${commandText(adapter.verify)}`,
     model.rules.length > 0 ? `Validation:\n${ruleText(model)}` : 'Validation: Nothing is recorded.',
     model.enrichment?.stateManagement ? `State management: ${model.enrichment.stateManagement.text}` : 'State management: Nothing is recorded.',
     model.enrichment?.environment ? `Environment configuration: ${model.enrichment.environment.text}` : 'Environment configuration: Nothing is recorded.'
@@ -303,8 +325,9 @@ function implementationPlan(model: PlanModel): string {
 }
 
 export function compilerSections(model: PlanModel): { stack: string; structure: string; commands: string; checks: string } {
-  const commands = model.decisions.adapterId === 'react'
-    ? [`Create: ${commandText(REACT_CREATE)}`, `Install: ${commandText(REACT_INSTALL)}`, `Check: ${commandText(REACT_VERIFY)}`].join('\n')
+  const adapter = selectedAdapter(model)
+  const commands = adapter
+    ? [`Create: ${commandText(adapter.create)}`, `Install: ${commandText(adapter.install)}`, `Check: ${commandText(adapter.verify)}`].join('\n')
     : NO_FRAMEWORK
   return {
     stack: stackText(model),

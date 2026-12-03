@@ -1,0 +1,37 @@
+const assert = require('node:assert/strict')
+const { describe, it } = require('node:test')
+const { LIMIT_BYTES, LIMIT_DOCUMENTS, acceptFile, addBugDocument, emptyBugs } = require('./bug-model')
+const { renderBugs } = require('./bug-view')
+
+describe('bug view', () => {
+  it('shows the epic field, document controls, and the empty state', () => {
+    const html = renderBugs(emptyBugs())
+    assert.match(html, /id="bug-epic"/)
+    assert.match(html, /id="bug-paste"/)
+    assert.match(html, /id="bug-add-paste"/)
+    assert.match(html, /id="bug-add-file"/)
+    assert.match(html, /Add a Jira epic link and the documents that describe the bugs/)
+    assert.match(html, /Analysis and fixes are not part of this view yet/)
+  })
+
+  it('lists a document with remove, and shows a limit error', () => {
+    let state = { epic: 'https://example.atlassian.net/browse/EPIC-1', documents: [], error: '' }
+    state = addBugDocument(state, { id: 'doc-1', name: 'notes.md', text: 'Login button stays disabled' })
+    for (let index = 0; index < 9; index += 1) state = addBugDocument(state, { name: `extra-${index}.md`, text: 'more' })
+    state = addBugDocument(state, { name: 'overflow.md', text: 'too many' })
+    assert.equal(state.error, LIMIT_DOCUMENTS)
+    const oversized = addBugDocument(emptyBugs(), { name: 'big.md', text: 'x'.repeat((100 * 1024) + 1) })
+    assert.equal(oversized.error, LIMIT_BYTES)
+    assert.equal(oversized.documents.length, 0)
+    const wrongType = acceptFile(emptyBugs(), 'notes.pdf', 'Login bug')
+    assert.equal(wrongType.documents.length, 0)
+    const html = renderBugs({ ...state, error: oversized.error, documents: state.documents.slice(0, 1) })
+    assert.match(html, /id="bug-epic"[^>]*value="https:\/\/example.atlassian.net\/browse\/EPIC-1"/)
+    assert.match(html, /notes\.md/)
+    assert.match(html, /Login button stays disabled/)
+    assert.match(html, /data-remove="doc-1"/)
+    assert.match(html, /A document can be at most 100 KB/)
+    assert.match(html, /Analysis and fixes are not part of this view yet/)
+    assert.doesNotMatch(html, /Add a Jira epic link/)
+  })
+})

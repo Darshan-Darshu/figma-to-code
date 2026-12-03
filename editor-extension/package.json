@@ -43,6 +43,16 @@
           "id": "figmaPlan",
           "title": "Plan",
           "icon": "media/generation.svg"
+        },
+        {
+          "id": "figmaGenerate",
+          "title": "Generate",
+          "icon": "media/generation.svg"
+        },
+        {
+          "id": "figmaBugs",
+          "title": "Bugs",
+          "icon": "media/generation.svg"
         }
       ]
     },
@@ -52,11 +62,20 @@
           "type": "webview",
           "id": "figmaGeneration.plan",
           "name": "Plan"
-        },
+        }
+      ],
+      "figmaGenerate": [
         {
           "type": "webview",
           "id": "figmaGeneration.generate",
           "name": "Generate"
+        }
+      ],
+      "figmaBugs": [
+        {
+          "type": "webview",
+          "id": "figmaGeneration.bugs",
+          "name": "Bugs"
         }
       ]
     }

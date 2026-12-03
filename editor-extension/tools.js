@@ -3,7 +3,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { inside, reviewAgentList, reviewAgentPath, reviewEdit, reviewGit, reviewShell } = require('./allow')
 const browser = require('./browser')
-const { placeScaffold } = require('./scaffold-copy')
+const { createCommandArgs, placeScaffold, scaffoldSource } = require('./scaffold-copy')
 
 const revealed = new Set()
 
@@ -212,13 +212,14 @@ async function runShell(vscode, folder, blueprint, input) {
 
 async function createProject(vscode, folder, command, args) {
   const scaffold = fs.mkdtempSync(path.join(os.tmpdir(), `${path.basename(folder)}-`))
-  const argv = args.includes('--no-interactive') ? args : [...args, '--no-interactive']
+  const argv = createCommandArgs(command, args)
   try {
     const result = await browser.runTerminal(vscode, scaffold, 'Generation', command, argv, path.join(folder, '.generation'))
     if (result.code !== 0) return { ok: false, text: result.text }
-    if (!fs.existsSync(path.join(scaffold, 'package.json'))) return { ok: false, text: 'The React project was not created.' }
-    placeScaffold(scaffold, folder, packageName(folder))
-    return { ok: true, text: 'Created the React project.' }
+    const source = scaffoldSource(scaffold)
+    if (!fs.existsSync(path.join(source, 'package.json'))) return { ok: false, text: 'The project was not created.' }
+    placeScaffold(source, folder, packageName(folder))
+    return { ok: true, text: 'Created the project.' }
   } finally {
     fs.rmSync(scaffold, { recursive: true, force: true })
   }

@@ -13,6 +13,7 @@ import { knownRequestSource } from './request-client.js'
 import { stylesheetForCriteria } from './token-css.js'
 import { regionBrief } from './regions.js'
 import { classifyToolResult, rememberRejection } from './tool-result.js'
+import { projectReady } from './adapter.js'
 import { pascalName, screenComponentFile, screenStyleFile } from './task-graph.js'
 import type { GenerationEvent, ToolCode, ToolResult } from './protocol.js'
 import type { CheckResult, CompleteTurn, GenerationConfig, GenerationTask, ModelTurn, ProjectSpec, SpecScreen, TaskContext, TaskGraph } from './types.js'
@@ -76,8 +77,8 @@ function rootEntries(text: string): Set<string> {
   return new Set(text.split('\n').map((item) => item.trim()).filter((item) => item && !IGNORED_ROOT.has(item)))
 }
 
-function reactProjectReady(entries: Set<string>): boolean {
-  return entries.has('package.json') && (entries.has('vite.config.ts') || entries.has('vite.config.js'))
+function reactProjectReady(entries: Set<string>, framework = 'react'): boolean {
+  return projectReady(framework, entries)
 }
 
 export function emptyRunState(): GenerationRunState {
@@ -151,7 +152,7 @@ export async function runGenerationSession(input: {
   for (const task of input.graph.tasks.filter((item) => item.kind === 'scaffold')) {
     if (task.id === 'create-project' && !state.emptyBuild && scaffoldDone(state, task.id)) {
       const listed = await sessionCall(io, 'list_tree', { path: '.' }, input.config)
-      const ready = listed.ok && reactProjectReady(rootEntries(listed.text))
+      const ready = listed.ok && reactProjectReady(rootEntries(listed.text), input.config.framework)
       if (!ready) state.scaffoldSteps = state.scaffoldSteps.filter((id) => id !== task.id)
     }
     if (scaffoldDone(state, task.id)) {
@@ -186,8 +187,8 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
     const listed = await sessionCall(io, 'list_tree', { path: '.' }, config)
     if (!listed.ok) return { ok: false, detail: listed.text || 'The project folder could not be read.' }
     const entries = rootEntries(listed.text)
-    if (reactProjectReady(entries)) {
-      return { ok: true, detail: 'The React project is already in this folder.' }
+    if (reactProjectReady(entries, config.framework)) {
+      return { ok: true, detail: 'The project is already in this folder.' }
     }
     return shellStep(io, config, config.create)
   }
@@ -582,7 +583,7 @@ async function selectFailure(
     if (task.kind !== 'verify') continue
     const browser = await runBrowser(task, input.spec, io, input.config)
     if (!browser.check.passed || !browser.screen) {
-      return { taskId: task.id, message: browser.check.detail, files: browserFiles(task, input.spec) }
+      return { taskId: task.id, message: browser.check.detail, files: browserFiles(task, input.spec, input.config.framework) }
     }
     passed.push({ task, screen: browser.screen, measured: browser.measured })
   }
@@ -590,7 +591,7 @@ async function selectFailure(
     if (state) setUnit(state, browser.task.id, 'measuring')
     const visual = await runVisual(browser.screen, io, browser.measured)
     if (!visual.passed) {
-      return { taskId: browser.task.id, message: visual.detail, files: visualFiles(browser.task, input.spec), visual: true }
+      return { taskId: browser.task.id, message: visual.detail, files: visualFiles(browser.task, input.spec, input.config.framework), visual: true }
     }
   }
   return null
@@ -716,7 +717,7 @@ function resolveRelative(fromFile: string, specifier: string): string | null {
 
 async function writeKnownFile(task: GenerationTask, spec: ProjectSpec, config: GenerationConfig, io: SessionIO, failureMessage = ''): Promise<boolean> {
   const sources = knownSources(task, spec)
-  const ui = sources.length === 0 && specMiss(failureMessage) ? knownUiSources(task, spec) : []
+  const ui = sources.length === 0 && specMiss(failureMessage) && config.framework === 'react' ? knownUiSources(task, spec) : []
   if (ui.length > 0 && !(await filesAreBlank(ui, config, io))) return false
   const chosen = sources.length > 0 ? sources : ui
   if (chosen.length === 0) return false
@@ -885,13 +886,15 @@ function screenForFailure(input: { spec: ProjectSpec; graph: TaskGraph }, failur
   return input.spec.screens.find((screen) => screen.id === task.screenId) ?? null
 }
 
-function browserFiles(task: GenerationTask, spec: ProjectSpec): string[] {
+function browserFiles(task: GenerationTask, spec: ProjectSpec, framework = 'react'): string[] {
+  if (framework !== 'react') return task.files
   const screen = spec.screens.find((item) => item.id === task.screenId)
   if (!screen) return []
   return [screenComponentFile(screen.name), 'src/App.tsx']
 }
 
-function visualFiles(task: GenerationTask, spec: ProjectSpec): string[] {
+function visualFiles(task: GenerationTask, spec: ProjectSpec, framework = 'react'): string[] {
+  if (framework !== 'react') return task.files
   const screen = spec.screens.find((item) => item.id === task.screenId)
   if (!screen) return []
   return [screenComponentFile(screen.name), screenStyleFile(screen.name)]

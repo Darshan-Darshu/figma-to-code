@@ -1,5 +1,7 @@
-import { REACT_TOKEN_FILE } from './adapter.js'
+import { frameworkAdapter, type FrameworkAdapter } from './adapter.js'
 import type { DesignToken, GenerationTask, PlanLink, ProjectSpec, RegistryComponent, Requirement, SpecScreen, TaskGraph, TaskPhase } from './types.js'
+
+export { pascalName, screenComponentFile, screenStyleFile, sectionComponentFile } from './adapter.js'
 
 export interface TaskGraphOptions {
   framework?: string | null
@@ -11,39 +13,39 @@ export interface TaskGraphOptions {
 
 export function compileTaskGraph(spec: ProjectSpec, options: TaskGraphOptions = {}): TaskGraph {
   const framework = options.framework === undefined ? 'react' : options.framework
-  const useAdapter = framework === 'react'
+  const adapter = frameworkAdapter(framework)
   const requirements = options.requirements
   const links = options.links ?? []
   const tasks: GenerationTask[] = []
-  if (useAdapter) {
+  if (adapter) {
     tasks.push(
-      scaffold('create-project', 'Create the project', [], 'REQ-react-create', requirements),
-      scaffold('install-packages', 'Install packages', ['create-project'], 'REQ-react-install', requirements),
-      scaffold('write-structure', 'Structure the project', ['install-packages'], 'REQ-react-structure', requirements),
-      scaffold('write-config', 'Add config', ['write-structure'], 'REQ-react-config', requirements),
-      scaffold('empty-build', 'Empty project check', ['write-config'], 'REQ-react-verify', requirements, { checks: ['empty-build'] })
+      scaffold('create-project', 'Create the project', [], `REQ-${adapter.id}-create`, requirements),
+      scaffold('install-packages', 'Install packages', ['create-project'], `REQ-${adapter.id}-install`, requirements),
+      scaffold('write-structure', 'Structure the project', ['install-packages'], `REQ-${adapter.id}-structure`, requirements),
+      scaffold('write-config', 'Add config', ['write-structure'], `REQ-${adapter.id}-config`, requirements),
+      scaffold('empty-build', 'Empty project check', ['write-config'], `REQ-${adapter.id}-verify`, requirements, { checks: ['empty-build'] })
     )
   }
   const anchor = tasks[tasks.length - 1]?.id ?? ''
   const hasTokens = (options.tokens?.length ?? 0) > 0 || (requirements ?? []).some((item) => item.id === 'REQ-design-tokens' && item.acceptanceCriteria.length > 0)
   let previous = anchor
-  if (useAdapter && hasTokens) {
+  if (adapter && hasTokens) {
     tasks.push(task('design-tokens', 'Implement design tokens', 'ui', 'foundation', anchor ? [anchor] : [], {
-      files: [REACT_TOKEN_FILE],
+      files: adapter.tokenFiles,
       checks: ['design-tokens'],
       ...cite(requirements, ['REQ-design-tokens'])
     }))
     previous = 'design-tokens'
   }
   for (const screen of spec.screens) {
-    const pieces = screenTasks(screen, previous, useAdapter, requirements, links)
+    const pieces = screenTasks(screen, previous, adapter, requirements, links)
     tasks.push(...pieces)
     if (pieces.length > 0) previous = pieces[pieces.length - 1]?.id ?? previous
   }
   for (const component of options.components ?? []) {
-    if (!useAdapter) continue
+    if (!adapter) continue
     tasks.push(task(`component-${slugOf(component.name)}`, `Implement ${component.name}`, 'ui', 'screen', anchor ? [anchor] : [], {
-      files: [`src/components/ui/${pascalName(component.name)}.tsx`],
+      files: adapter.componentFiles(component.name),
       checks: ['component-file'],
       ...cite(requirements, [`REQ-component-${component.id}`])
     }))
@@ -61,9 +63,9 @@ export function renderTaskPlan(graph: TaskGraph): string {
   return lines.join('\n')
 }
 
-function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean, requirements: Requirement[] | undefined, links: PlanLink[]): GenerationTask[] {
+function screenTasks(screen: SpecScreen, previousId: string, adapter: FrameworkAdapter | null, requirements: Requirement[] | undefined, links: PlanLink[]): GenerationTask[] {
   const ids = pieceIds(screen.name)
-  const pascal = pascalName(screen.name)
+  const target = { name: screen.name, route: screen.route }
   const cited = cite(requirements, screenRequirementIds(requirements ?? [], screen.id, links))
   const pieces: GenerationTask[] = []
   let previous = previousId
@@ -71,7 +73,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
   if (screen.fields.length > 0) {
     pieces.push(task(ids.form, `${screen.name} form`, 'ui', 'screen', depend(), {
       screenId: screen.id,
-      files: useAdapter ? [`src/components/screens/${pascal}Form.tsx`] : [],
+      files: adapter ? adapter.formFiles(target) : [],
       checks: [ids.fieldCheck],
       ...cited
     }))
@@ -82,7 +84,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
     pieces.push(task(ids.submit, `${screen.name} submit`, 'integration', 'screen', depend(), {
       screenId: screen.id,
       operationIds: [call.call.operationId],
-      files: useAdapter ? [`src/lib/api/${apiFileName(call.call.path)}`] : [],
+      files: adapter ? [adapter.apiFile(call.call.path)] : [],
       checks: [ids.requestCheck],
       ...cited
     }))
@@ -95,7 +97,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
     pieces.push(task(id, `${screen.name} ${action.name}`, 'integration', 'screen', depend(), {
       screenId: screen.id,
       operationIds: [call.operationId],
-      files: useAdapter ? [`src/lib/api/${apiFileName(call.path)}`] : [],
+      files: adapter ? [adapter.apiFile(call.path)] : [],
       checks: [`${ids.requestCheck}-${index + 2}`],
       ...cited
     }))
@@ -107,7 +109,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
     pieces.push(task(id, `${screen.name} ${query.name}`, 'integration', 'screen', depend(), {
       screenId: screen.id,
       operationIds: [query.operationId],
-      files: useAdapter ? [`src/lib/api/${apiFileName(query.path)}`] : [],
+      files: adapter ? [adapter.apiFile(query.path)] : [],
       checks: [index === 0 ? `${slug}-query` : `${slug}-query-${index + 1}`],
       ...cited
     }))
@@ -116,7 +118,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
   if (screen.frames.some((frame) => frame.role === 'error')) {
     pieces.push(task(ids.error, 'Error frame', 'ui', 'screen', depend(), {
       screenId: screen.id,
-      files: useAdapter ? [`src/components/screens/${pascal}Error.tsx`] : [],
+      files: adapter ? adapter.errorFiles(target) : [],
       checks: [ids.errorCheck],
       ...cited
     }))
@@ -125,7 +127,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
   if (screen.actions.some((action) => action.onSuccess.some((step) => step.startsWith('navigate ')))) {
     pieces.push(task(ids.navigate, 'Success navigation', 'ui', 'screen', depend(), {
       screenId: screen.id,
-      files: useAdapter ? [`src/components/screens/${pascal}Screen.tsx`] : [],
+      files: adapter ? adapter.navigationFiles(target) : [],
       checks: [ids.navigateCheck],
       ...cited
     }))
@@ -135,7 +137,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
     const id = `${slugOf(screen.name)}-section-${region.className}`
     pieces.push(task(id, `${screen.name} ${region.name}`, 'ui', 'screen', depend(), {
       screenId: screen.id,
-      files: useAdapter ? [sectionComponentFile(screen.name, region.className)] : [],
+      files: adapter ? adapter.sectionFiles(target, region.className) : [],
       checks: [id],
       ...cited
     }))
@@ -143,7 +145,7 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
   }
   pieces.push(task(ids.screen, `${screen.name} screen`, 'ui', 'screen', depend(), {
     screenId: screen.id,
-    files: useAdapter ? [screenComponentFile(screen.name), screenStyleFile(screen.name)] : [],
+    files: adapter ? adapter.screenFiles(target) : [],
     checks: [ids.layoutCheck],
     ...cited
   }))
@@ -250,30 +252,6 @@ function task(
     requirementIds: extra.requirementIds ?? [],
     acceptanceCriteria: extra.acceptanceCriteria ?? []
   }
-}
-
-function apiFileName(path: string): string {
-  const parts = path.split('/').filter(Boolean)
-  const name = parts.length >= 3 ? parts[parts.length - 2] : parts[parts.length - 1]
-  return `${slugOf(name ?? 'api')}.ts`
-}
-
-export function pascalName(value: string): string {
-  const parts = value.split(/[^A-Za-z0-9]+/).filter(Boolean)
-  const name = parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join('')
-  return name || 'Screen'
-}
-
-export function screenComponentFile(name: string): string {
-  return `src/components/screens/${pascalName(name)}Screen.tsx`
-}
-
-export function sectionComponentFile(screenName: string, className: string): string {
-  return `src/components/screens/${pascalName(screenName)}${pascalName(className)}.tsx`
-}
-
-export function screenStyleFile(name: string): string {
-  return `src/components/screens/${pascalName(name)}Screen.css`
 }
 
 function slugOf(value: string | undefined): string {

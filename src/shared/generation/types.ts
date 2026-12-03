@@ -172,7 +172,7 @@ export interface GenerationConfig {
   framework: string
   language: 'typescript'
   styling: string
-  data: 'fetch'
+  data: 'fetch' | 'httpclient'
   status: 'draft' | 'approved'
   create: ShellCommand
   install: ShellCommand

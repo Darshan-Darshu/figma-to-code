@@ -1,4 +1,5 @@
 import type { CompileInput } from '../annotation/compile.js'
+import { frameworkAdapter } from './adapter.js'
 import { summarizeCodebase, type CodebaseSnapshot } from './codebase.js'
 import { renderPlanDocuments } from './documents.js'
 import { parseArchitecture, parseEnrichment, parseReview } from './enrichment.js'
@@ -96,7 +97,7 @@ export async function runPlanning(request: {
     return finish(0, 'Answer the open questions.', null, false)
   }
   if (request.action === 'start' && session.status === 'approved') return finish(0, 'The plan is approved.', null, false)
-  if (input.project.plan.framework !== 'react') return finish(1, 'Select a framework before approving the plan.', null, false)
+  if (!frameworkAdapter(input.project.plan.framework)) return finish(1, 'Select a framework before approving the plan.', null, false)
   if (session.status !== 'initializing') session = { ...session, status: 'initializing' }
   session = { ...session, sourceFingerprint: sourceFingerprint(input) }
 

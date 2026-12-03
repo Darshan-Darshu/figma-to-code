@@ -21,6 +21,7 @@ import { emptyKnowledge, knowledgeText, readKnowledge } from '../../shared/gener
 import { readSession, sessionText } from '../../shared/generation/session.js'
 import { buildPlanStatus } from '../../shared/generation/panel.js'
 import { allowFolderGeneration, applyPlanResult, approveFolderPlan, beginFolderPlan, bindApprovedFolder, shouldBeginFolderPlan, undoFolderPlan } from '../../shared/generation/folder-plan.js'
+import { frameworkAdapter } from '../../shared/generation/adapter.js'
 import { generationAllowed } from '../../shared/generation/config.js'
 import { artifactFiles, createArtifact, readArtifact, sourceFingerprint, type PlanningArtifact } from '../../shared/generation/artifact.js'
 import { effectiveDesign } from '../../shared/generation/effective-design.js'
@@ -462,7 +463,7 @@ async function withSavedFramework(blueprint: string, input: CompileInput): Promi
   let framework: string | null = null
   try {
     const config = JSON.parse(await readFile(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8')) as { framework?: unknown; specRevision?: unknown }
-    if (config.framework === 'react' && config.specRevision === input.project.revision) framework = 'react'
+    if (typeof config.framework === 'string' && frameworkAdapter(config.framework) && config.specRevision === input.project.revision) framework = config.framework
   } catch {
     framework = null
   }

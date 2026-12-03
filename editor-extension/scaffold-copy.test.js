@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
-const { placeScaffold } = require('./scaffold-copy')
+const { createCommandArgs, placeScaffold } = require('./scaffold-copy')
 
 test('places the React app beside files already in the project', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scaffold-'))
@@ -33,4 +33,29 @@ test('places the React app beside files already in the project', () => {
   placeScaffold(from, fresh, 'screen-app')
   assert.equal(JSON.parse(fs.readFileSync(path.join(fresh, 'package.json'), 'utf8')).name, 'screen-app')
   assert.equal(fs.readFileSync(path.join(fresh, 'index.html'), 'utf8'), '<div id="root"></div>\n')
+})
+
+test('lifts an Angular project created in one child directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scaffold-'))
+  const from = path.join(root, 'from')
+  const to = path.join(root, 'to')
+  fs.mkdirSync(path.join(from, 'temp', 'src'), { recursive: true })
+  fs.mkdirSync(to)
+  fs.writeFileSync(path.join(from, 'temp', 'package.json'), JSON.stringify({ name: 'temp' }))
+  fs.writeFileSync(path.join(from, 'temp', 'angular.json'), '{}\n')
+  fs.writeFileSync(path.join(from, 'temp', 'src', 'main.ts'), 'angular\n')
+  placeScaffold(from, to, 'screen-app')
+  assert.equal(JSON.parse(fs.readFileSync(path.join(to, 'package.json'), 'utf8')).name, 'screen-app')
+  assert.equal(fs.readFileSync(path.join(to, 'angular.json'), 'utf8'), '{}\n')
+  assert.equal(fs.readFileSync(path.join(to, 'src', 'main.ts'), 'utf8'), 'angular\n')
+  assert.equal(fs.existsSync(path.join(to, 'temp')), false)
+})
+
+test('adds the Vite prompt flag only to Vite create commands', () => {
+  const vite = ['create', 'vite@latest', '.', '--', '--template', 'vue-ts']
+  assert.deepEqual(createCommandArgs('npm', vite), [...vite, '--no-interactive'])
+  const next = ['create-next-app@latest', '.', '--typescript', '--tailwind', '--no-src-dir', '--yes']
+  assert.deepEqual(createCommandArgs('npx', next), next)
+  const angular = ['-y', '@angular/cli@latest', 'new', 'temp', '--defaults']
+  assert.deepEqual(createCommandArgs('npx', angular), angular)
 })

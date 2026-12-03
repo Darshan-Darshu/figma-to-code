@@ -119,6 +119,17 @@ describe('plan drafts', () => {
     assert.match(docs['PROJECT_SPEC.md'], /Open questions/)
   })
 
+  it('keeps the selected stack and drops a different one', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'next'
+    const model = compilePlanModel(input)
+    const kept = keepGroundedSentences([
+      { text: 'Use Next.js and app/login/page.tsx.', sources: ['node:2:2'], section: 'decisions' },
+      { text: 'Use Vue for the app.', sources: ['node:2:2'], section: 'decisions' }
+    ], input, model)
+    assert.deepEqual(kept.map((sentence) => sentence.text), ['Use Next.js and app/login/page.tsx.'])
+  })
+
   it('writes the Figma nodes, annotations, and API into the context files', () => {
     const input = loginGenerationInput()
     const files = contextDocuments(input)

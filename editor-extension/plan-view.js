@@ -11,7 +11,6 @@ function renderPlan(state) {
         <span class="grow"></span>
         ${frameworkControl(status, state.hasFolder)}
       </div>
-      <p class="quiet-line">Vue, Angular, and Next.js are not available yet.</p>
       ${inventory(state)}
       ${status?.stale ? '<p class="warn">Annotations changed. Replan keeps accepted decisions that still apply.</p>' : ''}
     </header>
@@ -39,12 +38,21 @@ function viewMode(state) {
   return 'briefing'
 }
 
+const FRAMEWORKS = [
+  ['react', 'React'],
+  ['next', 'Next.js'],
+  ['vue', 'Vue'],
+  ['angular', 'Angular']
+]
+
 function frameworkControl(status, hasFolder) {
-  const selected = status?.framework === 'react'
+  const current = status?.framework || ''
+  const known = FRAMEWORKS.some(([value]) => value === current)
+  const options = FRAMEWORKS.map(([value, label]) => `<option value="${value}" ${current === value ? 'selected' : ''}>${label}</option>`).join('')
   return `<label class="framework">Framework
     <select id="framework" ${hasFolder && status ? '' : 'disabled'}>
-      <option value="" ${selected ? '' : 'selected'}>Choose React</option>
-      <option value="react" ${selected ? 'selected' : ''}>React</option>
+      <option value="" ${known ? '' : 'selected'}>Choose a framework</option>
+      ${options}
     </select>
   </label>`
 }
@@ -216,7 +224,7 @@ function footer(state, mode) {
     const disabled = !retry && status.sessionStatus !== 'awaiting_approval'
     return `<button type="button" class="quiet" id="undo">Undo plan</button>${primary(label, action, disabled)}`
   }
-  const disabled = status.framework !== 'react'
+  const disabled = !FRAMEWORKS.some(([value]) => value === status.framework)
   return `<button type="button" class="quiet" id="constraint-toggle">Add a constraint</button>${primary('Plan', 'plan', disabled)}`
 }
 

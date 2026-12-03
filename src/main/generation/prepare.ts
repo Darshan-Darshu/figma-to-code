@@ -155,7 +155,7 @@ async function readAppSources(dir: string): Promise<SourceFile[]> {
 }
 
 async function openEditor(
-  input: { projectRoot: string; extensionPath: string; cacheDir?: string; env?: NodeJS.ProcessEnv; exists?: (file: string) => boolean; spawnProcess?: Parameters<typeof launchEditor>[0]['spawnProcess'] },
+  input: { root: string; projectRoot: string; extensionPath: string; cacheDir?: string; env?: NodeJS.ProcessEnv; exists?: (file: string) => boolean; spawnProcess?: Parameters<typeof launchEditor>[0]['spawnProcess'] },
   dirs: { blueprintDir: string; targetDir: string },
   compileInput: CompileInput
 ): Promise<GenerationResponse> {
@@ -171,7 +171,7 @@ async function openEditor(
   await writeBlueprint(dirs.blueprintDir, written.files)
   if (session && !unchanged) await writeBlueprint(dirs.blueprintDir, { 'planning/session.json': `${JSON.stringify({ ...session, status: 'stale', stale: true, approval: 'pending' })}\n` })
   await copyFrames(dirs.blueprintDir, input.cacheDir, compileProjectSpec(compileInput), compileInput.design ?? null)
-  const projectDir = await readProjectFolder(path.dirname(path.dirname(dirs.blueprintDir)), compileInput.project.fileKey)
+  const projectDir = await readProjectFolder(input.root, compileInput.project.fileKey)
   if (!projectDir) return { ok: false, message: 'Select a project folder before opening the editor.' }
   const exists = input.exists ?? existsSync
   const editor = resolveEditor(input.projectRoot, input.env, exists)
