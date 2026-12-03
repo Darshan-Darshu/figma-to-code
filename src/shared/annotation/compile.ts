@@ -6,12 +6,24 @@ import { annotationsForScreen } from './entries.js'
 import { componentBinding } from './components.js'
 import type { AnnotationProject, GenerationIr, IrNode } from './types.js'
 
+export interface AnnotationPlanIdentity {
+  label: string
+  versionId: string
+  versionNumber: number
+  versionName: string
+  screenNames: string[]
+}
+
 export interface CompileInput {
   project: AnnotationProject
   design?: DesignFile | null
   edits?: EditDocument | null
   knownIds?: ReadonlySet<string>
   selectedRootIds?: string[]
+  annotationVersionId?: string
+  screenSources?: { path: string; text: string | null }[]
+  screenSourceHash?: string
+  planIdentity?: AnnotationPlanIdentity
 }
 
 export function compileGenerationIr(input: CompileInput): GenerationIr {

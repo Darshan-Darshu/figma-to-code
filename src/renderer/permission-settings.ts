@@ -8,7 +8,7 @@ export function renderPermissionSettings(host: { project(): AnnotationProject; u
   block.className = 'anno-section'
   block.dataset.permissionSettings = 'true'
   const heading = document.createElement('h3')
-  heading.textContent = 'Settings'
+  heading.textContent = 'Access'
   const content = document.createElement('div')
   const render = (): void => {
     content.replaceChildren()

@@ -13,7 +13,9 @@ import { prepareGeneration, readGenerationState } from './generation/prepare.js'
 import { readProjectFolder, saveProjectFolder } from './generation/project-folder.js'
 import { FigmaApiError, RATE_LIMIT_MESSAGE } from './figma/client.js'
 import { readEditsFile, readSpecFile, writeEditsFile } from './figma/edits.js'
-import { saveAnnotationProject } from './figma/spec-store.js'
+import { replaceAnnotationProject, saveAnnotationProject } from './figma/spec-store.js'
+import { deleteAnnotationVersion, listAnnotationVersions, readAnnotationVersion, renameAnnotationVersion, saveAnnotationVersion, updateAnnotationVersion } from './figma/version-store.js'
+import { legacyPlanExists, listStoredPlans } from './generation/plan-store.js'
 import { cacheDirectory, exportNodeAssets, renderCachedPngs } from './figma/import-file.js'
 import { ImportJobManager } from './figma/import-jobs.js'
 import { listRecents, readStoredDesign, saveDesignFile } from './figma/recents.js'
@@ -179,6 +181,54 @@ export function registerFigmaIpc(userData: string): void {
     }
   })
 
+  ipcMain.handle('figma:replace-spec', async (_event, value: unknown): Promise<SpecSaveResult> => {
+    try {
+      return await replaceAnnotationProject(cacheDir, value)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Annotations could not be saved.'
+      return { ok: false, message }
+    }
+  })
+
+  ipcMain.handle('figma:list-versions', async (_event, fileKey: unknown) => {
+    if (typeof fileKey !== 'string' || !fileKey) return []
+    return listAnnotationVersions(cacheDir, fileKey)
+  })
+
+  ipcMain.handle('figma:save-version', async (_event, value: unknown, parentIds: unknown) => {
+    const parents = Array.isArray(parentIds) && parentIds.every((id) => typeof id === 'string') ? parentIds : []
+    return saveAnnotationVersion(cacheDir, value, parents)
+  })
+
+  ipcMain.handle('figma:update-version', async (_event, fileKey: unknown, versionId: unknown, value: unknown) => {
+    if (typeof fileKey !== 'string' || typeof versionId !== 'string') return { ok: false, message: 'Choose a saved annotation version.' }
+    return updateAnnotationVersion(cacheDir, fileKey, versionId, value)
+  })
+
+  ipcMain.handle('figma:read-version', async (_event, fileKey: unknown, versionId: unknown) => {
+    if (typeof fileKey !== 'string' || typeof versionId !== 'string') return { ok: false, message: 'Choose a saved annotation version.' }
+    return readAnnotationVersion(cacheDir, fileKey, versionId)
+  })
+
+  ipcMain.handle('figma:delete-version', async (_event, fileKey: unknown, versionId: unknown) => {
+    if (typeof fileKey !== 'string' || typeof versionId !== 'string') return { ok: false, message: 'This annotation version is already gone.' }
+    return deleteAnnotationVersion(cacheDir, fileKey, versionId)
+  })
+
+  ipcMain.handle('figma:rename-version', async (_event, fileKey: unknown, versionId: unknown, name: unknown) => {
+    if (typeof fileKey !== 'string' || typeof versionId !== 'string' || typeof name !== 'string') return { ok: false, message: 'Choose a saved annotation version.' }
+    return renameAnnotationVersion(cacheDir, fileKey, versionId, name)
+  })
+
+  ipcMain.handle('generation:list-plans', async (_event, fileKey: unknown) => {
+    if (typeof fileKey !== 'string' || !fileKey) return []
+    const root = path.join(userData, 'generation')
+    const stored = await listStoredPlans(root, fileKey)
+    const plans = stored.map((plan) => ({ id: plan.id, label: plan.label, detail: `${plan.screenNames.join(', ') || 'No screens'} · ${plan.versionName}` }))
+    if (legacyPlanExists(root, fileKey)) plans.unshift({ id: 'legacy', label: 'Earlier plan', detail: 'Saved before annotation versions' })
+    return plans
+  })
+
   ipcMain.handle('figma:render-nodes', async (event, input: unknown): Promise<RenderNodesResult> => {
     if (!isRenderNodesInput(input)) return { ok: false, message: 'These layers could not be rendered.' }
     const nodeIds = [...new Set(input.nodeIds)]
@@ -341,6 +391,8 @@ function isGenerationRequest(value: unknown): value is GenerationRequest {
   if (value.action !== 'write' && value.action !== 'approve' && value.action !== 'open') return false
   if (!Array.isArray(value.knownIds) || !value.knownIds.every((id) => typeof id === 'string')) return false
   if (value.selectedRootIds !== undefined && (!Array.isArray(value.selectedRootIds) || !value.selectedRootIds.every((id) => typeof id === 'string' && id.length > 0))) return false
+  if (value.annotationVersionId !== undefined && typeof value.annotationVersionId !== 'string') return false
+  if (value.planId !== undefined && typeof value.planId !== 'string') return false
   return 'project' in value && 'design' in value && 'edits' in value
 }
 

@@ -7,6 +7,7 @@ import { declarationsFromContracts, declarationsFromTokens } from './token-css.j
 import { reactConfig } from './config.js'
 import { compileProjectSpec } from './spec.js'
 import { scopedInput } from './scope.js'
+import { applyScreenDelta, compareScreenSources } from './screen-delta.js'
 import { compileTaskGraph } from './task-graph.js'
 import type { ApiContract, CompileInput, DesignMapping, DesignMappingNode, DesignToken, GenerationConfig, PlanModel, PlanUnknown, ProjectSpec, Requirement, RequirementSource, SpecCall, SpecField, SpecScreen } from './types.js'
 
@@ -30,13 +31,15 @@ export function compilePlanModel(input: CompileInput, status: GenerationConfig['
     ...tokenRequirements(declarations, tokens),
     ...componentRequirements(components.components)
   ], plan.extraCriteria).sort((left, right) => left.id.localeCompare(right.id))
-  const graph = compileTaskGraph(spec, {
+  const compiledGraph = compileTaskGraph(spec, {
     framework: plan.framework,
     requirements,
     tokens,
     components: components.components,
     links: plan.links
   })
+  const delta = input.screenSources ? applyScreenDelta(compiledGraph, spec.screens, compareScreenSources(spec.screens, input.screenSources)) : null
+  const graph = delta?.graph ?? compiledGraph
   return {
     spec,
     mapping,
@@ -55,7 +58,9 @@ export function compilePlanModel(input: CompileInput, status: GenerationConfig['
     tokens,
     rules: referencedRules(input, spec),
     graph,
-    config: adapterFor(plan.framework) ? reactConfig(spec.revision, status) : null
+    config: adapterFor(plan.framework) ? reactConfig(spec.revision, status) : null,
+    planIdentity: input.planIdentity,
+    planDelta: delta ? { omitted: delta.omitted, planned: delta.planned } : undefined
   }
 }
 

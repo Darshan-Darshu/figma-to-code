@@ -85,10 +85,24 @@ function doc(title: string, body: string): string {
   return `# ${title}\n\n${body.trim()}\n`
 }
 
+function identityText(model: PlanModel): string {
+  const identity = model.planIdentity
+  if (!identity) return ''
+  const lines = [
+    identity.label,
+    `Annotation version: ${identity.versionNumber} ${identity.versionName} (${identity.versionId})`,
+    `Screens: ${identity.screenNames.join(', ') || 'none'}`
+  ]
+  if (model.planDelta?.planned.length) lines.push('Planned:', ...model.planDelta.planned.map((line) => `- ${line}`))
+  if (model.planDelta?.omitted.length) lines.push('Already implemented:', ...model.planDelta.omitted.map((line) => `- ${line}`))
+  return lines.join('\n')
+}
+
 function overviewText(model: PlanModel): string {
   const file = model.mapping.fileKey || 'unknown file'
+  const identity = identityText(model)
   const summary = model.enrichment?.summary.map((item) => item.text) ?? []
-  const lines = [...summary, `File: ${file}`, `Ready screens: ${model.spec.screens.length}`, `Open questions: ${openUnknowns(model).length}`]
+  const lines = [...(identity ? [identity] : []), ...summary, `File: ${file}`, `Ready screens: ${model.spec.screens.length}`, `Open questions: ${openUnknowns(model).length}`]
   if (model.codebaseSummary) lines.push(model.codebaseSummary)
   return lines.join('\n')
 }
@@ -277,6 +291,8 @@ function nonFunctionalText(model: PlanModel): string {
 
 function implementationPlan(model: PlanModel): string {
   const lines = ['# Implementation plan', '']
+  const identity = identityText(model)
+  if (identity) lines.push(identity, '')
   model.graph.tasks.forEach((task, index) => {
     const files = task.files.length > 0 ? ` (${task.files.join(', ')})` : ''
     lines.push(`${index + 1}. ${task.id} — ${task.title}${files}`)

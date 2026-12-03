@@ -10,6 +10,7 @@ import { readSnapshot } from '../../shared/generation/snapshot.ts'
 import { editorMissingMessage, launchEditor, resolveEditor } from './launch.ts'
 import { prepareGeneration } from './prepare.ts'
 import { saveProjectFolder } from './project-folder.ts'
+import { saveAnnotationVersion } from '../figma/version-store.ts'
 
 describe('prepareGeneration', () => {
   it('requires Figma and persists explicit Figma-only selection', async () => {
@@ -144,6 +145,30 @@ describe('prepareGeneration', () => {
     if (!second.ok) return
     const snapshot = JSON.parse(await readFile(path.join(second.blueprintDir, 'source', 'compile-input.json'), 'utf8')) as { project: { plan: { framework: string | null } } }
     assert.equal(snapshot.project.plan.framework, 'react')
+  })
+
+  it('keeps Plan A after Plan B is published for another annotation version', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-plans-'))
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'generation-plan-versions-'))
+    const input = loginGenerationInput()
+    const first = await saveAnnotationVersion(cacheDir, input.project)
+    const second = await saveAnnotationVersion(cacheDir, input.project)
+    assert.equal(first.ok && second.ok, true)
+    if (!first.ok || !second.ok) return
+    const base = { project: input.project, design: input.design, edits: null, knownIds: [...input.knownIds!], selectedRootIds: ['2:1'] }
+    const planA = await prepareGeneration({ root, projectRoot: root, extensionPath: root, cacheDir, request: { action: 'write', ...base, annotationVersionId: first.entry.id } })
+    const planB = await prepareGeneration({ root, projectRoot: root, extensionPath: root, cacheDir, request: { action: 'write', ...base, annotationVersionId: second.entry.id } })
+    assert.equal(planA.ok && planB.ok, true)
+    if (!planA.ok || !planB.ok) return
+    assert.notEqual(planA.blueprintDir, planB.blueprintDir)
+    assert.equal(planA.targetDir, planB.targetDir)
+    const firstPlan = await readFile(path.join(planA.blueprintDir, 'planning', 'implementation-plan.md'), 'utf8')
+    const secondPlan = await readFile(path.join(planB.blueprintDir, 'planning', 'implementation-plan.md'), 'utf8')
+    assert.match(firstPlan, /Plan A/)
+    assert.match(firstPlan, /Version 1/)
+    assert.match(secondPlan, /Plan B/)
+    assert.match(secondPlan, /Version 2/)
+    assert.match(await readFile(path.join(planA.blueprintDir, 'planning', 'implementation-plan.md'), 'utf8'), /Plan A/)
   })
 })
 

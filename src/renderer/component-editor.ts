@@ -13,7 +13,7 @@ export function renderComponentEditor(host: { project(): AnnotationProject; file
     block.replaceChildren()
     const project = host.project()
     const node = host.nodeId ? host.file()?.nodes[host.nodeId] : undefined
-    const heading = document.createElement('h3'); heading.textContent = 'Components'; block.append(heading)
+    const heading = document.createElement('h3'); heading.textContent = 'Parts'; block.append(heading)
     if (node) {
       const identity = document.createElement('p')
       identity.textContent = `${node.name} | ${node.inspect?.component?.key ?? 'Unpublished or unavailable identity'}`
@@ -22,7 +22,7 @@ export function renderComponentEditor(host: { project(): AnnotationProject; file
       const owner = binding?.screenId ?? ownerScreen(project, host.file(), node.id)
       block.append(pick('Instance contract', project.components.map((item) => [item.id, item.name]), binding?.componentId ?? '', (componentId) => {
         if (!owner) { status('Assign the selected node to a screen first.'); return }
-        if (!componentId) { status('Choose a contract or clear the component binding from Layer.'); return }
+        if (!componentId) { status('Choose a contract or clear the component binding from Annotate.'); return }
         const next: NodeBinding = binding ? { ...binding, role: 'component', componentId, componentProps: {}, componentSlots: {} } : { id: createId('binding'), nodeId: node.id, screenId: owner, role: 'component', componentId, selectedRuleIds: [], ruleOverrides: [] }
         host.update(upsertBinding(host.project(), next)); render()
       }))

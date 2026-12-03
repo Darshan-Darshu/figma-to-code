@@ -42,6 +42,7 @@ import { renderStyleLibrary } from './dev-context.js'
 import { renderAnnotationEntries, type AnnotationDraft } from './annotation-editor.js'
 import { screenCandidates } from '../shared/screen-discovery.js'
 import { annotationHistory, recordAnnotationChange, redoAnnotationChange, undoAnnotationChange } from '../shared/annotation/history.js'
+import { annotationMergeConflicts, applyAnnotationMerge, type AnnotationVersionEntry, type MergeConflict, type MergePick } from '../shared/annotation/versions.js'
 import { renderScreenActions } from './screen-actions.js'
 import { importPortableAnnotations, portableAnnotations, stableAnnotationJson } from '../shared/annotation/portable.js'
 import { compileProjectSpec } from '../shared/generation/spec.js'
@@ -86,7 +87,7 @@ export interface AnnotationHost {
   onSelectNode?(id: string): void
   highlightNode?(id: string): void
   openAgentAnnotation(): void
-  prepareGeneration?(action: 'write' | 'approve' | 'open', selectedRootIds: string[]): Promise<void>
+  prepareGeneration?(action: 'write' | 'approve' | 'open', selectedRootIds: string[], options?: { annotationVersionId?: string; planId?: string }): Promise<void>
 }
 
 export interface Annotations {
@@ -132,6 +133,16 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   let saveError: string | null = null
   let agentBusy = false
   let importPreview: AnnotationProject | null = null
+  let versions: AnnotationVersionEntry[] = []
+  let selectedVersionId = ''
+  let storedPlans: { id: string; label: string; detail: string }[] = []
+  let mergeLeftId = ''
+  let mergeRightId = ''
+  let mergeLeft: AnnotationProject | null = null
+  let mergeRight: AnnotationProject | null = null
+  let mergeConflicts: MergeConflict[] = []
+  let mergePicks: Record<string, MergePick> = {}
+  let mergeReady = false
   const openApiInput = fileInput('openapi-file')
   const postmanInput = fileInput('postman-file')
   const documentInput = fileInput('document-file')
@@ -258,7 +269,13 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     projectEpoch += 1
     saveError = null
     importPreview = null
-    if (spec.fileKey !== next.fileKey) annotationDrafts.clear()
+    if (spec.fileKey !== next.fileKey) {
+      annotationDrafts.clear()
+      versions = []
+      selectedVersionId = ''
+      storedPlans = []
+      clearMerge()
+    }
     spec = next.schemaVersion === ANNOTATION_SCHEMA_VERSION ? next : emptyProject(next.fileKey)
     history = recordAnnotationChange(history, spec)
     if (operationId && !spec.operations.some((operation) => operation.id === operationId)) operationId = null
@@ -331,7 +348,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (!file) return
     const candidates = screenCandidates(file)
     if (!candidates.length) { host.setStatus('Import a Figma screen before opening the editor.'); return }
-    const selectedRootIds = await new Promise<string[] | null>((resolve) => {
+    const versionChoices = await window.api.listAnnotationVersions(spec.fileKey)
+    const selectedRootIds = await new Promise<{ ids: string[]; versionId: string } | null>((resolve) => {
       const dialog = document.createElement('dialog')
       dialog.className = 'modal-dialog generation-scope'
       const heading = document.createElement('h2')
@@ -350,6 +368,18 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
         list.append(row)
         return check
       })
+      const versionSelect = document.createElement('select')
+      versionSelect.ariaLabel = 'Annotation version'
+      const working = document.createElement('option')
+      working.value = ''
+      working.textContent = 'Working copy'
+      versionSelect.append(working)
+      for (const version of versionChoices) {
+        const option = document.createElement('option')
+        option.value = version.id
+        option.textContent = `${version.name} · screens from that snapshot`
+        versionSelect.append(option)
+      }
       const tools = document.createElement('div')
       tools.className = 'modal-actions'
       const cancel = document.createElement('button')
@@ -358,12 +388,12 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       confirm.type = 'button'; confirm.textContent = 'Continue'
       const update = () => { confirm.disabled = !choices.some((choice) => choice.checked) }
       list.addEventListener('change', update)
-      const close = (ids: string[] | null) => { dialog.close(); dialog.remove(); resolve(ids) }
+      const close = (value: { ids: string[]; versionId: string } | null) => { dialog.close(); dialog.remove(); resolve(value) }
       cancel.addEventListener('click', () => close(null))
-      confirm.addEventListener('click', () => close(choices.filter((choice) => choice.checked).map((choice) => choice.value)))
+      confirm.addEventListener('click', () => close({ ids: choices.filter((choice) => choice.checked).map((choice) => choice.value), versionId: versionSelect.value }))
       dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(null) })
       tools.append(cancel, confirm)
-      dialog.append(heading, list, tools)
+      dialog.append(heading, versionSelect, list, tools)
       document.body.append(dialog)
       update(); dialog.showModal()
     })
@@ -373,7 +403,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       const picked = await chooseProjectFolder()
       if (!picked) return
     }
-    await host.prepareGeneration?.('open', selectedRootIds)
+    await host.prepareGeneration?.('open', selectedRootIds.ids, selectedRootIds.versionId ? { annotationVersionId: selectedRootIds.versionId } : undefined)
   }
 
   function paint(): void {
@@ -656,9 +686,18 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   }
 
   function panelTabs(): HTMLElement {
+    const bar = document.createElement('div')
+    bar.className = 'anno-tabbar'
     const row = document.createElement('div')
     row.className = 'anno-tabs'
-    const labels: Record<Panel, string> = { binding: 'Layer', pages: 'Screens', components: 'Components', handoff: 'Handoff', settings: 'Settings' }
+    const labels: Record<Panel, string> = { binding: 'Annotate', pages: 'Screens', components: 'Parts', handoff: 'Review', settings: 'Access' }
+    const hints: Record<Panel, string> = {
+      binding: 'Annotate the selected layer',
+      pages: 'Screen names, routes, and APIs',
+      components: 'Reusable parts',
+      handoff: 'Versions, checks, and export',
+      settings: 'Who can see or use a layer'
+    }
     for (const item of ['binding', 'pages', 'components', 'handoff', 'settings'] as const) {
       const tab = document.createElement('button')
       tab.type = 'button'
@@ -666,24 +705,31 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       tab.classList.toggle('is-selected', panel === item)
       tab.dataset.panel = item
       tab.textContent = labels[item]
+      tab.title = hints[item]
       row.append(tab)
     }
-    for (const [action, symbol, label, available] of [
-      ['undo-annotation', '↶', 'Undo annotation change', history.past.length > 0],
-      ['redo-annotation', '↷', 'Redo annotation change', history.future.length > 0]
+    const historyRow = document.createElement('div')
+    historyRow.className = 'anno-history-row'
+    for (const [action, direction, label, available] of [
+      ['undo-annotation', 'undo', 'Undo', history.past.length > 0],
+      ['redo-annotation', 'redo', 'Redo', history.future.length > 0]
     ] as const) {
-      const control = button(action, symbol)
-      control.className = 'anno-tab anno-history'
+      const control = document.createElement('button')
+      control.type = 'button'
+      control.className = 'anno-history'
+      control.dataset.action = action
       control.title = label
       control.setAttribute('aria-label', label)
       control.disabled = !available
-      row.append(control)
+      control.append(historyIcon(direction))
+      historyRow.append(control)
     }
     const retry = button('retry-annotation-save', 'Retry save')
-    retry.className = 'anno-tab anno-retry'
+    retry.className = 'anno-retry'
     retry.hidden = !saveError
-    row.append(retry)
-    return row
+    historyRow.append(retry)
+    bar.append(row, historyRow)
+    return bar
   }
 
   function pagesPanel(): HTMLElement {
@@ -709,8 +755,122 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     return block
   }
 
+  function versionsPanel(): HTMLElement {
+    const block = section('Annotation versions')
+    const selected = versions.find((version) => version.id === selectedVersionId)
+    block.append(note(selected ? `Saving writes the current layer into ${selected.name}. Add a new version when you want an empty layer.` : 'Save stores this layer as a version. Add a new version to start another one.'))
+    const actions = document.createElement('div')
+    actions.className = 'annotation-entry-tools'
+    actions.append(button('save-annotation-version', selected ? `Save ${selected.name}` : 'Save version'), button('add-annotation-version', 'Add new version'))
+    block.append(actions)
+    if (versions.length === 0) block.append(note('No saved versions yet.'))
+    for (const version of versions) {
+      const row = document.createElement('div')
+      row.className = 'annotation-entry'
+      row.classList.toggle('is-selected', version.id === selectedVersionId)
+      row.append(note(version.id === selectedVersionId ? `Version ${version.number} · selected` : `Version ${version.number}`))
+      const name = textInput(`version-${version.id}`, version.name)
+      name.dataset.versionName = version.id
+      const open = button('open-annotation-version', 'Open')
+      open.dataset.versionId = version.id
+      const rename = button('rename-annotation-version', 'Rename')
+      rename.dataset.versionId = version.id
+      const remove = button('delete-annotation-version', 'Delete', 'danger-button')
+      remove.dataset.versionId = version.id
+      row.append(name, open, rename, remove)
+      block.append(row)
+    }
+    if (versions.length >= 2) {
+      const labels = Object.fromEntries(versions.map((version) => [version.id, version.name]))
+      block.append(field('First version', select('merge-left', versions.map((version) => version.id), mergeLeftId || versions[0]!.id, false, labels)))
+      block.append(field('Second version', select('merge-right', versions.map((version) => version.id), mergeRightId || versions[1]!.id, false, labels)))
+      block.append(button('compare-annotation-versions', 'Compare versions'))
+    }
+    for (const conflict of mergeConflicts) {
+      const row = document.createElement('div')
+      row.className = 'annotation-entry'
+      row.append(note(conflictText(conflict)))
+      const keepLeft = button('pick-merge', 'Keep first')
+      keepLeft.dataset.conflictKey = conflict.key
+      keepLeft.dataset.side = 'left'
+      const keepRight = button('pick-merge', 'Keep second')
+      keepRight.dataset.conflictKey = conflict.key
+      keepRight.dataset.side = 'right'
+      if (mergePicks[conflict.key] === 'left') keepLeft.classList.add('is-selected')
+      if (mergePicks[conflict.key] === 'right') keepRight.classList.add('is-selected')
+      row.append(keepLeft, keepRight)
+      block.append(row)
+    }
+    if (mergeReady) block.append(button('save-annotation-merge', 'Save merged version'))
+    if (storedPlans.length > 0) {
+      block.append(note('Stored plans. Open one to generate only that plan.'))
+      for (const plan of storedPlans) {
+        const open = button('open-stored-plan', `${plan.label}: ${plan.detail}`)
+        open.dataset.planId = plan.id
+        block.append(open)
+      }
+    }
+    return block
+  }
+
+  function conflictText(conflict: MergeConflict): string {
+    if (conflict.kind === 'annotations') return `Layer ${conflict.nodeId}, ${conflict.category}`
+    if (conflict.kind === 'plan') return 'Annotation plan record'
+    if (conflict.kind === 'roleSource') return 'Role source'
+    return `${conflict.collection} ${conflict.id}`
+  }
+
+  function confirmVersionDelete(name: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      const dialog = document.createElement('dialog')
+      dialog.className = 'modal-dialog'
+      const heading = document.createElement('h2')
+      heading.textContent = `Delete ${name}?`
+      const copy = note('The saved snapshot is removed. The working annotations stay as they are.')
+      const tools = document.createElement('div')
+      tools.className = 'modal-actions'
+      const cancel = document.createElement('button')
+      cancel.type = 'button'
+      cancel.textContent = 'Cancel'
+      const confirm = document.createElement('button')
+      confirm.type = 'button'
+      confirm.textContent = 'Delete'
+      const close = (value: boolean) => { dialog.close(); dialog.remove(); resolve(value) }
+      cancel.addEventListener('click', () => close(false))
+      confirm.addEventListener('click', () => close(true))
+      dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(false) })
+      tools.append(cancel, confirm)
+      dialog.append(heading, copy, tools)
+      document.body.append(dialog)
+      dialog.showModal()
+    })
+  }
+
+  function clearMerge(): void {
+    mergeLeft = null
+    mergeRight = null
+    mergeLeftId = ''
+    mergeRightId = ''
+    mergeConflicts = []
+    mergePicks = {}
+    mergeReady = false
+  }
+
+  async function refreshVersions(): Promise<void> {
+    const fileKey = spec.fileKey
+    if (!fileKey) return
+    const [nextVersions, nextPlans] = await Promise.all([
+      window.api.listAnnotationVersions(fileKey),
+      window.api.listGenerationPlans(fileKey)
+    ])
+    if (spec.fileKey !== fileKey) return
+    versions = nextVersions
+    storedPlans = nextPlans
+    if (panel === 'handoff') paint()
+  }
+
   function handoffPanel(): HTMLElement {
-    const block = section('Handoff')
+    const block = section('Review')
     const file = host.file()
     const parents = file ? new Map(Object.values(file.nodes).map((node) => [node.id, node.parentId])) : undefined
     const diagnostics = projectDiagnostics(spec, host.knownIds(), parents, file?.nodes)
@@ -737,6 +897,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       block.append(row)
     }
     if (diagnostics.length === 0) block.append(note('No annotation diagnostics.'))
+    block.append(versionsPanel())
     block.append(button('export-annotations', 'Export annotations'))
     block.append(button('import-annotations', 'Import annotations'))
     block.append(button('export-handoff', 'Export handoff'))
@@ -772,7 +933,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       const file = host.file()
       const parents = file ? new Map(Object.values(file.nodes).map((node) => [node.id, node.parentId])) : undefined
       const diagnostics = projectDiagnostics(spec, host.knownIds(), parents, file?.nodes)
-      if (kind === 'handoff' && (spec.screens.length === 0 || diagnostics.some((diagnostic) => diagnostic.severity === 'error'))) throw new Error('Handoff is blocked by annotation diagnostics. Export diagnostics for the issue report.')
+      if (kind === 'handoff' && (spec.screens.length === 0 || diagnostics.some((diagnostic) => diagnostic.severity === 'error'))) throw new Error('Review is blocked by annotation diagnostics. Export diagnostics for the issue report.')
       const verification = { compilation: diagnostics.some((diagnostic) => diagnostic.severity === 'error') ? 'blocked' : 'ready', runtime: 'unverified', visual: 'unverified', behavior: 'unverified', accessibility: 'unverified' }
       const value = kind === 'annotations' ? portableAnnotations(spec) : {
         kind: `figma-to-code.${kind}`, formatVersion: 1, fileKey: spec.fileKey, projectRevision: spec.revision, designVersion: file?.version ?? null,
@@ -1367,6 +1528,10 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (!(target instanceof HTMLElement) || applying) return
     const action = target.dataset.action
     const panelName = target.dataset.panel
+    if (action === 'save-annotation-version' || action === 'add-annotation-version' || action === 'open-annotation-version' || action === 'rename-annotation-version' || action === 'delete-annotation-version' || action === 'compare-annotation-versions' || action === 'pick-merge' || action === 'save-annotation-merge' || action === 'open-stored-plan') {
+      void versionAction(action, target)
+      return
+    }
     if (action === 'export-annotations' || action === 'export-handoff' || action === 'export-diagnostics') { downloadAnnotations(action === 'export-annotations' ? 'annotations' : action === 'export-handoff' ? 'handoff' : 'diagnostics'); return }
     if (action === 'import-annotations') { annotationInput.click(); return }
     if (action === 'handoff-node' && target.dataset.nodeId) { host.onSelectNode?.(target.dataset.nodeId); return }
@@ -1399,6 +1564,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (panelName === 'binding' || panelName === 'pages' || panelName === 'components' || panelName === 'handoff' || panelName === 'settings') {
       panel = panelName
       paint()
+      if (panel === 'handoff') void refreshVersions()
       return
     }
     if (action === 'add-screen') {
@@ -1753,6 +1919,128 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const screen = spec.screens.find((item) => item.id === screenId)
     if (!screen) return
     spec = updateScreen(spec, { ...screen, actions: screen.actions.filter((action) => action.id !== actionId) })
+  }
+
+  async function versionAction(action: string, target: HTMLElement): Promise<void> {
+    if (!spec.fileKey) return
+    if (action === 'save-annotation-version') {
+      const selected = versions.find((version) => version.id === selectedVersionId)
+      const saved = selected
+        ? await window.api.updateAnnotationVersion(spec.fileKey, selected.id, spec)
+        : await window.api.saveAnnotationVersion(spec)
+      if (!saved.ok) { host.setStatus(saved.message); return }
+      selectedVersionId = saved.entry.id
+      host.setStatus(`Saved ${saved.entry.name}.`)
+      await refreshVersions()
+      return
+    }
+    if (action === 'add-annotation-version') {
+      const fresh = {
+        ...spec,
+        annotations: [],
+        bindings: [],
+        screens: spec.screens.map((screen) => ({ ...screen, frames: [], queries: [], actions: [] }))
+      }
+      const saved = await window.api.saveAnnotationVersion(fresh)
+      if (!saved.ok) { host.setStatus(saved.message); return }
+      const previous = spec
+      const previousSelected = selectedVersionId
+      spec = fresh
+      selectedVersionId = saved.entry.id
+      history = annotationHistory(spec)
+      annotationDrafts.clear()
+      pending.clear()
+      expanded.clear()
+      pickedFrames.clear()
+      framePick = null
+      await persist(elements.behaviorForm, false)
+      if (saveError) {
+        spec = previous
+        selectedVersionId = previousSelected
+        history = annotationHistory(previous)
+        await refreshVersions()
+        return
+      }
+      panel = 'binding'
+      host.setStatus(`${saved.entry.name} is ready. The layer is clear.`)
+      host.onChange()
+      await refreshVersions()
+      paint()
+      return
+    }
+    if (action === 'delete-annotation-version' && target.dataset.versionId) {
+      const version = versions.find((item) => item.id === target.dataset.versionId)
+      const confirmed = await confirmVersionDelete(version?.name ?? 'this version')
+      if (!confirmed) return
+      const removed = await window.api.deleteAnnotationVersion(spec.fileKey, target.dataset.versionId)
+      if (!removed.ok) { host.setStatus(removed.message); return }
+      if (selectedVersionId === target.dataset.versionId) selectedVersionId = ''
+      if (mergeLeftId === target.dataset.versionId || mergeRightId === target.dataset.versionId) clearMerge()
+      host.setStatus(`Deleted ${version?.name ?? 'the version'}.`)
+      await refreshVersions()
+      return
+    }
+    if (action === 'open-annotation-version' && target.dataset.versionId) {
+      const loaded = await window.api.readAnnotationVersion(spec.fileKey, target.dataset.versionId)
+      if (!loaded.ok) { host.setStatus(loaded.message); return }
+      const replaced = await window.api.replaceSpec(loaded.project)
+      if (!replaced.ok) { host.setStatus(replaced.message); return }
+      spec = { ...loaded.project, revision: replaced.revision }
+      selectedVersionId = loaded.entry.id
+      history = annotationHistory(spec)
+      annotationDrafts.clear()
+      host.onChange()
+      host.setStatus(`Opened ${loaded.entry.name}.`)
+      paint()
+      return
+    }
+    if (action === 'rename-annotation-version' && target.dataset.versionId) {
+      const input = elements.behaviorForm.querySelector<HTMLInputElement>(`[data-version-name="${CSS.escape(target.dataset.versionId)}"]`)
+      const renamed = await window.api.renameAnnotationVersion(spec.fileKey, target.dataset.versionId, input?.value ?? '')
+      host.setStatus(renamed.ok ? `Renamed ${renamed.entry.name}.` : renamed.message)
+      if (renamed.ok) await refreshVersions()
+      return
+    }
+    if (action === 'compare-annotation-versions') {
+      const leftId = elements.behaviorForm.querySelector<HTMLSelectElement>('[name="merge-left"]')?.value ?? ''
+      const rightId = elements.behaviorForm.querySelector<HTMLSelectElement>('[name="merge-right"]')?.value ?? ''
+      if (!leftId || !rightId || leftId === rightId) { host.setStatus('Choose two different versions.'); return }
+      const [left, right] = await Promise.all([window.api.readAnnotationVersion(spec.fileKey, leftId), window.api.readAnnotationVersion(spec.fileKey, rightId)])
+      if (!left.ok) { host.setStatus(left.message); return }
+      if (!right.ok) { host.setStatus(right.message); return }
+      const found = annotationMergeConflicts(left.project, right.project)
+      if ('error' in found) { host.setStatus(found.error); return }
+      mergeLeft = left.project
+      mergeRight = right.project
+      mergeLeftId = leftId
+      mergeRightId = rightId
+      mergeConflicts = found
+      mergePicks = {}
+      mergeReady = true
+      host.setStatus(found.length === 0 ? 'No conflicts. Save the merged version when you are ready.' : 'Choose a winner for every conflict, then save the merged version.')
+      paint()
+      return
+    }
+    if (action === 'pick-merge' && target.dataset.conflictKey && (target.dataset.side === 'left' || target.dataset.side === 'right')) {
+      mergePicks[target.dataset.conflictKey] = target.dataset.side
+      paint()
+      return
+    }
+    if (action === 'save-annotation-merge' && mergeLeft && mergeRight) {
+      const leftNumber = versions.find((version) => version.id === mergeLeftId)?.number ?? 0
+      const rightNumber = versions.find((version) => version.id === mergeRightId)?.number ?? 0
+      const merged = applyAnnotationMerge(mergeLeft, mergeRight, mergePicks, rightNumber < leftNumber ? 'right' : 'left')
+      if ('error' in merged) { host.setStatus(merged.error); return }
+      const saved = await window.api.saveAnnotationVersion(merged.project, [mergeLeftId, mergeRightId])
+      if (!saved.ok) { host.setStatus(saved.message); return }
+      clearMerge()
+      host.setStatus(`Saved ${saved.entry.name}. The two versions and the working copy stay as they are.`)
+      await refreshVersions()
+      return
+    }
+    if (action === 'open-stored-plan' && target.dataset.planId) {
+      await host.prepareGeneration?.('open', [], { planId: target.dataset.planId })
+    }
   }
 
   async function importFile(input: HTMLInputElement, kind: 'openapi' | 'postman'): Promise<void> {
@@ -2156,6 +2444,23 @@ function select(name: string, values: string[], selected: string, disabled = fal
     element.append(option)
   }
   return element
+}
+
+function historyIcon(direction: 'undo' | 'redo'): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('aria-hidden', 'true')
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+  path.setAttribute('d', direction === 'undo'
+    ? 'M6.5 3.5 3 7l3.5 3.5M3.2 7H10a3 3 0 0 1 0 6H8'
+    : 'M9.5 3.5 13 7l-3.5 3.5M12.8 7H6a3 3 0 0 0 0 6h2')
+  path.setAttribute('fill', 'none')
+  path.setAttribute('stroke', 'currentColor')
+  path.setAttribute('stroke-width', '1.4')
+  path.setAttribute('stroke-linecap', 'round')
+  path.setAttribute('stroke-linejoin', 'round')
+  svg.append(path)
+  return svg
 }
 
 function button(action: string, text: string, className = ''): HTMLButtonElement {

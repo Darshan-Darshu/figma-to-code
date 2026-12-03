@@ -805,7 +805,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
         if (!pageId || !selectedId) return
         agent.open({ mode: 'selection', pageId, nodeId: selectedId })
       },
-      async prepareGeneration(action, selectedRootIds) {
+      async prepareGeneration(action, selectedRootIds, options) {
         const ids = new Set<string>(file ? Object.keys(file.nodes) : [])
         for (const id of Object.keys(history.present.nodes)) ids.add(id)
         const result = await window.api.prepareGeneration({
@@ -814,7 +814,9 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
           design: file,
           edits: history.present,
           knownIds: [...ids],
-          selectedRootIds
+          selectedRootIds,
+          annotationVersionId: options?.annotationVersionId,
+          planId: options?.planId
         })
         host.setStatus(result.message)
       }

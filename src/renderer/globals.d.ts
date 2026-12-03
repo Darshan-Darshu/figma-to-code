@@ -14,6 +14,14 @@ declare global {
       saveEdits(document: EditDocument): Promise<EditSaveResult>
       loadSpec(fileKey: string): Promise<SpecLoad>
       saveSpec(spec: AppSpec): Promise<SpecSaveResult>
+      replaceSpec(spec: AppSpec): Promise<SpecSaveResult>
+      listAnnotationVersions(fileKey: string): Promise<{ id: string; number: number; name: string; createdAt: string; parentIds: string[] }[]>
+      saveAnnotationVersion(spec: AppSpec, parentIds?: string[]): Promise<{ ok: true; entry: { id: string; number: number; name: string; createdAt: string; parentIds: string[] } } | { ok: false; message: string }>
+      updateAnnotationVersion(fileKey: string, versionId: string, spec: AppSpec): Promise<{ ok: true; entry: { id: string; number: number; name: string } } | { ok: false; message: string }>
+      readAnnotationVersion(fileKey: string, versionId: string): Promise<{ ok: true; entry: { id: string; number: number; name: string }; project: AppSpec } | { ok: false; message: string }>
+      renameAnnotationVersion(fileKey: string, versionId: string, name: string): Promise<{ ok: true; entry: { id: string; name: string } } | { ok: false; message: string }>
+      deleteAnnotationVersion(fileKey: string, versionId: string): Promise<{ ok: true } | { ok: false; message: string }>
+      listGenerationPlans(fileKey: string): Promise<{ id: string; label: string; detail: string }[]>
       exportNode(input: ExportNodeInput): Promise<ExportNodeResult>
       renderNodes(input: RenderNodesInput): Promise<RenderNodesResult>
       parseAnnotationIntent(input: IntentInput): Promise<IntentResult>

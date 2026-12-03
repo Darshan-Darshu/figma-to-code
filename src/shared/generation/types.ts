@@ -1,7 +1,7 @@
-import type { CompileInput } from '../annotation/compile.js'
+import type { AnnotationPlanIdentity, CompileInput } from '../annotation/compile.js'
 import type { ActionStep, AppliedRule, BusinessRule, CatalogOperation, ComponentContract, IrBinding, NodeAnnotation, PermissionGate, PlanAssumption, PlanCriterion, PlanLink, ProjectStore, RenderMode, RoleDefinition, RuleOverride, ScreenQuery, ScreenState } from '../annotation/types.js'
 
-export type { CompileInput, PlanAssumption, PlanCriterion, PlanLink }
+export type { AnnotationPlanIdentity, CompileInput, PlanAssumption, PlanCriterion, PlanLink }
 
 export interface SpecBounds {
   x: number
@@ -212,6 +212,8 @@ export interface GenerationRequest {
   edits: unknown
   knownIds: string[]
   selectedRootIds?: string[]
+  annotationVersionId?: string
+  planId?: string
 }
 
 export type GenerationResponse =
@@ -363,6 +365,8 @@ export interface PlanModel {
   knowledge?: KnowledgeEntry[]
   enrichment?: PlanEnrichment | null
   codebaseSummary?: string | null
+  planIdentity?: AnnotationPlanIdentity
+  planDelta?: { omitted: string[]; planned: string[] }
 }
 
 export type PlanningStatus =

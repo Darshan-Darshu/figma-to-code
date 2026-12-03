@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { loadProject } from '../../shared/annotation/index.js'
 import { keepFramework, planFiles, readSnapshot } from '../../shared/generation/snapshot.js'
@@ -13,6 +13,11 @@ import { editorMissingMessage, launchEditor, resolveEditor } from './launch.js'
 import { readProjectFolder } from './project-folder.js'
 import { scopeError } from '../../shared/generation/scope.js'
 import { artifactFiles, readArtifact, sourceFingerprint } from '../../shared/generation/artifact.js'
+import { planLabel } from '../../shared/generation/plan-library.js'
+import { screenSourceHash, type SourceFile } from '../../shared/generation/screen-delta.js'
+import type { AnnotationPlanIdentity } from '../../shared/annotation/compile.js'
+import { readAnnotationVersion } from '../figma/version-store.js'
+import { listStoredPlans, newPlanId, planBlueprint, publishStoredPlan } from './plan-store.js'
 
 const FILE_KEY = /^[A-Za-z0-9]+$/
 
@@ -34,23 +39,69 @@ export async function prepareGeneration(input: {
 }): Promise<GenerationResponse> {
   const loaded = loadProject(input.request.project, fileKeyOf(input.request.project) ?? 'file')
   if (loaded.corrupt || !FILE_KEY.test(loaded.project.fileKey)) return { ok: false, message: 'Annotations could not be prepared for generation.' }
-  const dirs = generationDirs(input.root, loaded.project.fileKey)
-  if (!dirs) return { ok: false, message: 'Annotations could not be prepared for generation.' }
+  let project = loaded.project
+  let versionEntry: { id: string; number: number; name: string } | null = null
+  if (input.request.annotationVersionId) {
+    if (!input.cacheDir) return { ok: false, message: 'Choose a saved annotation version.' }
+    const version = await readAnnotationVersion(input.cacheDir, project.fileKey, input.request.annotationVersionId)
+    if (!version.ok) return { ok: false, message: version.message }
+    project = version.project
+    versionEntry = version.entry
+  }
+  const baseDirs = generationDirs(input.root, project.fileKey)
+  if (!baseDirs) return { ok: false, message: 'Annotations could not be prepared for generation.' }
+  let dirs = baseDirs
+  if (input.request.planId) {
+    const chosen = planBlueprint(input.root, project.fileKey, input.request.planId)
+    if (!chosen) return { ok: false, message: 'Choose a stored plan.' }
+    dirs = chosen
+  }
+  let planIdentity: AnnotationPlanIdentity | undefined
+  let screenSources: SourceFile[] | undefined
+  let publishedId: string | undefined
+  if (versionEntry && !input.request.planId) {
+    screenSources = await readAppSources(baseDirs.targetDir)
+    const existing = await listStoredPlans(input.root, project.fileKey)
+    const design = asDesign(input.request.design)
+    const selected = input.request.selectedRootIds ?? []
+    publishedId = newPlanId()
+    planIdentity = {
+      label: planLabel(existing.length),
+      versionId: versionEntry.id,
+      versionNumber: versionEntry.number,
+      versionName: versionEntry.name,
+      screenNames: selected.map((id) => design?.nodes[id]?.name || project.screens.find((screen) => screen.frames.some((frame) => frame.nodeId === id))?.name || id)
+    }
+    const chosen = planBlueprint(input.root, project.fileKey, publishedId)
+    if (!chosen) return { ok: false, message: 'The generation plan could not be prepared.' }
+    dirs = chosen
+  }
+  if (input.request.planId && !versionEntry && input.request.action === 'open') {
+    const storedSnapshot = await readCompileSnapshot(dirs.blueprintDir)
+    if (!storedSnapshot) return { ok: false, message: 'Choose a stored plan.' }
+    return openEditor(input, dirs, storedSnapshot)
+  }
   const previous = input.request.action === 'approve' && input.request.selectedRootIds === undefined
     ? await readCompileSnapshot(dirs.blueprintDir)
     : null
   const compileInput: CompileInput = {
-    project: loaded.project,
+    project,
     design: asDesign(input.request.design),
     edits: asEdits(input.request.edits),
     knownIds: new Set(input.request.knownIds),
-    selectedRootIds: input.request.selectedRootIds ?? previous?.selectedRootIds
+    selectedRootIds: input.request.selectedRootIds ?? previous?.selectedRootIds,
+    annotationVersionId: versionEntry?.id,
+    screenSources,
+    screenSourceHash: screenSources ? screenSourceHash(screenSources) : undefined,
+    planIdentity
   }
   const error = scopeError(compileInput)
   if (error) return { ok: false, message: error }
   if (input.request.action === 'approve' && input.request.selectedRootIds !== undefined) return { ok: false, message: 'Review and approve the selected Figma plan in the code editor.' }
   if (input.request.action === 'open') {
-    return openEditor(input, dirs, compileInput)
+    const opened = await openEditor(input, dirs, compileInput)
+    await rememberPlan(input.root, project.fileKey, dirs.blueprintDir, publishedId, planIdentity, input.request.selectedRootIds ?? [], screenSources ?? [])
+    return opened
   }
   const status = input.request.action === 'approve' ? 'approved' : 'draft'
   const written = planFiles(compileInput, status)
@@ -58,8 +109,49 @@ export async function prepareGeneration(input: {
   if (input.request.action === 'approve' && !bundle.validation.ok) return { ok: false, message: bundle.validation.message }
   await writeBlueprint(dirs.blueprintDir, written.files)
   await copyFrames(dirs.blueprintDir, input.cacheDir, bundle.spec, asDesign(input.request.design))
+  await rememberPlan(input.root, project.fileKey, dirs.blueprintDir, publishedId, planIdentity, input.request.selectedRootIds ?? [], screenSources ?? [])
   const verb = status === 'approved' ? 'Approved' : 'Wrote'
   return { ok: true, message: `${verb} the generation plan for ${bundle.spec.screens.length} screen${bundle.spec.screens.length === 1 ? '' : 's'}.`, blueprintDir: dirs.blueprintDir, targetDir: dirs.targetDir }
+}
+
+async function rememberPlan(root: string, fileKey: string, blueprintDir: string, planId: string | undefined, identity: AnnotationPlanIdentity | undefined, screenIds: string[], sources: SourceFile[]): Promise<void> {
+  if (!planId || !identity || !existsSync(path.join(blueprintDir, 'source', 'compile-input.json'))) return
+  await publishStoredPlan(root, fileKey, {
+    id: planId,
+    label: identity.label,
+    versionId: identity.versionId,
+    versionNumber: identity.versionNumber,
+    versionName: identity.versionName,
+    screenIds,
+    screenNames: identity.screenNames,
+    sourcePaths: sources.map((source) => source.path)
+  })
+}
+
+async function readAppSources(dir: string): Promise<SourceFile[]> {
+  if (!existsSync(dir)) return []
+  const files: SourceFile[] = []
+  const pending = [dir]
+  while (pending.length > 0 && files.length < 200) {
+    const current = pending.pop()
+    if (!current) break
+    let entries
+    try { entries = await readdir(current, { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.git' || entry.name.startsWith('.')) continue
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) pending.push(full)
+      else if (/\.(tsx?|jsx?|css)$/.test(entry.name)) {
+        try {
+          const text = await readFile(full, 'utf8')
+          files.push({ path: path.relative(dir, full), text: text.length > 200000 ? text.slice(0, 200000) : text })
+        } catch {
+          files.push({ path: path.relative(dir, full), text: null })
+        }
+      }
+    }
+  }
+  return files
 }
 
 async function openEditor(

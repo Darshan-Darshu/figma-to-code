@@ -1821,12 +1821,26 @@ dialog.generation-scope::backdrop { background: rgb(0 0 0 / 55%); }
   color: #ffb4b4;
 }
 
+.anno-tabbar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid #383838;
+}
+
 .anno-tabs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 4px;
-  padding: 8px 12px;
-  border-bottom: 1px solid #383838;
+}
+
+.anno-history-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 2px;
+  min-height: 24px;
 }
 
 .anno-tab {
@@ -2020,11 +2034,29 @@ dialog.generation-scope::backdrop { background: rgb(0 0 0 / 55%); }
   overflow-wrap: anywhere;
 }
 
-.anno-tabs .anno-history {
-  flex: 0 0 28px;
-  width: 28px;
+.anno-history {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   padding: 0;
-  font-size: 18px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #b3b3b3;
+  cursor: pointer;
+}
+
+.anno-history svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.anno-history:hover:not(:disabled) {
+  background: #383838;
+  color: #fff;
 }
 
 .anno-history:disabled {
@@ -2032,10 +2064,15 @@ dialog.generation-scope::backdrop { background: rgb(0 0 0 / 55%); }
   cursor: default;
 }
 
-.anno-tabs .anno-retry {
-  flex: 0 0 auto;
-  padding: 0 4px;
-  font-size: 10px;
+.anno-history-row .anno-retry {
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #b3b3b3;
+  font-size: 11px;
+  cursor: pointer;
 }
 
 .anno-add {

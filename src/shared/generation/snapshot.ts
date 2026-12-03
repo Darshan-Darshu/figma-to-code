@@ -3,7 +3,7 @@ import type { AnnotationProject } from '../annotation/types.js'
 import type { DesignFile } from '../design.js'
 import type { EditDocument } from '../edit.js'
 import { blueprintFiles, compileBlueprint, type Blueprint } from './blueprint.js'
-import type { CompileInput, GenerationConfig } from './types.js'
+import type { AnnotationPlanIdentity, CompileInput, GenerationConfig } from './types.js'
 
 export interface CompileSnapshot {
   project: unknown
@@ -27,7 +27,10 @@ export function snapshotText(input: CompileInput): string {
     design: input.design ?? null,
     edits: input.edits ?? null,
     knownIds: [...(input.knownIds ?? [])],
-    selectedRootIds: input.selectedRootIds
+    selectedRootIds: input.selectedRootIds,
+    ...(input.annotationVersionId ? { annotationVersionId: input.annotationVersionId } : {}),
+    ...(input.screenSourceHash ? { screenSourceHash: input.screenSourceHash } : {}),
+    ...(input.planIdentity ? { planIdentity: input.planIdentity } : {})
   }, null, 2)}\n`
 }
 
@@ -43,7 +46,10 @@ export function readSnapshot(value: unknown): CompileInput | null {
     design: asDesign(value.design),
     edits: asEdits(value.edits),
     selectedRootIds: value.selectedRootIds as string[] | undefined,
-    knownIds: new Set(Array.isArray(value.knownIds) ? value.knownIds.filter((item): item is string => typeof item === 'string') : [])
+    knownIds: new Set(Array.isArray(value.knownIds) ? value.knownIds.filter((item): item is string => typeof item === 'string') : []),
+    annotationVersionId: typeof value.annotationVersionId === 'string' ? value.annotationVersionId : undefined,
+    screenSourceHash: typeof value.screenSourceHash === 'string' ? value.screenSourceHash : undefined,
+    planIdentity: isPlanIdentity(value.planIdentity) ? value.planIdentity : undefined
   }
 }
 
@@ -100,6 +106,11 @@ function asDesign(value: unknown): DesignFile | null {
 function asEdits(value: unknown): EditDocument | null {
   if (!isRecord(value) || typeof value.fileKey !== 'string') return null
   return value as unknown as EditDocument
+}
+
+function isPlanIdentity(value: unknown): value is AnnotationPlanIdentity {
+  if (!isRecord(value)) return false
+  return typeof value.label === 'string' && typeof value.versionId === 'string' && typeof value.versionNumber === 'number' && typeof value.versionName === 'string' && Array.isArray(value.screenNames) && value.screenNames.every((name) => typeof name === 'string')
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
