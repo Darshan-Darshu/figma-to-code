@@ -16,6 +16,19 @@ export interface FigmaRequestContext {
   timeoutMs?: number
   version?: string
   onTiming?: (phase: string, elapsedMs: number) => void
+  onRequest?: (event: FigmaRequestEvent) => void
+}
+
+export interface FigmaRequestEvent {
+  kind: 'pages' | 'nodes' | 'images'
+  stage: 'queued' | 'headers' | 'complete' | 'retry' | 'failed'
+  nodeCount: number
+  depth?: number
+  attempt: number
+  elapsedMs?: number
+  queueMs?: number
+  status?: number
+  declaredBytes?: number
 }
 
 const requestContext = new AsyncLocalStorage<FigmaRequestContext>()
@@ -66,7 +79,7 @@ export async function fetchFigmaFile(
   if (depth) query.set('depth', String(depth))
   const version = requestContext.getStore()?.version
   if (version) query.set('version', version)
-  return requestFileJson(`${FIGMA_API}/v1/files/${fileKey}${query.size ? `?${query}` : ''}`, token, fetchImpl, undefined, 'file metadata')
+  return requestFileJson(`${FIGMA_API}/v1/files/${fileKey}${query.size ? `?${query}` : ''}`, token, fetchImpl, depth === 1 ? requestContext.getStore()?.timeoutMs ?? 60_000 : undefined, 'file metadata')
 }
 
 export interface FigmaNodeSource {
@@ -82,10 +95,11 @@ export async function fetchFigmaPage(
   version: string,
   token: string,
   fetchImpl: typeof fetch = fetch,
-  pageName?: string
+  pageName?: string,
+  depth = 6
 ): Promise<FigmaNodeSource> {
   const label = pageName ? `page "${pageName}" structure` : 'page structure'
-  const entry = (await fetchFigmaNodes(fileKey, [pageId], version, token, fetchImpl, 6, label)).get(pageId)
+  const entry = (await fetchFigmaNodes(fileKey, [pageId], version, token, fetchImpl, depth, label)).get(pageId)
   if (!entry) {
     throw new FigmaApiError(`Figma did not return the requested page (${pageId}). Import stopped to avoid missing content.`, 502)
   }
@@ -102,7 +116,7 @@ export async function fetchFigmaNodes(
   timeoutLabel = 'page structure'
 ): Promise<Map<string, FigmaNodeSource>> {
   const query = new URLSearchParams({ ids: nodeIds.join(','), version, depth: String(depth) })
-  const body = await requestFileJson(`${FIGMA_API}/v1/files/${fileKey}/nodes?${query}`, token, fetchImpl, 300_000, timeoutLabel)
+  const body = await requestFileJson(`${FIGMA_API}/v1/files/${fileKey}/nodes?${query}`, token, fetchImpl, requestContext.getStore()?.timeoutMs ?? (depth <= 2 ? 60_000 : 300_000), timeoutLabel)
   const nodes = isRecord(body) && isRecord(body.nodes) ? body.nodes : null
   if (!nodes) throw new FigmaApiError('Figma returned an invalid node batch while loading page structure.', 502)
   const result = new Map<string, FigmaNodeSource>()
@@ -140,6 +154,7 @@ async function requestFileJson(
           502
         )
       }
+      requestContext.getStore()?.onRequest?.({ ...requestDetails(url), stage: 'retry', attempt: attempt + 2 })
       await delay(250 * 2 ** attempt, signal)
     }
   }
@@ -260,18 +275,32 @@ async function figmaRequest(
   let delayMs = 1000
   for (let attempt = 0; ; attempt += 1) {
     throwIfAborted(context?.signal)
+    const queued = performance.now()
+    const details = requestDetails(url)
+    context?.onRequest?.({ ...details, stage: 'queued', attempt: attempt + 1 })
     const result = await apiLimit(async () => {
       const remaining = (cooldowns.get(token) ?? 0) - Date.now()
       if (remaining > 30_000) throw new FigmaApiError(RATE_LIMIT_MESSAGE, 429)
       if (remaining > 0) await delay(remaining, context?.signal)
       const started = performance.now()
+      const queueMs = Math.round(started - queued)
       const signal = AbortSignal.any([
         ...(context?.signal ? [context.signal] : []),
         AbortSignal.timeout(timeoutMs ?? context?.timeoutMs ?? 120_000)
       ])
       try {
         const response = await fetchImpl(url, { headers: { 'X-Figma-Token': token }, signal })
-        if (response.status !== 429) return { limited: false as const, body: await readJson(response) }
+        const headersAt = performance.now()
+        const length = response.headers.get('content-length')
+        context?.onRequest?.({ ...details, stage: 'headers', attempt: attempt + 1, queueMs,
+          elapsedMs: Math.round(headersAt - started), status: response.status,
+          ...(length && Number.isFinite(Number(length)) ? { declaredBytes: Number(length) } : {}) })
+        if (response.status !== 429) {
+          const body = await readJson(response)
+          context?.onTiming?.('response-body', performance.now() - headersAt)
+          context?.onRequest?.({ ...details, stage: 'complete', attempt: attempt + 1, queueMs, elapsedMs: Math.round(performance.now() - started), status: response.status })
+          return { limited: false as const, body }
+        }
         context?.onRateLimit?.()
         throwIfAborted(context?.signal)
         const header = response.headers.get('retry-after')
@@ -283,6 +312,7 @@ async function figmaRequest(
         await response.body?.cancel()
         return { limited: true as const, waitMs }
       } catch (error) {
+        context?.onRequest?.({ ...details, stage: 'failed', attempt: attempt + 1, queueMs, elapsedMs: Math.round(performance.now() - started) })
         if (signal.aborted) {
           if (signal.reason instanceof Error && signal.reason.name === 'TimeoutError') {
             throw new FigmaApiError(`The Figma ${timeoutLabel} request timed out. Check the network connection and retry.`, 504)
@@ -296,9 +326,18 @@ async function figmaRequest(
     }, context?.signal)
     if (!result.limited) return result.body
     if (attempt === 4 || result.waitMs > 30_000) throw new FigmaApiError(RATE_LIMIT_MESSAGE, 429)
+    context?.onRequest?.({ ...details, stage: 'retry', attempt: attempt + 2, elapsedMs: result.waitMs })
     await delay(result.waitMs, context?.signal)
     delayMs *= 2
   }
+}
+
+function requestDetails(url: string): Pick<FigmaRequestEvent, 'kind' | 'nodeCount' | 'depth'> {
+  const parsed = new URL(url)
+  const ids = parsed.searchParams.get('ids')
+  const depth = parsed.searchParams.get('depth')
+  return { kind: parsed.pathname.includes('/images/') ? 'images' : parsed.pathname.endsWith('/nodes') ? 'nodes' : 'pages',
+    nodeCount: ids ? ids.split(',').length : 0, ...(depth ? { depth: Number(depth) } : {}) }
 }
 
 async function readJson(response: Response): Promise<unknown> {

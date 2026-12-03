@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.preload.json && mkdir -p dist/preload dist/renderer/fonts && cp dist-preload/preload/preload.js dist/preload/preload.js && cp src/renderer/index.html src/renderer/styles.css dist/renderer/ && cp src/renderer/fonts/InterVariable.woff2 dist/renderer/fonts/",
     "start": "npm run build && electron .",
     "test:annotation-ui": "npm run build && node scripts/annotation-ui-smoke.mjs",
+    "test:import-ui": "npm run build && node scripts/import-ui-smoke.mjs",
     "test": "node --experimental-strip-types --import ./test-register.mjs --test src/main/figma/*.test.ts src/main/agent/*.test.ts src/main/generation/*.test.ts src/renderer/*.test.ts src/shared/annotation/*.test.ts src/shared/annotation/agent/*.test.ts src/shared/generation/*.test.ts editor-extension/*.test.js"
   },
   "license": "MIT",

@@ -1,4 +1,4 @@
-import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, RecentProject, RenderNodesInput, RenderNodesResult } from '../shared/design.js'
+import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesInput, RenderNodesResult, SelectedImportInput } from '../shared/design.js'
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
@@ -7,7 +7,9 @@ import type { GenerationRequest, GenerationResponse } from '../shared/generation
 declare global {
   interface Window {
     api: {
-      importFigmaFile(input: ImportInput): Promise<ImportResult>
+      listFigmaPages(input: ImportInput): Promise<PageListResult>
+      cancelPageDiscovery(): Promise<void>
+      importFigmaFile(input: SelectedImportInput): Promise<ImportResult>
       listRecents(): Promise<RecentProject[]>
       openRecent(fileKey: string): Promise<OpenRecentResult>
       loadEdits(fileKey: string): Promise<EditLoad>

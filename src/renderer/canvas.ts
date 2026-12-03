@@ -806,6 +806,10 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
         agent.open({ mode: 'selection', pageId, nodeId: selectedId })
       },
       async prepareGeneration(action, selectedRootIds, options) {
+        if (file?.pendingNodeIds?.length) {
+          host.setStatus('Node details are still loading. Wait for content loading to complete before generating code.')
+          return
+        }
         const ids = new Set<string>(file ? Object.keys(file.nodes) : [])
         for (const id of Object.keys(history.present.nodes)) ids.add(id)
         const result = await window.api.prepareGeneration({
@@ -829,7 +833,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       plateInflight.clear()
       resetLayerState()
       const incoming = edits.fileKey === next.fileKey ? edits : emptyEditDocument(next.fileKey)
-      const reconciled = reconcileEdits(incoming, new Set(Object.keys(next.nodes)))
+      const reconciled = next.scopedImport ? incoming : reconcileEdits(incoming, new Set(Object.keys(next.nodes)))
       history = historyOf(reconciled)
       selectedId = null
       hoveredId = null
@@ -861,11 +865,20 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     },
     applyProgress(progress) {
       if (!file || file.fileKey !== progress.fileKey) return
+      if (progress.nodeDetails) {
+        for (const [id, node] of Object.entries(progress.nodeDetails.nodes)) {
+          file.nodes[id] = { ...node, imageUrl: file.nodes[id]?.imageUrl ?? node.imageUrl, svgUrl: file.nodes[id]?.svgUrl ?? node.svgUrl }
+        }
+        file.pendingNodeIds = progress.nodeDetails.pendingNodeIds
+        file.structureComplete = progress.nodeDetails.complete
+        renderLayers()
+        placeSelection()
+      }
       if (progress.styles && progress.styles.length > 0) {
         file.styles = progress.styles
         if (!selectedId) annotations.focusNode(null)
       }
-      let painted = false
+      let painted = Boolean(progress.nodeDetails)
       for (const update of progress.updates) {
         const node = file.nodes[update.nodeId]
         if (!node) continue
@@ -874,7 +887,7 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
         if (update.warning) file.warnings.push(update.warning)
         painted = true
       }
-      if (painted && progress.pageId === pageId) paint()
+      if (painted && (progress.pageId === pageId || progress.nodeDetails)) paint()
     }
   }
 

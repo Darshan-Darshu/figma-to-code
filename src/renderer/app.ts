@@ -1,4 +1,4 @@
-import type { DesignFile, ImportProgress, RecentProject } from '../shared/design.js'
+import type { DesignFile, ImportProgress, PageListSuccess, RecentProject } from '../shared/design.js'
 import { mountViewer } from './canvas.js'
 import { mergeImportProgress } from './import-progress.js'
 
@@ -12,6 +12,7 @@ const home = required<HTMLElement>('#home')
 const workspace = required<HTMLElement>('.workspace')
 const recentList = required<HTMLElement>('#recent-list')
 const openImport = required<HTMLButtonElement>('#open-import')
+const importMorePages = required<HTMLButtonElement>('#import-more-pages')
 const importModal = required<HTMLElement>('#import-modal')
 const importForm = required<HTMLFormElement>('#import-form')
 const cancelImport = required<HTMLButtonElement>('#cancel-import')
@@ -21,6 +22,13 @@ const importStatus = required<HTMLElement>('#import-status')
 const fileUrl = required<HTMLInputElement>('#file-url')
 const token = required<HTMLInputElement>('#token')
 const importButton = required<HTMLButtonElement>('#import-button')
+const importCredentials = required<HTMLElement>('#import-credentials')
+const importPagePicker = required<HTMLElement>('#import-page-picker')
+const importPageList = required<HTMLElement>('#import-page-list')
+const importFileName = required<HTMLElement>('#import-file-name')
+const importPageCount = required<HTMLElement>('#import-page-count')
+const importBack = required<HTMLButtonElement>('#import-back')
+const selectAllImportPages = required<HTMLInputElement>('#select-all-import-pages')
 const pageSelect = required<HTMLSelectElement>('#page-select')
 const pageList = required<HTMLElement>('#page-list')
 const pageSearch = required<HTMLInputElement>('#page-search')
@@ -129,11 +137,20 @@ let progressTimer: ReturnType<typeof setTimeout> | null = null
 let currentJob: { jobId: string; fileKey: string; version: string } | null = null
 let viewEpoch = 0
 let importing = false
+let listingPages = false
+let pageListEpoch = 0
+let listedPages: PageListSuccess | null = null
+let currentFileKey: string | null = null
 let closeAfterImport = false
 let rateLimited = false
 let cardError: { fileKey: string; message: string } | null = null
 
 window.api.onImportProgress((progress) => {
+  if (importing && !closeAfterImport && listedPages && progress.phase === 'loading' &&
+    progress.sessionId === listedPages.sessionId && progress.fileKey === listedPages.fileKey && progress.version === listedPages.version) {
+    importStatus.textContent = progress.message ?? `Loading ${progress.pageName ?? 'selected page'}...`
+    return
+  }
   if (!currentJob || progress.jobId !== currentJob.jobId || progress.fileKey !== currentJob.fileKey || progress.version !== currentJob.version) return
   const merged = mergeImportProgress(pendingProgress.get(progress.pageId), progress)
   pendingProgress.delete(progress.pageId)
@@ -167,7 +184,7 @@ resumeImages.addEventListener('click', () => {
   if (!currentJob) return
   resumeImages.hidden = true
   pauseImages.hidden = false
-  imageStatus.textContent = 'Resuming image loading...'
+  imageStatus.textContent = 'Resuming content loading...'
   void window.api.startImportImages(currentJob.jobId).catch((error: unknown) => {
     imageStatus.textContent = error instanceof Error ? error.message : 'Could not resume image loading.'
     resumeImages.hidden = false
@@ -175,7 +192,7 @@ resumeImages.addEventListener('click', () => {
 })
 
 window.api.onRateLimit((message) => {
-  if (!importing) return
+  if (!importing && !listingPages) return
   rateLimited = true
   importStatus.textContent = message
   importStatus.classList.add('is-error')
@@ -184,6 +201,9 @@ window.api.onRateLimit((message) => {
 
 openImport.addEventListener('click', () => {
   showImport()
+})
+importMorePages.addEventListener('click', () => {
+  if (currentFileKey) showImport(`https://www.figma.com/design/${currentFileKey}`)
 })
 
 cancelImport.addEventListener('click', () => {
@@ -196,10 +216,35 @@ cancelImport.addEventListener('click', () => {
   hideImport()
 })
 modalBackdrop.addEventListener('click', hideImport)
+importBack.addEventListener('click', () => {
+  resetPagePicker()
+  importStatus.textContent = ''
+  fileUrl.focus()
+})
+fileUrl.addEventListener('input', resetPagePicker)
+token.addEventListener('input', resetPagePicker)
+selectAllImportPages.addEventListener('change', () => {
+  for (const checkbox of importPageList.querySelectorAll<HTMLInputElement>('input:not(:disabled)')) checkbox.checked = selectAllImportPages.checked
+  updatePageCount()
+})
+document.addEventListener('keydown', (event) => {
+  if (importModal.hidden) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelImport.click()
+  } else if (event.key === 'Tab') {
+    const controls = [...importForm.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)')].filter((element) => element.getClientRects().length > 0)
+    const first = controls[0]
+    const last = controls.at(-1)
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+  }
+})
 
 importForm.addEventListener('submit', (event) => {
   event.preventDefault()
-  void importFile()
+  if (listedPages) void importFile()
+  else void listPages()
 })
 
 closeProject.addEventListener('click', () => {
@@ -266,6 +311,7 @@ async function openSaved(project: RecentProject): Promise<void> {
 }
 
 function showImport(url = '', message = ''): void {
+  resetPagePicker()
   fileUrl.value = url
   token.value = ''
   importStatus.textContent = message
@@ -277,16 +323,113 @@ function showImport(url = '', message = ''): void {
 
 function hideImport(): void {
   if (importing) return
+  resetPagePicker()
+  token.value = ''
   importModal.hidden = true
+  if (workspace.hidden) openImport.focus()
+  else importMorePages.focus()
+}
+
+function resetPagePicker(): void {
+  pageListEpoch += 1
+  listingPages = false
+  listedPages = null
+  importPageList.replaceChildren()
+  importPagePicker.hidden = true
+  importCredentials.hidden = false
+  importBack.hidden = true
+  importButton.textContent = 'List pages'
+  importButton.disabled = false
+  fileUrl.disabled = false
+  token.disabled = false
+  void window.api.cancelPageDiscovery().catch(() => undefined)
+}
+
+function updatePageCount(): void {
+  const available = [...importPageList.querySelectorAll<HTMLInputElement>('input:not(:disabled)')]
+  const count = available.filter((checkbox) => checkbox.checked).length
+  importPageCount.textContent = `${count} selected`
+  importButton.disabled = count === 0 || importing
+  selectAllImportPages.disabled = available.length === 0 || importing
+  selectAllImportPages.checked = available.length > 0 && count === available.length
+  selectAllImportPages.indeterminate = count > 0 && count < available.length
+}
+
+async function listPages(): Promise<void> {
+  if (listingPages || importing) return
+  const epoch = ++pageListEpoch
+  listingPages = true
+  importButton.disabled = true
+  fileUrl.disabled = true
+  token.disabled = true
+  importStatus.classList.remove('is-error')
+  importStatus.textContent = 'Loading page list...'
+  try {
+    const result = await window.api.listFigmaPages({ url: fileUrl.value, token: token.value })
+    if (epoch !== pageListEpoch) return
+    if (!result.ok) {
+      if (result.error !== 'cancelled') {
+        importStatus.textContent = result.message
+        importStatus.classList.add('is-error')
+      }
+      return
+    }
+    listedPages = result
+    importCredentials.hidden = true
+    importPagePicker.hidden = false
+    importBack.hidden = false
+    importFileName.textContent = result.name
+    importFileName.title = result.name
+    importPageList.replaceChildren()
+    const imported = new Set(result.importedPageIds)
+    for (const page of result.pages) {
+      const row = document.createElement('label')
+      const checkbox = document.createElement('input')
+      checkbox.type = 'checkbox'
+      checkbox.value = page.id
+      checkbox.addEventListener('change', updatePageCount)
+      const name = document.createElement('span')
+      name.textContent = page.name
+      row.append(checkbox, name)
+      if (imported.has(page.id)) {
+        const badge = document.createElement('small')
+        badge.textContent = 'Cached'
+        row.append(badge)
+      }
+      importPageList.append(row)
+    }
+    importButton.textContent = 'Import selected pages'
+    importStatus.textContent = result.pages.length === 0 ? 'This file has no pages.' : ''
+    updatePageCount()
+    importPageList.querySelector<HTMLInputElement>('input:not(:disabled)')?.focus()
+  } catch (error) {
+    if (epoch !== pageListEpoch) return
+    importStatus.textContent = error instanceof Error ? error.message : 'Could not list pages.'
+    importStatus.classList.add('is-error')
+  } finally {
+    if (epoch === pageListEpoch) {
+      listingPages = false
+      fileUrl.disabled = false
+      token.disabled = false
+      if (!listedPages) importButton.disabled = false
+    }
+  }
 }
 
 async function importFile(): Promise<void> {
+  if (importing || !listedPages) return
+  const sessionId = listedPages.sessionId
+  const selectedPageIds = [...importPageList.querySelectorAll<HTMLInputElement>('input:checked:not(:disabled)')].map((checkbox) => checkbox.value)
+  if (selectedPageIds.length === 0) return
   importing = true
   closeAfterImport = false
   rateLimited = false
   clearImportView()
   const epoch = viewEpoch
   importButton.disabled = true
+  importBack.disabled = true
+  for (const checkbox of importPageList.querySelectorAll<HTMLInputElement>('input')) checkbox.disabled = true
+  selectAllImportPages.disabled = true
   cancelImport.disabled = false
   fileUrl.disabled = true
   token.disabled = true
@@ -295,14 +438,19 @@ async function importFile(): Promise<void> {
   try {
     const result = await window.api.importFigmaFile({
       url: fileUrl.value,
-      token: token.value
+      token: token.value,
+      sessionId,
+      selectedPageIds
     })
     if (epoch !== viewEpoch) return
     if (closeAfterImport || (!result.ok && result.error === 'cancelled')) {
+      resetPagePicker()
+      token.value = ''
       importModal.hidden = true
       return
     }
     if (!result.ok) {
+      resetPagePicker()
       importStatus.textContent = result.message
       importStatus.classList.add('is-error')
       if (result.error === 'rate-limit') {
@@ -312,16 +460,21 @@ async function importFile(): Promise<void> {
       return
     }
     token.value = ''
-    await showFile(result.file, 'import', result.jobId, epoch)
+    await showFile(result.file, 'import', result.jobId, epoch, selectedPageIds[0])
+    resetPagePicker()
   } catch (error) {
     if (closeAfterImport) {
+      resetPagePicker()
+      token.value = ''
       importModal.hidden = true
       return
     }
     importStatus.textContent = error instanceof Error ? error.message : 'Import failed.'
     importStatus.classList.add('is-error')
+    resetPagePicker()
   } finally {
     importing = false
+    importBack.disabled = false
     importButton.disabled = false
     cancelImport.disabled = false
     fileUrl.disabled = false
@@ -329,15 +482,20 @@ async function importFile(): Promise<void> {
   }
 }
 
-async function showFile(file: DesignFile, source: 'import' | 'recent', jobId?: string, epoch = viewEpoch): Promise<void> {
+async function showFile(file: DesignFile, source: 'import' | 'recent', jobId?: string, epoch = viewEpoch, preferredPageId?: string): Promise<void> {
   cardError = null
   const [loaded, spec] = await Promise.all([window.api.loadEdits(file.fileKey), window.api.loadSpec(file.fileKey)])
   if (epoch !== viewEpoch) return
+  currentFileKey = file.fileKey
   currentJob = jobId ? { jobId, fileKey: file.fileKey, version: file.version } : null
   importModal.hidden = true
   home.hidden = true
   workspace.hidden = false
   viewer.setFile(file, loaded.document, spec.spec)
+  if (preferredPageId && file.pages.some((page) => page.id === preferredPageId)) {
+    pageSelect.value = preferredPageId
+    pageSelect.dispatchEvent(new Event('change'))
+  }
   const warningText = file.warnings.length > 0 ? ` ${file.warnings.length} layers were skipped.` : ''
   const editWarning = loaded.warning ? ` ${loaded.warning}` : ''
   const specWarning = spec.warning ? ` ${spec.warning}` : ''
@@ -346,10 +504,10 @@ async function showFile(file: DesignFile, source: 'import' | 'recent', jobId?: s
     importActivity.hidden = false
     pauseImages.hidden = false
     resumeImages.hidden = true
-    imageStatus.textContent = 'Loading page images...'
+    imageStatus.textContent = file.pendingNodeIds?.length ? 'Loading node details and page images...' : 'Loading page images...'
     const started = await window.api.startImportImages(jobId)
     if (!started && currentJob?.jobId === jobId) {
-      imageStatus.textContent = 'Image loading could not be started. Reopen this project to retry.'
+      imageStatus.textContent = 'Content loading could not be started. Reopen this project to retry.'
       pauseImages.hidden = true
     }
   }

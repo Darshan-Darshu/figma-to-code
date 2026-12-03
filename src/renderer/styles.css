@@ -510,6 +510,27 @@ dialog.generation-scope::backdrop { background: rgb(0 0 0 / 55%); }
   font-weight: 600;
 }
 
+#import-form {
+  box-sizing: border-box;
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+}
+
+#import-credentials { display: grid; gap: 10px; }
+#import-credentials[hidden] { display: none; }
+#import-page-picker { min-height: 0; }
+#import-file-name { margin: 0 0 12px; font-size: 13px; overflow-wrap: anywhere; }
+#import-page-options { margin: 8px 0 0; padding: 0 8px; border: 1px solid #444; border-radius: 6px; min-width: 0; }
+#import-page-list { max-height: min(320px, 42dvh); overflow: auto; }
+#import-form .import-select-all,
+#import-form #import-page-list label { flex-direction: row; align-items: center; gap: 8px; padding: 8px 0; }
+#import-form #import-page-list input,
+#import-form .import-select-all input { flex: 0 0 16px; width: 16px; height: 16px; padding: 0; margin: 0; accent-color: #0c8ce9; }
+#import-page-list span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#import-page-list small { flex: 0 0 auto; color: #aaa; font-size: 10px; }
+#import-page-count { margin: 8px 0 0; color: #b3b3b3; }
+#import-back { height: 32px; padding: 0 8px; border: 1px solid #444; border-radius: 6px; background: #383838; }
+
 .modal-dialog label {
   display: flex;
   flex-direction: column;

@@ -32,8 +32,9 @@
     </div>
     <div id="import-modal" hidden>
       <button id="modal-backdrop" class="modal-backdrop" type="button" aria-label="Close import"></button>
-      <form id="import-form" class="modal-dialog">
-        <h2>Import from Figma</h2>
+      <form id="import-form" class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="import-heading">
+        <h2 id="import-heading">Import from Figma</h2>
+        <div id="import-credentials">
         <label>
           File URL
           <input id="file-url" type="url" placeholder="https://www.figma.com/design/…" autocomplete="off">
@@ -42,10 +43,18 @@
           Personal access token
           <input id="token" type="password" placeholder="Personal access token" autocomplete="off">
         </label>
+        </div>
+        <div id="import-page-picker" hidden>
+          <h3 id="import-file-name"></h3>
+          <label class="import-select-all"><input id="select-all-import-pages" type="checkbox">Select all</label>
+          <fieldset id="import-page-options"><legend>Pages</legend><div id="import-page-list"></div></fieldset>
+          <p id="import-page-count" aria-live="polite"></p>
+        </div>
         <p id="import-status" role="status"></p>
         <div class="modal-actions">
+          <button id="import-back" type="button" hidden>Back</button>
           <button id="cancel-import" type="button">Cancel</button>
-          <button id="import-button" type="submit">Import</button>
+          <button id="import-button" type="submit">List pages</button>
         </div>
       </form>
     </div>
@@ -107,8 +116,8 @@
         <p id="status" role="status"></p>
         <div id="import-activity" hidden>
           <span id="image-status" role="status"></span>
-          <button id="pause-images" type="button" title="Pause background image loading">Pause images</button>
-          <button id="resume-images" type="button" title="Resume missing image downloads" hidden>Resume images</button>
+          <button id="pause-images" type="button" title="Pause background node and image loading">Pause loading</button>
+          <button id="resume-images" type="button" title="Resume missing node details and image downloads" hidden>Resume loading</button>
         </div>
         <div id="sidebar-design" class="sidebar-pane" role="tabpanel">
           <section class="panel-section pages-section">
@@ -118,7 +127,7 @@
                 <button id="page-search-button" class="icon-button" type="button" aria-label="Search pages">
                   <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M10.2 10.2 L13 13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
                 </button>
-                <button class="icon-button" type="button" aria-label="Add page" disabled>
+                <button id="import-more-pages" class="icon-button" type="button" aria-label="Import pages" title="Import pages from Figma">
                   <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
                 </button>
               </span>

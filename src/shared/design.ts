@@ -42,6 +42,8 @@ export interface DesignFile {
   styles?: FileStyle[]
   structureComplete?: boolean
   metadataVersion?: number
+  scopedImport?: boolean
+  pendingNodeIds?: string[]
 }
 
 export type DesignPaint =
@@ -137,6 +139,7 @@ export type RenderNodesResult = { ok: true; updates: ImageUpdate[] } | { ok: fal
 
 export interface ImportProgress {
   jobId?: string
+  sessionId?: string
   version?: string
   phase?: 'loading' | 'ready' | 'rendering' | 'complete' | 'paused' | 'failed' | 'cancelled'
   message?: string
@@ -150,6 +153,11 @@ export interface ImportProgress {
   totalFrames?: number
   updates: ImageUpdate[]
   styles?: FileStyle[]
+  nodeDetails?: {
+    nodes: Record<string, DesignNode>
+    pendingNodeIds: string[]
+    complete: boolean
+  }
 }
 
 export interface ImportSuccess {
@@ -170,6 +178,23 @@ export interface ImportInput {
   url: string
   token: string
 }
+
+export interface SelectedImportInput extends ImportInput {
+  sessionId: string
+  selectedPageIds: string[]
+}
+
+export interface PageListSuccess {
+  ok: true
+  sessionId: string
+  fileKey: string
+  name: string
+  version: string
+  pages: { id: string; name: string }[]
+  importedPageIds: string[]
+}
+
+export type PageListResult = PageListSuccess | ImportFailure
 
 export interface RecentProject {
   fileKey: string

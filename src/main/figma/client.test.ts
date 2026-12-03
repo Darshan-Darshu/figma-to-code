@@ -2,9 +2,23 @@ import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import { describe, it } from 'node:test'
 import { downloadSvg } from './cache.ts'
-import { FigmaApiError, fetchFigmaFile, fetchFigmaPage, renderNodeImages, withFigmaRequestContext } from './client.ts'
+import { FigmaApiError, fetchFigmaFile, fetchFigmaPage, renderNodeImages, withFigmaRequestContext, type FigmaRequestEvent } from './client.ts'
 
 describe('fetchFigmaFile response handling', () => {
+  it('reports request stages and declared size without logging credentials or file identity', async () => {
+    const events: FigmaRequestEvent[] = []
+    await withFigmaRequestContext({ onRequest: (event) => events.push(event) }, () => fetchFigmaFile('SensitiveFileKey', 'secret-fixture-token', async () =>
+      Response.json({ name: 'Demo' }, { headers: { 'content-length': '15' } }), 1))
+    assert.deepEqual(events.map((event) => event.stage), ['queued', 'headers', 'complete'])
+    assert.equal(events[0].kind, 'pages')
+    assert.equal(events[0].depth, 1)
+    assert.equal(events[1].declaredBytes, 15)
+    assert.equal(events[1].status, 200)
+    assert.ok(events[2].elapsedMs !== undefined)
+    assert.ok(!JSON.stringify(events).includes('secret-fixture-token'))
+    assert.ok(!JSON.stringify(events).includes('SensitiveFileKey'))
+  })
+
   it('limits concurrent API requests through body completion', async () => {
     let active = 0
     let peak = 0

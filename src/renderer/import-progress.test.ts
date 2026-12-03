@@ -28,4 +28,13 @@ describe('import progress coalescing', () => {
     const next = mergeImportProgress(first, { ...base, updates: [{ nodeId: '', imageUrl: null, warning: 'Second error' }] })
     assert.deepEqual(next.updates.map((update) => update.warning), ['First error', 'Second error'])
   })
+
+  it('retains node detail patches through coalesced image and completion events', () => {
+    const first = mergeImportProgress(base, { ...base, nodeDetails: { nodes: {}, pendingNodeIds: ['frame'], complete: false } })
+    const second = mergeImportProgress(first, { ...base, nodeDetails: { nodes: {}, pendingNodeIds: [], complete: true } })
+    const final = mergeImportProgress(second, { ...base, phase: 'complete', updates: [] })
+    assert.equal(final.nodeDetails?.complete, true)
+    assert.deepEqual(final.nodeDetails?.pendingNodeIds, [])
+    assert.equal(final.phase, 'complete')
+  })
 })

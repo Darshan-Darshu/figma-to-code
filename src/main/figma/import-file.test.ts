@@ -4,9 +4,140 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import type { ImportProgress } from '../../shared/design.ts'
-import { importDesign, loadDesignStructure } from './import-file.ts'
+import { hydrateDesignStructure, importDesign, loadDesignStructure } from './import-file.ts'
 
 describe('importDesign', () => {
+  it('returns a selected-page inventory before fetching descendants or images', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-inventory-'))
+    const requests: URL[] = []
+    const metadata = { name: 'Demo', version: '42', document: { id: 'doc', type: 'DOCUMENT', name: 'Document', children: [
+      { id: 'A', name: 'Page A', type: 'CANVAS' }, { id: 'B', name: 'Page B', type: 'CANVAS' }
+    ] } }
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      requests.push(url)
+      assert.equal(url.pathname, '/v1/files/FileKey/nodes')
+      assert.equal(url.searchParams.get('ids'), 'B')
+      assert.equal(url.searchParams.get('depth'), '1')
+      assert.equal(url.searchParams.get('version'), '42')
+      return Response.json({ nodes: { B: { document: { ...metadata.document.children[1], children: [
+        { id: 'frame', name: 'First frame', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 } }
+      ] } } } })
+    }
+    try {
+      const file = await loadDesignStructure({ url: 'https://www.figma.com/design/FileKey', token: 'fixture', fileKey: 'FileKey', cacheDir, metadata, selectedPageIds: ['B'], inventoryOnly: true, fetchImpl, onProgress: () => undefined })
+      assert.equal(requests.length, 1)
+      assert.deepEqual(file.pages.map((page) => page.id), ['B'])
+      assert.ok(file.nodes.frame)
+      assert.equal(file.structureComplete, false)
+      assert.deepEqual(file.pendingNodeIds, ['frame'])
+    } finally { await rm(cacheDir, { recursive: true, force: true }) }
+  })
+
+  it('hydrates deep details in small batches, preserves parents and images, and publishes complete patches', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-incremental-'))
+    const root = { id: 'root', name: 'Root', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 } }
+    const metadata = { name: 'Demo', version: '42', document: { id: 'doc', type: 'DOCUMENT', name: 'Document', children: [{ id: 'page', name: 'Page', type: 'CANVAS' }] } }
+    const progress: ImportProgress[] = []
+    const details: string[][] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      const ids = url.searchParams.get('ids')!.split(',')
+      assert.equal(url.searchParams.get('version'), '42')
+      if (ids[0] === 'page') return Response.json({ nodes: { page: { document: { ...metadata.document.children[0], children: [root] } } } })
+      assert.equal(url.searchParams.get('depth'), '2')
+      assert.ok(ids.length <= 4)
+      details.push(ids)
+      return Response.json({ nodes: Object.fromEntries(ids.map((id) => [id, { document: id === 'root'
+        ? { ...root, children: [{ id: 'group', name: 'Group', type: 'GROUP', children: [{ id: 'deep', name: 'Deep frame', type: 'FRAME' }] }] }
+        : { id: 'deep', name: 'Deep frame', type: 'FRAME', children: [{ id: 'text', name: 'Text', type: 'TEXT', characters: 'Complete' }] }
+      }])) })
+    }
+    try {
+      const options = { url: 'https://www.figma.com/design/FileKey', token: 'fixture', fileKey: 'FileKey', cacheDir, metadata, selectedPageIds: ['page'], inventoryOnly: true, fetchImpl, onProgress: (event: ImportProgress) => progress.push(structuredClone(event)) }
+      const file = await loadDesignStructure(options)
+      file.nodes.root.imageUrl = 'design://retained-frame-image'
+      await hydrateDesignStructure(file, options)
+      assert.deepEqual(details, [['root'], ['deep']])
+      assert.equal(file.nodes.root.parentId, 'page')
+      assert.equal(file.nodes.deep.parentId, 'group')
+      assert.equal(file.nodes.text.text, 'Complete')
+      assert.equal(file.nodes.root.imageUrl, 'design://retained-frame-image')
+      assert.equal(file.structureComplete, true)
+      assert.deepEqual(file.pendingNodeIds, [])
+      assert.deepEqual(progress.filter((event) => event.nodeDetails).map((event) => event.nodeDetails?.complete), [false, true])
+    } finally { await rm(cacheDir, { recursive: true, force: true }) }
+  })
+
+  it('does not expand a selected page to every page in a legacy whole-file cache', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-legacy-scope-'))
+    const pages = ['A', 'B', 'C'].map((id) => ({ id, name: id, type: 'CANVAS' }))
+    const requested: string[] = []
+    let version = '42'
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      if (!url.pathname.endsWith('/nodes')) return Response.json({ name: 'Demo', version, document: { id: 'doc', type: 'DOCUMENT', name: 'Document', children: pages } })
+      const id = url.searchParams.get('ids')!
+      requested.push(id)
+      return Response.json({ nodes: { [id]: { document: { ...pages.find((page) => page.id === id), children: [{ id: `${id}-text`, name: id, type: 'TEXT', characters: id }] } } } })
+    }
+    try {
+      const options = { url: 'https://www.figma.com/design/FileKey/Demo', token: 'fixture', fileKey: 'FileKey', cacheDir, fetchImpl, onProgress: () => undefined }
+      const legacy = await loadDesignStructure(options)
+      assert.deepEqual(legacy.pages.map((page) => page.id), ['A', 'B', 'C'])
+      requested.length = 0
+      const fromCache = await loadDesignStructure({ ...options, cachedDesign: legacy, selectedPageIds: ['B'] })
+      assert.deepEqual(requested, [])
+      assert.deepEqual(fromCache.pages.map((page) => page.id), ['B'])
+      assert.deepEqual(Object.keys(fromCache.nodes), ['B-text'])
+      assert.equal(fromCache.scopedImport, true)
+      assert.deepEqual(legacy.pages.map((page) => page.id), ['A', 'B', 'C'])
+      version = '43'
+      const refreshed = await loadDesignStructure({ ...options, cachedDesign: legacy, selectedPageIds: ['B'] })
+      assert.deepEqual(requested, ['B'])
+      assert.deepEqual(refreshed.pages.map((page) => page.id), ['B'])
+      assert.equal(refreshed.nodes['A-text'], undefined)
+      assert.equal(refreshed.nodes['C-text'], undefined)
+    } finally { await rm(cacheDir, { recursive: true, force: true }) }
+  })
+
+  it('loads only selected pages and adds pages without refetching same-version cached pages', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-selected-'))
+    const pages = ['A', 'B', 'C'].map((id) => ({ id, name: id, type: 'CANVAS' }))
+    const requested: string[] = []
+    let version = '42'
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      assert.ok(!url.pathname.includes('/images/'))
+      if (!url.pathname.endsWith('/nodes')) return Response.json({ name: 'Demo', version, styles: { brand: { name: 'Brand', styleType: 'FILL' } }, document: { id: 'doc', type: 'DOCUMENT', name: 'Document', children: pages } })
+      const id = url.searchParams.get('ids')!
+      requested.push(id)
+      assert.equal(url.searchParams.get('version'), version)
+      return Response.json({ nodes: { [id]: { document: { ...pages.find((page) => page.id === id), children: [{ id: `${id}-text`, name: 'Text', type: 'TEXT', characters: id, ...(id === 'B' ? { styles: { fill: 'brand' }, fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0 } }] } : {}) }] } } } })
+    }
+    try {
+      const options = { url: 'https://www.figma.com/design/FileKey/Demo', token: 'fixture', fileKey: 'FileKey', cacheDir, fetchImpl, onProgress: () => undefined }
+      const first = await loadDesignStructure({ ...options, selectedPageIds: ['B'] })
+      assert.deepEqual(requested, ['B'])
+      assert.deepEqual(first.pages.map((page) => page.id), ['B'])
+      assert.equal(first.nodes['A-text'], undefined)
+      assert.equal(first.scopedImport, true)
+      const added = await loadDesignStructure({ ...options, cachedDesign: first, selectedPageIds: ['A', 'A'] })
+      assert.deepEqual(requested, ['B', 'A'])
+      assert.deepEqual(added.pages.map((page) => page.id), ['A', 'B'])
+      assert.equal(added.nodes['B-text']?.text, 'B')
+      assert.deepEqual(added.styles, first.styles)
+      assert.ok(first.styles?.[0]?.kind === 'color' && first.styles[0].paints.length > 0)
+      assert.deepEqual(first.pages.map((page) => page.id), ['B'])
+      version = '43'
+      const refreshed = await loadDesignStructure({ ...options, cachedDesign: added, selectedPageIds: ['A'] })
+      assert.deepEqual(requested, ['B', 'A', 'A', 'B'])
+      assert.equal(refreshed.version, '43')
+      await assert.rejects(loadDesignStructure({ ...options, selectedPageIds: [] }), /Select at least one/)
+      await assert.rejects(loadDesignStructure({ ...options, selectedPageIds: ['missing'] }), /Select at least one/)
+    } finally { await rm(cacheDir, { recursive: true, force: true }) }
+  })
+
   it('merges page component tables and refreshes same-version caches lacking metadata capabilities', async () => {
     const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-metadata-'))
     let pageRequests = 0
