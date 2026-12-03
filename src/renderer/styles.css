@@ -477,6 +477,22 @@ select {
   min-width: 0;
 }
 
+dialog.generation-scope {
+  box-sizing: border-box;
+  color: inherit;
+  border: 1px solid #444;
+  border-radius: 8px;
+  max-height: calc(100vh - 48px);
+}
+
+dialog.generation-scope::backdrop { background: rgb(0 0 0 / 55%); }
+.generation-scope-list { overflow: auto; min-height: 0; }
+.generation-scope .generation-scope-list label { flex-direction: row; align-items: center; gap: 8px; padding: 6px 0; }
+.generation-scope .generation-scope-list input { flex-shrink: 0; width: 16px; height: 16px; margin: 0; }
+.generation-scope-list span { overflow-wrap: anywhere; }
+.generation-scope button { background: #383838; border: 1px solid #555; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+.generation-scope button:disabled { opacity: 0.5; cursor: default; }
+
 .agent-dialog:has(#agent-result:not([hidden])) {
   width: min(920px, calc(100% - 32px));
 }
@@ -1869,6 +1885,157 @@ select {
   gap: 4px;
   min-width: 0;
   padding: 8px 12px 12px;
+}
+
+.annotation-entries {
+  min-width: 0;
+  padding-top: 8px;
+  border-top: 1px solid #383838;
+}
+
+.annotation-entries h3,
+.annotation-entry-rows h4 {
+  margin: 6px 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.annotation-entry {
+  border-top: 1px solid #383838;
+  margin-top: 8px;
+}
+
+.annotation-entry > summary {
+  padding: 8px 0;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.annotation-entry-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+#behavior-form .annotation-entry-body .spec-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  min-height: 0;
+}
+
+#behavior-form .annotation-entry > summary::before {
+  content: '\25b6';
+  width: 12px;
+  flex: none;
+  font-size: 9px;
+}
+
+#behavior-form .annotation-entry > summary {
+  display: flex;
+  gap: 6px;
+  list-style: none;
+}
+
+#behavior-form .annotation-entry[open] > summary::before {
+  content: '\25bc';
+}
+
+.annotation-entry-tools,
+.annotation-entry-row {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  align-items: end;
+}
+
+.annotation-entry-tools > *,
+.annotation-entry-row > * {
+  flex: 1;
+  min-width: 0;
+}
+
+#behavior-form .annotation-entry-tools .anno-button,
+#behavior-form .annotation-entry-row .anno-button {
+  width: auto;
+  flex: 0 0 auto;
+  font-size: 11px;
+  padding: 0 6px;
+}
+
+.annotation-entry-row {
+  margin-bottom: 6px;
+}
+
+.action-step {
+  padding: 8px 0;
+  border-top: 1px solid #383838;
+}
+
+.handoff-issue {
+  padding: 8px 0;
+  border-top: 1px solid #383838;
+  overflow-wrap: anywhere;
+}
+
+.settings-section {
+  padding: 8px 0;
+  border-top: 1px solid #383838;
+}
+
+.settings-section h4 {
+  margin: 0;
+  font-size: 12px;
+}
+
+#behavior-form select[multiple] {
+  height: 96px;
+}
+
+.permission-matrix {
+  max-width: 100%;
+  overflow: auto;
+}
+
+.permission-matrix table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.permission-matrix th,
+.permission-matrix td {
+  padding: 6px;
+  border: 1px solid #444;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.annotation-entry-status {
+  margin: 0;
+  color: #f2b86d;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.anno-tabs .anno-history {
+  flex: 0 0 28px;
+  width: 28px;
+  padding: 0;
+  font-size: 18px;
+}
+
+.anno-history:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.anno-tabs .anno-retry {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  font-size: 10px;
 }
 
 .anno-add {

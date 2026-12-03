@@ -4,6 +4,38 @@ import { compileTaskGraph } from './task-graph.ts'
 import type { ProjectSpec } from './types.ts'
 
 describe('compileTaskGraph queries', () => {
+  it('creates a focused task for every declared region kind', () => {
+    const spec: ProjectSpec = {
+      schemaVersion: 1,
+      fileKey: 'file',
+      revision: 1,
+      screens: [{
+        id: 'screen-feed',
+        name: 'Feed',
+        route: '/feed',
+        frames: [],
+        fields: [],
+        queries: [],
+        actions: [],
+        visibleText: [],
+        regions: [
+          { className: 'region-linkedin', name: 'LinkedIn', kind: 'sidebar', fill: null, layout: null, texts: [] },
+          { className: 'region-header', name: 'Header', kind: 'header', fill: null, layout: null, texts: [] },
+          { className: 'region-cards', name: 'Cards', kind: 'cards', fill: null, layout: null, texts: [] }
+        ]
+      }],
+      operations: [],
+      gaps: []
+    }
+    const graph = compileTaskGraph(spec, { framework: 'react' })
+    const regionTasks = graph.tasks.filter((task) => task.checks.some((check) => check.includes('-section-region-')))
+    assert.deepEqual(regionTasks.map((task) => task.id), [
+      'feed-section-region-linkedin',
+      'feed-section-region-header',
+      'feed-section-region-cards'
+    ])
+  })
+
   it('adds a query task for a screen that loads data', () => {
     const spec: ProjectSpec = {
       schemaVersion: 1,

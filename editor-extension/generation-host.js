@@ -105,7 +105,7 @@ class GenerationPanel {
       return
     }
     if (this.state.mode === 'running' || this.state.mode === 'needs_you') {
-      this.state = applyGenerationEvent(this.state, { kind: 'status', mode: code === 0 ? 'verified' : 'blocked', label: code === 0 ? 'Matched' : 'Blocked' })
+      this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'blocked', label: code === 0 ? 'Verification evidence missing' : 'Blocked' })
       const detail = String(stderr || '').trim()
       if (detail) this.host.vscode.window.showErrorMessage(detail)
     }

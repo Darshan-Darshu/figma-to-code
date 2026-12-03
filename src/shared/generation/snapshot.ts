@@ -10,6 +10,7 @@ export interface CompileSnapshot {
   design: unknown
   edits: unknown
   knownIds: string[]
+  selectedRootIds?: string[]
 }
 
 export type PlanUpdate =
@@ -25,12 +26,14 @@ export function snapshotText(input: CompileInput): string {
     project: input.project,
     design: input.design ?? null,
     edits: input.edits ?? null,
-    knownIds: [...(input.knownIds ?? [])]
+    knownIds: [...(input.knownIds ?? [])],
+    selectedRootIds: input.selectedRootIds
   }, null, 2)}\n`
 }
 
 export function readSnapshot(value: unknown): CompileInput | null {
   if (!isRecord(value)) return null
+  if (value.selectedRootIds !== undefined && (!Array.isArray(value.selectedRootIds) || !value.selectedRootIds.every((id) => typeof id === 'string' && id.length > 0))) return null
   const fileKey = isRecord(value.project) && typeof value.project.fileKey === 'string' ? value.project.fileKey : ''
   if (!fileKey) return null
   const loaded = loadProject(value.project, fileKey)
@@ -39,6 +42,7 @@ export function readSnapshot(value: unknown): CompileInput | null {
     project: loaded.project,
     design: asDesign(value.design),
     edits: asEdits(value.edits),
+    selectedRootIds: value.selectedRootIds as string[] | undefined,
     knownIds: new Set(Array.isArray(value.knownIds) ? value.knownIds.filter((item): item is string => typeof item === 'string') : [])
   }
 }

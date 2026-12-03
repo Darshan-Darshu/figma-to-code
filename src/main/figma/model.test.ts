@@ -3,6 +3,27 @@ import { describe, it } from 'node:test'
 import { buildDesignFile, fallbackPaintTargetIds, fileStylesFromSources, paintTargetIds } from './model.ts'
 
 describe('buildDesignFile', () => {
+  it('retains supplied component identity, typed property values, definitions, exports and prototype data', () => {
+    const file = buildDesignFile({ name: 'Components', version: '1', components: { main: { key: 'published-key', remote: true, componentSetId: 'set' } }, document: {
+      id: 'document', name: 'Document', type: 'DOCUMENT', children: [{ id: 'page', name: 'Page', type: 'CANVAS', children: [{
+        id: 'instance', name: 'Button', type: 'INSTANCE', componentId: 'main', componentProperties: { 'Label#1': { type: 'TEXT', value: 'Save' }, 'Disabled#2': { type: 'BOOLEAN', value: false } },
+        componentPropertyDefinitions: { 'Label#1': { type: 'TEXT', defaultValue: 'Save' } },
+        exportSettings: [{ format: 'SVG', suffix: '-icon' }], transitionNodeID: 'target', transitionDuration: 200, reactions: [{ action: { type: 'NODE', destinationId: 'target' } }]
+      }, { id: 'unknown', name: 'Other', type: 'INSTANCE' }] }]
+    } }, 'file')
+    const inspect = file.nodes.instance!.inspect!
+    assert.equal(file.metadataVersion, 1)
+    assert.equal(inspect.component?.key, 'published-key')
+    assert.equal(inspect.component?.id, 'main')
+    assert.equal(inspect.component?.setId, 'set')
+    assert.equal(inspect.component?.properties[1]?.value, false)
+    assert.deepEqual(inspect.component?.definitions, [{ name: 'Label#1', type: 'TEXT', defaultValue: 'Save' }])
+    assert.deepEqual(inspect.exportSettings, [{ format: 'SVG', suffix: '-icon' }])
+    assert.equal(inspect.prototype?.transitionNodeId, 'target')
+    assert.equal(file.nodes.unknown!.inspect?.component?.definitions, null)
+    assert.equal(file.nodes.unknown!.inspect?.component?.key, null)
+  })
+
   it('keeps every page and paints only the top-level nodes that have bounds', () => {
     const file = buildDesignFile(
       {

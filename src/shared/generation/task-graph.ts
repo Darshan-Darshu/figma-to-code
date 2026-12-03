@@ -132,7 +132,6 @@ function screenTasks(screen: SpecScreen, previousId: string, useAdapter: boolean
     previous = ids.navigate
   }
   for (const region of screen.regions ?? []) {
-    if (region.kind !== 'section' && region.kind !== 'cards' && region.kind !== 'chart') continue
     const id = `${slugOf(screen.name)}-section-${region.className}`
     pieces.push(task(id, `${screen.name} ${region.name}`, 'ui', 'screen', depend(), {
       screenId: screen.id,

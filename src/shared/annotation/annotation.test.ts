@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict'
+import { annotationHistory, recordAnnotationChange, redoAnnotationChange, undoAnnotationChange } from './history.ts'
+import { importPortableAnnotations, portableAnnotations, stableAnnotationJson } from './portable.ts'
+import { addManualOperation } from './project.ts'
+import { permissionDecision, permissionDiagnostics } from './permissions.ts'
+import { componentBinding, componentDiagnostics } from './components.ts'
 import { describe, it } from 'node:test'
 import { compileGenerationIr } from './compile.ts'
 import { schemaFieldPaths, valueFieldPaths } from './schema.ts'
@@ -21,6 +26,140 @@ describe('response fields', () => {
 })
 
 describe('annotation migration', () => {
+  it('preserves component requirements and typed defaults without inventing required props from Figma', () => {
+    const project = emptyProject(fileKey)
+    project.components = [{ id: 'button', name: 'Button', codeName: 'Button', libraryKey: 'library', props: [{ name: 'disabled', type: 'boolean', defaultValue: false }, { name: 'label', type: 'string', required: true, requiredSource: 'manual' }], events: [], slots: [{ name: 'icon', required: false }] }]
+    const binding = { id: 'binding', nodeId: 'node', screenId: 'screen', role: 'component' as const, componentId: 'button', componentProps: { label: 'Save' }, componentSlots: { icon: ['icon-node'] }, selectedRuleIds: [], ruleOverrides: [] }
+    project.bindings = [binding]
+    assert.deepEqual(componentBinding(project, binding)?.props, { disabled: false, label: 'Save' })
+    assert.deepEqual(componentDiagnostics(project, binding, undefined, new Set(['icon-node'])), [])
+    assert.ok(componentDiagnostics(project, { ...binding, componentProps: {} }).some((issue) => issue.id.includes('required-label')))
+    assert.ok(componentDiagnostics(project, { ...binding, componentProps: { label: 42 } }).some((issue) => issue.id.includes('type-label')))
+    project.components[0]!.props[1]!.figmaProperty = 'Label'
+    const observed = { inspect: { component: { properties: [{ name: 'Label', type: 'TEXT', value: 'Observed label' }] } } } as unknown as import('../design.js').DesignNode
+    assert.equal(componentBinding(project, { ...binding, componentProps: {} }, observed)?.props.label, 'Observed label')
+    assert.deepEqual(componentDiagnostics(project, { ...binding, componentProps: {} }, observed), [])
+    assert.equal(componentBinding(project, binding, observed)?.props.label, 'Save')
+    const loaded = loadProject(JSON.parse(JSON.stringify(project)), fileKey).project
+    assert.deepEqual(JSON.parse(JSON.stringify(loaded.components)), project.components)
+    assert.deepEqual(loaded.bindings[0]?.componentProps, binding.componentProps)
+  })
+
+  it('persists enforcing gates, uses exact runtime claims and rejects redirect cycles', () => {
+    const created = addScreen(emptyProject(fileKey), 'Admin')
+    const project = updateScreen(created.project, { ...created.screen, route: '/admin', frames: [{ nodeId: 'frame', role: 'default', featureName: 'default' }] })
+    project.roles = [{ id: 'role-admin', name: 'Admin', description: '', idmClaim: 'App.Admin' }]
+    project.stores = [{ id: 'session', name: 'Session', fields: [{ name: 'roles', type: 'string[]' }] }]
+    project.roleSource = { storeId: 'session', field: 'roles' }
+    const gate = { id: 'gate', nodeId: 'frame', screenId: created.screen.id, scope: 'screen' as const, behavior: 'hide' as const, requiredRoleIds: ['role-admin'] }
+    project.permissionGates = [gate]
+    assert.deepEqual(permissionDiagnostics(project, gate), [])
+    assert.deepEqual(permissionDecision(project, gate, ['App.Admin']), { allowed: true, behavior: 'allow' })
+    assert.equal(permissionDecision(project, gate, ['app.admin']).allowed, false)
+    assert.equal(permissionDecision(project, gate, null).allowed, false)
+    assert.deepEqual(loadProject(JSON.parse(JSON.stringify(project)), fileKey).project.permissionGates, [gate])
+    const cyclic = { ...gate, behavior: 'redirect' as const, redirectScreenId: created.screen.id }
+    project.permissionGates = [cyclic]
+    assert.ok(permissionDiagnostics(project, cyclic).some((diagnostic) => diagnostic.id.endsWith('cycle')))
+  })
+
+  it('exports deterministic native packages, redacts example credentials and requires safe same-file imports', () => {
+    let project = addManualOperation(emptyProject(fileKey), { examples: [{ name: 'Example', requestBody: { password: 'private', username: 'Ada' }, headers: { Authorization: 'private', 'Content-Type': 'application/json' } }] })
+    project = { ...project, revision: 12 }
+    const exported = portableAnnotations(project)
+    assert.equal(exported.project.operations[0]?.examples[0]?.headers?.Authorization, '[redacted]')
+    assert.deepEqual(exported.project.operations[0]?.examples[0]?.requestBody, { password: '[redacted]', username: 'Ada' })
+    assert.equal(project.operations[0]?.examples[0]?.headers?.Authorization, 'private')
+    assert.equal(stableAnnotationJson(exported), stableAnnotationJson({ project: exported.project, formatVersion: 1, kind: exported.kind }))
+    assert.equal(importPortableAnnotations(exported, { ...project, revision: 27 }).project.revision, 27)
+    assert.throws(() => importPortableAnnotations(exported, emptyProject('other-file')), /different Figma file/)
+    assert.throws(() => importPortableAnnotations(project, project), /app-native/)
+    const invalid = { ...exported, project: { ...exported.project, schemaVersion: 99 } }
+    assert.throws(() => importPortableAnnotations(invalid, project), /invalid/)
+    const incomplete = { ...exported, project: { ...exported.project, screens: undefined } }
+    assert.throws(() => importPortableAnnotations(incomplete, project), /incomplete/)
+    const nested = structuredClone(exported)
+    nested.project.screens = [{ id: 'screen', name: 'Screen', route: '/', frames: [{ nodeId: 'frame', role: 'unknown', featureName: 'default' }], state: { form: [], server: [], ui: [], computed: [], storeRefs: [] }, queries: [], actions: [], ruleOverrides: [] }] as unknown as typeof project.screens
+    assert.throws(() => importPortableAnnotations(nested, project), /discard data/)
+  })
+
+  it('undoes content without rewinding revisions and isolates history across files', () => {
+    const project = emptyProject(fileKey)
+    let history = recordAnnotationChange(annotationHistory(project), { ...project, revision: 1, documents: [{ id: 'doc', name: 'Brief', text: 'First' }] })
+    history = recordAnnotationChange(history, { ...history.present, revision: 2 })
+    assert.equal(history.past.length, 1)
+    history = undoAnnotationChange(history, 7)
+    assert.equal(history.present.documents.length, 0)
+    assert.equal(history.present.revision, 7)
+    history = redoAnnotationChange(history, 8)
+    assert.equal(history.present.documents[0]?.text, 'First')
+    assert.equal(history.present.revision, 8)
+    history = undoAnnotationChange(history, 9)
+    history = recordAnnotationChange(history, { ...history.present, documents: [{ id: 'new', name: 'Other', text: 'Replacement' }] })
+    assert.equal(history.future.length, 0)
+    history = recordAnnotationChange(history, emptyProject('other-file'))
+    assert.equal(history.past.length, 0)
+    assert.equal(history.present.fileKey, 'other-file')
+  })
+
+  it('preserves owned overlay metadata and rejects duplicate owners and cyclic parents', () => {
+    const first = addScreen(emptyProject(fileKey), 'Search')
+    const screen = { ...first.screen, route: '/search', frames: [
+      { nodeId: 'frame', role: 'default' as const, featureName: 'default' },
+      { nodeId: 'dialog', role: 'modal' as const, featureName: 'detail', renderMode: 'modal' as const, parentFeature: 'default' }
+    ] }
+    const project = updateScreen(first.project, screen)
+    const loaded = loadProject(JSON.parse(JSON.stringify(project)), fileKey)
+    assert.deepEqual(loaded.project.screens[0]?.frames, screen.frames)
+    assert.equal(screenIsReady(loaded.project, screen.id), true)
+    assert.equal(screenIsReady(updateScreen(project, { ...screen, frames: [] }), screen.id), false)
+    const malformed = JSON.parse(JSON.stringify(project))
+    malformed.screens[0].frames[1].renderMode = 'unknown-renderer'
+    assert.equal(loadProject(malformed, fileKey).corrupt, true)
+    const second = addScreen(project, 'Other')
+    const duplicate = updateScreen(second.project, { ...second.screen, route: '/other', frames: [screen.frames[0]!] })
+    assert.equal(screenIsReady(duplicate, screen.id), false)
+    const cyclic = updateScreen(project, { ...screen, frames: screen.frames.map((frame) => ({ ...frame, parentFeature: frame.featureName === 'default' ? 'detail' : 'default' })) })
+    assert.ok(screenDiagnostics(cyclic, screen.id).some((diagnostic) => diagnostic.id.startsWith('frame-parent-')))
+  })
+
+  it('upgrades v2 projects without changing existing content or revisions', () => {
+    const project = upsertRule(emptyProject(fileKey), {
+      id: 'rule-required', title: 'Required', description: '', category: 'validation',
+      selector: { kind: 'role', role: 'input' }, effect: { kind: 'validation', required: true, maxLength: 80 },
+      severity: 'error', source: 'manual'
+    })
+    project.revision = 7
+    project.documents = [{ id: 'doc-1', name: 'Requirements', text: 'Keep this requirement.' }]
+    const legacy = { ...project, schemaVersion: 2 }
+    const loaded = loadProject(JSON.parse(JSON.stringify(legacy)), fileKey)
+    assert.equal(loaded.corrupt, false)
+    assert.equal(loaded.project.schemaVersion, 3)
+    assert.equal(loaded.project.revision, 7)
+    assert.deepEqual(JSON.parse(JSON.stringify(loaded.project.rules)), project.rules)
+    assert.deepEqual(loaded.project.documents, project.documents)
+    assert.deepEqual(loaded.project.annotations, [])
+  })
+
+  it('round-trips multiple typed entries on one node without deduplicating by node or category', () => {
+    const annotations = [
+      { id: 'note-1', nodeId: '2:2', category: 'Notes', data: { content: 'First **note**.' }, customFields: [{ key: 'Owner', value: 'Design' }], source: 'manual', expanded: false },
+      { id: 'note-2', nodeId: '2:2', category: 'Notes', data: { content: 'Second note.' }, customFields: [], source: 'manual', expanded: true },
+      { id: 'a11y-1', nodeId: '2:2', category: 'Accessibility', data: { accessibleName: 'Continue to payment', role: 'button' }, customFields: [], source: 'manual', expanded: true }
+    ]
+    const loaded = loadProject({ ...emptyProject(fileKey), schemaVersion: 3, annotations }, fileKey)
+    assert.equal(loaded.corrupt, false)
+    assert.deepEqual(loaded.project.annotations, annotations)
+    const reopened = loadProject(JSON.parse(JSON.stringify(loaded.project)), fileKey)
+    assert.deepEqual(reopened.project.annotations, annotations)
+    assert.deepEqual(reopened.warnings, [])
+  })
+
+  it('rejects future schema versions instead of treating them as empty current projects', () => {
+    const loaded = loadProject({ ...emptyProject(fileKey), schemaVersion: 999 }, fileKey)
+    assert.equal(loaded.corrupt, true)
+  })
+
   it('turns a v1 spec into operations, a screen, a binding, and a rule', () => {
     const loaded = loadProject(
       {
@@ -43,7 +182,7 @@ describe('annotation migration', () => {
       fileKey
     )
     assert.equal(loaded.corrupt, false)
-    assert.equal(loaded.project.schemaVersion, 2)
+    assert.equal(loaded.project.schemaVersion, 3)
     assert.equal(loaded.project.operations[0]?.name, 'Profile')
     assert.equal(loaded.project.operations[0]?.successResponses[0]?.schema?.properties?.email?.type, 'string')
     assert.equal(loaded.project.bindings[0]?.path, 'response.email')

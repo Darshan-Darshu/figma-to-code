@@ -1,7 +1,8 @@
 import path from 'node:path'
 import type { DesignFile, ImageUpdate, ImportProgress } from '../../shared/design.js'
 import { downloadSvg, fileExists } from './cache.js'
-import { FigmaApiError, RENDER_BATCH_SIZE, fetchFigmaFile, fetchFigmaPage, fetchNodeDocuments, isImportStop, renderNodeImages, withFigmaRequestSignal } from './client.js'
+import { DESIGN_METADATA_VERSION } from './model.js'
+import { FigmaApiError, RENDER_BATCH_SIZE, fetchFigmaFile, fetchFigmaNodes, fetchFigmaPage, fetchNodeDocuments, isImportStop, renderNodeImages, withFigmaRequestSignal } from './client.js'
 import { designAssetPath, designAssetUrl } from './design-url.js'
 import { buildDesignFile, fallbackPaintTargetIds, fileStylesFromSources, paintTargetIds, type FigmaFileJson, type FigmaNodeJson } from './model.js'
 import { isScreenNode } from '../../renderer/spec-model.js'
@@ -29,26 +30,62 @@ export async function loadDesignStructure(options: ImportDesignOptions): Promise
   const fileJson = parseFileJson(payload)
   options.onTiming?.('metadata', performance.now() - started)
   const cached = options.cachedDesign
-  if (cached?.structureComplete && cached.fileKey === options.fileKey && cached.version === fileJson.version) {
+  if (cached?.structureComplete && cached.metadataVersion === DESIGN_METADATA_VERSION && cached.fileKey === options.fileKey && cached.version === fileJson.version) {
     await attachCachedImages(cached, options.cacheDir)
     options.onTiming?.('structure-ready', performance.now() - started)
     return cached
   }
+  const metadataPages = fileJson.document.children ?? []
+  const completedPageIndices = new Set<number>()
+  let completedStructurePages = 0
   const abort = new AbortController()
-  const results = await withFigmaRequestSignal(abort.signal, () => mapConcurrent(fileJson.document.children ?? [], 2, async (page) => {
+  const results = await withFigmaRequestSignal(abort.signal, () => mapConcurrent(metadataPages, 2, async (page, index) => {
+    options.onProgress({
+      fileKey: options.fileKey,
+      pageId: page.id,
+      completedPages: completedStructurePages,
+      totalPages: metadataPages.length,
+      currentPage: index + 1,
+      pageName: page.name,
+      phase: 'loading',
+      version: fileJson.version,
+      message: `Loading structure for ${page.name}...`,
+      updates: []
+    })
     try {
-      const result = await fetchFigmaPage(options.fileKey, page.id, fileJson.version, options.token, fetchImpl)
+      const result = await fetchFigmaPage(options.fileKey, page.id, fileJson.version, options.token, fetchImpl, page.name)
       if (!isNode(result.document) || result.document.id !== page.id || result.document.type !== 'CANVAS') {
         throw new FigmaApiError(`Figma returned an invalid page (${page.id}). Import stopped to avoid missing content.`, 502)
       }
-      return { ...result, document: result.document }
+      const hydrated = await hydratePageTree(result.document, options.fileKey, fileJson.version, options.token, fetchImpl, page.name)
+      const position = index + 1
+      completedPageIndices.add(index)
+      while (completedPageIndices.has(completedStructurePages)) completedStructurePages += 1
+      options.onProgress({
+        fileKey: options.fileKey,
+        pageId: page.id,
+        completedPages: completedStructurePages,
+        totalPages: metadataPages.length,
+        currentPage: position,
+        pageName: page.name,
+        phase: 'loading',
+        version: fileJson.version,
+        message: `Loaded structure for ${page.name}.`,
+        updates: []
+      })
+      return { ...hydrated, styles: { ...result.styles, ...hydrated.styles }, components: { ...result.components, ...hydrated.components }, componentSets: { ...result.componentSets, ...hydrated.componentSets } }
     } catch (error) {
       abort.abort(error)
+      if (error instanceof Error && error.name === 'TimeoutError') {
+        throw new FigmaApiError(`Loading the structure of page "${page.name}" timed out. The page may be unusually large; retry the import or check the network connection.`, 504)
+      }
       throw error
     }
   }))
   for (const result of results) {
     fileJson.styles = { ...fileJson.styles, ...result.styles }
+    fileJson.components = { ...fileJson.components, ...result.components }
+    fileJson.componentSets = { ...fileJson.componentSets, ...result.componentSets }
   }
   fileJson.document = { ...fileJson.document, children: results.map((result) => result.document) }
   const design = buildDesignFile(fileJson, options.fileKey)
@@ -56,6 +93,80 @@ export async function loadDesignStructure(options: ImportDesignOptions): Promise
   await attachCachedImages(design, options.cacheDir)
   options.onTiming?.('structure-ready', performance.now() - started)
   return design
+}
+
+const PAGE_TREE_DEPTH = 6
+const CONTAINER_TYPES = new Set(['BOOLEAN_OPERATION', 'CANVAS', 'COMPONENT', 'COMPONENT_SET', 'DOCUMENT', 'FRAME', 'GROUP', 'INSTANCE', 'SECTION'])
+
+async function hydratePageTree(
+  root: FigmaNodeJson,
+  fileKey: string,
+  version: string,
+  token: string,
+  fetchImpl: typeof fetch,
+  pageName: string
+): Promise<{ document: FigmaNodeJson; styles: Record<string, unknown>; components: Record<string, unknown>; componentSets: Record<string, unknown> }> {
+  const replacements = new Map<string, FigmaNodeJson>()
+  const styles: Record<string, unknown> = {}
+  const components: Record<string, unknown> = {}
+  const componentSets: Record<string, unknown> = {}
+  const expanded = new Set<string>()
+  let frontier = boundaryContainers(root, PAGE_TREE_DEPTH - 1)
+  while (frontier.length > 0) {
+    const batches: string[][] = []
+    for (let index = 0; index < frontier.length; index += 20) {
+      const batch = frontier.slice(index, index + 20).filter((id) => !expanded.has(id))
+      if (batch.length > 0) {
+        batch.forEach((id) => expanded.add(id))
+        batches.push(batch)
+      }
+    }
+    if (batches.length === 0) break
+    const results = await mapConcurrent(batches, 2, async (batch) => {
+      const result = await fetchFigmaNodes(fileKey, batch, version, token, fetchImpl, PAGE_TREE_DEPTH, `page "${pageName}" structure`)
+      if (result.size !== batch.length) {
+        const missing = batch.find((id) => !result.has(id))
+        throw new FigmaApiError(`Figma did not return node ${missing ?? 'from the requested batch'} while loading page "${pageName}". Import stopped to avoid missing content.`, 502)
+      }
+      return result
+    })
+    const next = new Set<string>()
+    for (const result of results) {
+      for (const [id, entry] of result) {
+        if (!isNode(entry.document)) throw new FigmaApiError(`Figma returned invalid node ${id} while expanding page structure.`, 502)
+        replacements.set(id, entry.document)
+        Object.assign(styles, entry.styles)
+        Object.assign(components, entry.components)
+        Object.assign(componentSets, entry.componentSets)
+        for (const candidate of boundaryContainers(entry.document, PAGE_TREE_DEPTH - 1)) {
+          if (!expanded.has(candidate)) next.add(candidate)
+        }
+      }
+    }
+    frontier = [...next]
+  }
+  return { document: mergeHydratedNode(root, replacements), styles, components, componentSets }
+}
+
+function boundaryContainers(root: FigmaNodeJson, depth: number): string[] {
+  const ids: string[] = []
+  const visit = (node: FigmaNodeJson, level: number): void => {
+    if (level === depth) {
+      if (CONTAINER_TYPES.has(node.type)) ids.push(node.id)
+      return
+    }
+    for (const child of node.children ?? []) visit(child, level + 1)
+  }
+  visit(root, 0)
+  return ids
+}
+
+function mergeHydratedNode(node: FigmaNodeJson, replacements: Map<string, FigmaNodeJson>): FigmaNodeJson {
+  const source = replacements.get(node.id) ?? node
+  return {
+    ...source,
+    ...(source.children ? { children: source.children.map((child) => mergeHydratedNode(child, replacements)) } : {})
+  }
 }
 
 export async function importDesign(options: ImportDesignOptions): Promise<DesignFile> {
@@ -439,7 +550,9 @@ function parseFileJson(value: unknown): FigmaFileJson {
     name,
     version,
     document: value.document,
-    styles: isRecord(value.styles) ? value.styles : {}
+    styles: isRecord(value.styles) ? value.styles : {},
+    components: isRecord(value.components) ? value.components : {},
+    componentSets: isRecord(value.componentSets) ? value.componentSets : {}
   }
 }
 

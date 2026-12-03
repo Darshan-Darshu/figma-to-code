@@ -2,9 +2,60 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { compilePlanModel } from './model.ts'
 import { loginGenerationInput } from './login-fixture.ts'
-import { composePlanDocuments, contextDocuments, contextSentences, keepGroundedSentences, planQuestion, planSentences, type PlanSentence } from './plan-draft.ts'
+import { composePlanDocuments, contextDocuments, contextSentences, keepGroundedSentences, planFacts, planQuestion, planSentences, sourceIds, type PlanSentence } from './plan-draft.ts'
 
 describe('plan drafts', () => {
+  it('sends effective design hierarchy and full API and behavior contracts to planning', () => {
+    const input = loginGenerationInput()
+    input.edits = { fileKey: 'file', names: {}, content: { '2:2': 'Work email' }, fontSizes: { '2:2': 19 }, fills: {}, overrides: {}, nodes: {}, roots: {} }
+    input.project.operations.push({ ...input.project.operations[0]!, id: 'candidate-api' })
+    const facts = JSON.parse(planFacts(input, compilePlanModel(input)))
+    const nodes = facts.design[0].frames[0].contract.nodes
+    const email = nodes.find(([nodeId]: [string]) => nodeId === '2:2')
+    assert.equal(email[6], 'Work email')
+    assert.equal(email[8].fontSize, 19)
+    assert.deepEqual(nodes[0][2], ['2:2', '2:3', '2:4'])
+    assert.equal('actions' in facts.screens[0], false)
+    assert.deepEqual(facts.behavior[0].contract.actions[0].steps, input.project.screens[0]!.actions[0]!.steps)
+    assert.deepEqual(facts.apiCatalog[0].contract.requestBody, input.project.operations[0]!.requestBody)
+    assert.equal('operations' in facts, false)
+    assert.match(facts.policy.figmaNodeRowFormat, /childIds.*typeStyle.*layout/)
+    assert.equal(facts.apiCatalog[1].status, 'unlinked')
+    assert.match(facts.policy.unlinkedApis, /individual approval/)
+    assert.equal(input.design?.nodes['2:2']?.text, 'Email')
+  })
+
+  it('includes discovered Figma-only screen sources and capability policy', () => {
+    const input = loginGenerationInput()
+    input.project.screens = []; input.project.bindings = []; input.project.operations = []
+    input.selectedRootIds = ['2:1']
+    const facts = JSON.parse(planFacts(input, compilePlanModel(input)))
+    assert.equal(facts.screens.length, 1)
+    assert.equal(sourceIds(input).has(`screen:${facts.behavior[0].contract.id}`), true)
+    assert.equal(facts.sourceStatus.api, false)
+    assert.equal(facts.sourceStatus.annotations, false)
+    assert.match(facts.policy.missingBehavior, /basic local interactions/)
+  })
+
+  it('keeps a large selected Figma hierarchy within the planning fact budget', () => {
+    const input = loginGenerationInput()
+    const design = input.design
+    assert.ok(design)
+    const root = design.nodes['2:1']
+    const template = design.nodes['2:2']
+    assert.ok(root)
+    assert.ok(template)
+    for (let index = 0; index < 500; index += 1) {
+      const id = `large:${index}`
+      root.childIds.push(id)
+      design.nodes[id] = { ...template, id, name: `Layer ${index}`, parentId: root.id, childIds: [] }
+    }
+    const facts = planFacts(input, compilePlanModel(input))
+    assert.ok(facts.length < 120_000, `Planning facts used ${facts.length} characters.`)
+    const parsed = JSON.parse(facts)
+    assert.equal(parsed.design[0].frames[0].contract.nodes.length, 504)
+  })
+
   it('asks for the missing route with the screen, node, and annotation', () => {
     const input = loginGenerationInput()
     const screen = input.project.screens.find((item) => item.id === 'screen-login')

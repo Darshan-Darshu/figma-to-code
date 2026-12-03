@@ -13,7 +13,7 @@ describe('compareMeasurement', () => {
       title: node({ id: 'title', name: 'Title', parentId: 'frame', text: 'Title', fontSize: 16, fill: '#111111', bounds: { x: 10, y: 12, width: 80, height: 20 } })
     }, 'frame', 'screen')
     assert.ok(contract)
-    const issues = compareMeasurement(contract.nodes, [{
+    const issues = compareMeasurement(contract.nodes, [{ nodeId: 'frame', x: 0, y: 0, width: 200, height: 100, backgroundColor: 'rgb(255, 255, 255)', color: 'rgb(17, 17, 17)' }, {
       nodeId: 'title',
       x: 34,
       y: 12,
@@ -27,6 +27,16 @@ describe('compareMeasurement', () => {
     assert.equal(issues.some((issue) => issue.property === 'fontSize'), true)
     assert.equal(issues.some((issue) => issue.property === 'color'), false)
     assert.match(formatIssue(issues[0]!), /Title x: expected 10/)
+  })
+
+  it('measures frame presence and backgrounds independently from text color', () => {
+    const contract = compileDesignContract({ frame: node({ id: 'frame', name: 'Frame', childIds: ['child'], fill: '#ffffff' }), child: node({ id: 'child', name: 'Child', parentId: 'frame' }) }, 'frame', 'screen')!
+    assert.equal(compareMeasurement(contract.nodes, [])[0]?.property, 'presence')
+    const frame = contract.nodes[0]!
+    const actual = { nodeId: 'frame', x: frame.box.x, y: frame.box.y, width: frame.box.width, height: frame.box.height, color: 'rgb(0, 0, 0)', backgroundColor: 'rgb(255, 255, 255)' }
+    assert.deepEqual(compareMeasurement([frame], [actual]), [])
+    assert.equal(compareMeasurement([frame], [{ ...actual, backgroundColor: 'rgb(0, 0, 0)' }])[0]?.property, 'backgroundColor')
+    assert.equal(compareMeasurement([frame], [actual, actual])[0]?.property, 'identity')
   })
 
   it('accepts a 4px shift and a 2px padding difference', () => {

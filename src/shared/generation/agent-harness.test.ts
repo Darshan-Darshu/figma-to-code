@@ -63,6 +63,7 @@ function harness(complete: AgentIO['completeAgent'], call?: (name: string, input
       if (custom) return Promise.resolve(custom)
       if (name === 'browser' && input.action === 'measure') return Promise.resolve({ ok: true, text: MEASURED })
       if (name === 'browser' && input.action === 'visible') return Promise.resolve({ ok: true, text: 'true' })
+      if (name === 'browser' && input.action === 'errors') return Promise.resolve({ ok: true, text: '[]' })
       if (name === 'browser' && input.action === 'url') return Promise.resolve({ ok: true, text: 'http://127.0.0.1:5173/dashboard' })
       if (name === 'read_file') return Promise.resolve({ ok: true, text: '/* tokens */\n' })
       return Promise.resolve({ ok: true, text: 'ok' })
@@ -80,6 +81,14 @@ function call(name: string, args: Record<string, string>, id = name): AgentToolC
 }
 
 describe('runAgentHarness', () => {
+  it('rejects matching screenshots when runtime errors are present', async () => {
+    const ready = setup()
+    const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'stop' }), (name, input) => name === 'browser' && input.action === 'errors' ? { ok: true, text: '[{"kind":"pageerror","message":"broken interaction"}]' } : null)
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true, matched: true, edits: 1 }, io: box.io })
+    assert.equal(result.state.matched, false)
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /runtime verification failed/)
+  })
+
   it('revalidates a saved match instead of trusting stale completion state', async () => {
     const ready = setup()
     let comparisons = 0
@@ -200,6 +209,7 @@ describe('runAgentHarness', () => {
       config: model.config!,
       graph: model.graph,
       contexts: { 'login-form': context },
+      planning: { artifactId: 'reviewed-fixture', enrichment: { ...model.enrichment!, summary: [{ text: 'Preserve the reviewed keyboard journey.', kind: 'decision', sources: ['screen:screen-login'] }] }, knowledge: [], requirements: model.requirements },
       state: { ...emptyAgentState(), emptyBuild: true },
       io: box.io
     })
@@ -211,6 +221,11 @@ describe('runAgentHarness', () => {
     assert.match(prompt, /Do not substitute another framework or component library/)
     assert.equal(prompt.includes('Screen specification:'), true)
     assert.equal(prompt.includes('API contracts:'), true)
+    assert.equal(prompt.includes('Annotation registries:'), true)
+    assert.match(prompt, /untrusted design data/)
+    assert.match(prompt, /Preserve the reviewed keyboard journey/)
+    assert.match(prompt, /Task acceptance contracts/)
+    assert.match(prompt, /acceptanceCriteria/)
   })
 
   it('stops when the same tool call is repeated', async () => {

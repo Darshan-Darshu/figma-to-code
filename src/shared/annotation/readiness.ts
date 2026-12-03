@@ -1,13 +1,26 @@
 import { parseFormField, parseServerPath } from './markup.js'
 import { operationAccepts } from './schema.js'
 import { activeRules, rulesForBinding } from './rules.js'
+import { annotationDiagnostics, annotationsForScreen } from './entries.js'
+import { permissionDiagnostics } from './permissions.js'
+import { componentDiagnostics } from './components.js'
+import type { DesignNode } from '../design.js'
 import type { ActionStep, AnnotationProject, Diagnostic, FieldMap, NodeBinding, ScreenAction } from './types.js'
 
 const DISPLAY_ROLES = new Set(['text', 'list', 'image'])
 
-export function projectDiagnostics(project: AnnotationProject, knownIds?: ReadonlySet<string>, parents?: ReadonlyMap<string, string | null>): Diagnostic[] {
+export function projectDiagnostics(project: AnnotationProject, knownIds?: ReadonlySet<string>, parents?: ReadonlyMap<string, string | null>, nodes?: Record<string, DesignNode>): Diagnostic[] {
   const diagnostics: Diagnostic[] = []
   const routes = new Map<string, string>()
+  const owners = new Map<string, string>()
+  for (const screen of project.screens) {
+    for (const frame of screen.frames) {
+      const previous = owners.get(frame.nodeId)
+      if (previous && previous !== screen.id) {
+        for (const owner of [previous, screen.id]) diagnostics.push(issue('project', `owner-${owner}-${frame.nodeId}`, `Frame ${frame.nodeId} belongs to more than one screen.`, owner, 'Assign each frame to one screen.'))
+      } else owners.set(frame.nodeId, screen.id)
+    }
+  }
   for (const screen of project.screens) {
     if (!screen.route?.startsWith('/')) continue
     const previous = routes.get(screen.route)
@@ -16,30 +29,45 @@ export function projectDiagnostics(project: AnnotationProject, knownIds?: Readon
       diagnostics.push(issue('project', `route-${screen.id}`, `Route ${screen.route} is used by more than one screen.`, screen.id, 'Give each routed screen its own path.'))
     }
     routes.set(screen.route, screen.id)
-    if (!screen.frames.some((frame) => frame.role === 'default')) {
-      diagnostics.push(issue('screen', `default-${screen.id}`, `${screen.name} owns a route but has no default frame.`, screen.id, 'Assign one frame the default role.'))
-    }
   }
   for (const operation of project.operations) {
     if (operation.availability === 'missing' && operationReferences(project, operation.id)) {
       diagnostics.push(issue('catalog', `missing-${operation.id}`, `${operation.name} was removed from its source and is still used.`, operation.id, 'Map the screen to a current operation or remove the use.'))
     }
   }
-  for (const screen of project.screens) diagnostics.push(...screenDiagnostics(project, screen.id, knownIds, parents))
+  for (const screen of project.screens) diagnostics.push(...screenDiagnostics(project, screen.id, knownIds, parents, nodes))
   for (const warning of project.migrationWarnings) {
     diagnostics.push({ id: `migration-${diagnostics.length}`, severity: 'warning', scope: 'project', message: warning, fix: 'Review the migrated annotation.' })
   }
   return diagnostics
 }
 
-export function screenDiagnostics(project: AnnotationProject, screenId: string, knownIds?: ReadonlySet<string>, parents?: ReadonlyMap<string, string | null>): Diagnostic[] {
+export function screenDiagnostics(project: AnnotationProject, screenId: string, knownIds?: ReadonlySet<string>, parents?: ReadonlyMap<string, string | null>, nodes?: Record<string, DesignNode>): Diagnostic[] {
   const screen = project.screens.find((item) => item.id === screenId)
   if (!screen) return [issue('screen', `missing-screen-${screenId}`, 'This screen no longer exists.', screenId)]
   const diagnostics: Diagnostic[] = []
   if (!screen.route) diagnostics.push(issue('screen', `route-${screen.id}`, `${screen.name} needs a route.`, screen.id, 'Set a route such as /login.'))
   else if (!screen.route.startsWith('/')) diagnostics.push(issue('screen', `route-${screen.id}`, `${screen.name} route must start with /.`, screen.id, 'Use a path such as /login.'))
   const features = new Set(screen.frames.map((frame) => frame.featureName))
+  const usedFeatures = new Set<string>()
+  if (screen.route && !screen.frames.some((frame) => frame.role === 'default')) diagnostics.push(issue('screen', `default-${screen.id}`, `${screen.name} owns a route but has no default frame.`, screen.id, 'Assign one canonical page frame.'))
+  if (screen.frames.some((frame) => frame.role === 'default' && frame.renderMode && frame.renderMode !== 'page')) diagnostics.push(issue('screen', `default-render-${screen.id}`, 'A routed canonical frame must render as a page; overlays belong to its group.', screen.id))
+  if (screen.frames.filter((frame) => frame.role === 'default').length > 1) diagnostics.push(issue('screen', `defaults-${screen.id}`, `${screen.name} has more than one default frame.`, screen.id, 'Choose one canonical frame.'))
   for (const frame of screen.frames) {
+    if (!frame.featureName.trim() || usedFeatures.has(frame.featureName)) diagnostics.push(issue('screen', `feature-name-${screen.id}-${frame.nodeId}`, 'Frame features must have unique, non-empty names.', screen.id))
+    usedFeatures.add(frame.featureName)
+    if (frame.parentFeature) {
+      const seen = new Set([frame.featureName])
+      let parent: string | undefined = frame.parentFeature
+      while (parent) {
+        if (!features.has(parent) || seen.has(parent)) {
+          diagnostics.push(issue('screen', `frame-parent-${screen.id}-${frame.nodeId}`, `Frame ${frame.featureName} has a missing or cyclic parent.`, screen.id, 'Choose an existing parent without a cycle.'))
+          break
+        }
+        seen.add(parent)
+        parent = screen.frames.find((item) => item.featureName === parent)?.parentFeature
+      }
+    }
     if (knownIds && !knownIds.has(frame.nodeId)) {
       diagnostics.push(issue('screen', `frame-${frame.nodeId}`, `Frame ${frame.featureName} is detached from the file.`, screen.id, 'Remove the frame or relink it to a current layer.', 'warning'))
     }
@@ -55,20 +83,24 @@ export function screenDiagnostics(project: AnnotationProject, screenId: string, 
   for (const action of screen.actions) diagnostics.push(...actionDiagnostics(project, screen.id, action, features))
   for (const binding of project.bindings.filter((item) => item.screenId === screen.id)) {
     diagnostics.push(...bindingDiagnostics(project, binding, knownIds))
+    diagnostics.push(...componentDiagnostics(project, binding, nodes?.[binding.nodeId], knownIds))
   }
   if (parents) diagnostics.push(...formDiagnostics(project, screen, parents))
+  for (const entry of annotationsForScreen(project, screen.id, parents)) diagnostics.push(...annotationDiagnostics(project, entry, screen.id, knownIds))
+  for (const gate of project.permissionGates?.filter((gate) => gate.screenId === screen.id) ?? []) diagnostics.push(...permissionDiagnostics(project, gate))
   return diagnostics
 }
 
-export function screenIsReady(project: AnnotationProject, screenId: string, knownIds?: ReadonlySet<string>, parents?: ReadonlyMap<string, string | null>): boolean {
+export function screenIsReady(project: AnnotationProject, screenId: string, knownIds?: ReadonlySet<string>, parents?: ReadonlyMap<string, string | null>, nodes?: Record<string, DesignNode>): boolean {
   const blocking = [
-    ...screenDiagnostics(project, screenId, knownIds, parents),
-    ...projectDiagnostics(project, knownIds, parents).filter((diagnostic) => diagnostic.objectId === screenId && diagnostic.scope === 'project')
+    ...screenDiagnostics(project, screenId, knownIds, parents, nodes),
+    ...projectDiagnostics(project, knownIds, parents, nodes).filter((diagnostic) => diagnostic.objectId === screenId && diagnostic.scope === 'project')
   ]
   return blocking.every((diagnostic) => diagnostic.severity !== 'error')
 }
 
 function actionDiagnostics(project: AnnotationProject, screenId: string, action: ScreenAction, features: Set<string>): Diagnostic[] {
+  if (action.steps.length === 0) return [issue('screen', `empty-action-${action.id}`, `Action ${action.name} has no steps.`, screenId, 'Add a primary action step or remove the action.')]
   return [...action.steps, ...action.onSuccess, ...action.onFailure].flatMap((step) => stepDiagnostics(project, screenId, action.name, step, features))
 }
 
@@ -141,7 +173,7 @@ function bindingDiagnostics(project: AnnotationProject, binding: AnnotationProje
     diagnostics.push(issue('binding', `field-${binding.id}`, `Input ${binding.nodeId} has no field name.`, binding.id, 'Name the form field, such as email.'))
   }
   if (binding.role === 'button' && !buttonActionReady(project, binding.screenId, screen?.actions.find((action) => action.id === binding.actionId))) {
-    diagnostics.push(issue('binding', `action-${binding.id}`, `Button ${binding.nodeId} needs one result.`, binding.id, 'Call an API, go to a screen, or set a value.'))
+    diagnostics.push(issue('binding', `action-${binding.id}`, `Button ${binding.nodeId} needs a valid action.`, binding.id, 'Call an API, go to a screen, or set a value.'))
   }
   if (binding.role === 'container' && binding.path) {
     const mapped = parseServerPath(binding.path)
@@ -150,7 +182,7 @@ function bindingDiagnostics(project: AnnotationProject, binding: AnnotationProje
       diagnostics.push(issue('binding', `path-${binding.id}`, `Layer ${binding.nodeId} is not mapped to a response on this screen.`, binding.id, 'Choose an API this screen loads, then a response field.'))
     }
   }
-  if (binding.role === 'container' && binding.actionId && !singleStep(screen?.actions.find((action) => action.id === binding.actionId))) {
+  if (binding.role === 'container' && binding.actionId && !buttonActionReady(project, binding.screenId, screen?.actions.find((action) => action.id === binding.actionId))) {
     diagnostics.push(issue('binding', `action-${binding.id}`, `Layer ${binding.nodeId} needs one result.`, binding.id, 'Call an API, go to a screen, or set a value.'))
   }
   if (binding.role === 'component' && binding.componentId && !project.components.some((component) => component.id === binding.componentId)) {
@@ -184,14 +216,10 @@ function isSubmit(project: AnnotationProject, binding: NodeBinding): boolean {
 }
 
 function buttonActionReady(project: AnnotationProject, screenId: string, action: ScreenAction | undefined): boolean {
-  if (!action || action.steps.length !== 1) return false
-  const step = action.steps[0]
-  if (!step || (step.type !== 'call' && step.type !== 'navigate' && step.type !== 'setState' && step.type !== 'feature')) return false
-  const tails = [...action.onSuccess, ...action.onFailure]
-  if (tails.some((item) => item.type !== 'navigate' && item.type !== 'feature' && item.type !== 'setState')) return false
+  if (!action || action.steps.length === 0) return false
   const screen = project.screens.find((item) => item.id === screenId)
   const features = new Set(screen?.frames.map((frame) => frame.featureName) ?? [])
-  return [step, ...tails]
+  return [...action.steps, ...action.onSuccess, ...action.onFailure]
     .flatMap((item) => stepDiagnostics(project, screenId, action.name, item, features))
     .every((item) => item.severity !== 'error')
 }

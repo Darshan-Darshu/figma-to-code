@@ -83,6 +83,8 @@ export function readSession(value: unknown): PlanningSession | null {
   return {
     ...created,
     id: value.id,
+    sourceFingerprint: typeof value.sourceFingerprint === 'string' ? value.sourceFingerprint : undefined,
+    proposedGaps: Array.isArray(value.proposedGaps) ? value.proposedGaps.filter((gap) => isRecord(gap) && typeof gap.id === 'string' && Array.isArray(gap.evidence)) as PlanningSession['proposedGaps'] : [],
     status: value.status,
     completedStages: value.completedStages.filter((item): item is string => typeof item === 'string'),
     failedStage: readFailure(value.failedStage),

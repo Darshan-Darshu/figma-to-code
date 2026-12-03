@@ -1,9 +1,43 @@
-export const ANNOTATION_SCHEMA_VERSION = 2 as const
+export const ANNOTATION_SCHEMA_VERSION = 3 as const
+
+export interface AnnotationData {
+  Swagger: { operationId: string; queryId?: string; actionId?: string; mockData?: string }
+  Interaction: {
+    trigger: 'mount' | 'click' | 'pullToRefresh' | 'change' | 'scroll' | 'submit' | 'select'
+    actionId: string
+    navigationType?: 'push' | 'modal' | 'drawer' | 'tabSwitch' | 'pop' | 'none'
+    clarifyingNote?: string
+  }
+  Permission: { requiredRoles: string[]; gateId?: string }
+  Accessibility: { accessibleName: string; role?: string }
+  Content: { description: string }
+  State: { stateType: 'loading' | 'empty' | 'error' | 'success' | 'idle'; description: string; operationId?: string }
+  API: { description: string; operationId?: string; bindingId?: string }
+  Form: { formId: string; submitActionId?: string; fieldBindingIds?: string[]; validationMode?: 'onBlur' | 'onChange' | 'onSubmit' }
+  Asset: { altText: string; exportName?: string; breakpoints?: { name: string; width: number; height: number }[]; focalPoint?: { x: number; y: number } }
+  Notes: { content: string }
+}
+
+export type AnnotationCategory = keyof AnnotationData
+
+export type NodeAnnotation = {
+  [Category in AnnotationCategory]: {
+    id: string
+    nodeId: string
+    screenId?: string
+    category: Category
+    data: AnnotationData[Category]
+    customFields: { key: string; value: string }[]
+    source: 'manual' | 'ai'
+    expanded: boolean
+  }
+}[AnnotationCategory]
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 export type SchemaType = 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array' | 'null' | 'unknown'
 export type ParameterLocation = 'path' | 'query' | 'header' | 'cookie'
-export type FrameRole = 'default' | 'loading' | 'empty' | 'error' | 'success' | 'step' | 'overlay' | 'modal' | 'drawer' | 'tab' | 'custom'
+export type FrameRole = 'default' | 'loading' | 'empty' | 'error' | 'success' | 'step' | 'overlay' | 'modal' | 'drawer' | 'popover' | 'chrome' | 'tab' | 'custom'
+export type RenderMode = 'page' | 'modal' | 'drawer' | 'popover'
 export type NodeRole = 'text' | 'input' | 'button' | 'list' | 'image' | 'form' | 'container' | 'component'
 export type NodeEvent = 'click' | 'change' | 'submit' | 'select'
 export type StoreMode = 'read' | 'write' | 'readWrite'
@@ -146,6 +180,8 @@ export interface ScreenFrame {
   nodeId: string
   role: FrameRole
   featureName: string
+  renderMode?: RenderMode
+  parentFeature?: string
 }
 
 export interface StateField {
@@ -238,6 +274,8 @@ export interface NodeBinding {
   note?: string
   tag?: string
   componentId?: string
+  componentProps?: Record<string, unknown>
+  componentSlots?: Record<string, string[]>
   selectedRuleIds: string[]
   ruleOverrides: RuleOverride[]
 }
@@ -246,6 +284,10 @@ export interface ComponentProp {
   name: string
   type: string
   tag?: string
+  required?: boolean
+  requiredSource?: 'manual' | 'catalog' | 'code'
+  defaultValue?: unknown
+  figmaProperty?: string
 }
 
 export interface ComponentContract {
@@ -254,6 +296,9 @@ export interface ComponentContract {
   figmaName?: string
   props: ComponentProp[]
   events: { name: string }[]
+  libraryKey?: string
+  slots?: { name: string; required: boolean }[]
+  codeName?: string
 }
 
 export interface ProjectDocument {
@@ -297,9 +342,31 @@ export interface AnnotationProject {
   stores: ProjectStore[]
   screens: CodeScreen[]
   bindings: NodeBinding[]
+  annotations: NodeAnnotation[]
   components: ComponentContract[]
+  roles?: RoleDefinition[]
+  permissionGates?: PermissionGate[]
+  roleSource?: { storeId: string; field: string }
   migrationWarnings: string[]
   plan: PlanRecord
+}
+
+export interface RoleDefinition {
+  id: string
+  name: string
+  description: string
+  idmClaim: string
+}
+
+export interface PermissionGate {
+  id: string
+  nodeId: string
+  screenId: string
+  scope: 'screen' | 'component'
+  requiredRoleIds: string[]
+  behavior: 'hide' | 'disable' | 'redirect' | 'fallback'
+  redirectScreenId?: string
+  fallbackComponentId?: string
 }
 
 export interface Diagnostic {
@@ -333,12 +400,14 @@ export interface IrNode {
   type: string
   text: string | null
   componentName: string | null
+  component?: import('../design.js').NodeInspect['component']
 }
 
 export interface IrBinding {
   binding: NodeBinding
   rules: AppliedRule[]
   node: IrNode | null
+  component?: { contract: ComponentContract; props: Record<string, unknown>; slots: Record<string, string[]> }
 }
 
 export interface IrScreen {
@@ -350,6 +419,7 @@ export interface IrScreen {
   state: ScreenState
   queries: ScreenQuery[]
   actions: ScreenAction[]
+  annotations?: NodeAnnotation[]
   bindings: IrBinding[]
   diagnostics: Diagnostic[]
 }

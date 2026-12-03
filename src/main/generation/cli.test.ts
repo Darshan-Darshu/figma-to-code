@@ -8,6 +8,10 @@ import { planFiles } from '../../shared/generation/snapshot.ts'
 import { loginGenerationInput } from '../../shared/generation/login-fixture.ts'
 import { writeFile, mkdir } from 'node:fs/promises'
 import { runCli } from './cli.ts'
+import { compileProjectSpec } from '../../shared/generation/spec.ts'
+import { prepareGeneration } from './prepare.ts'
+import { saveProjectFolder } from './project-folder.ts'
+import type { ChildProcess } from 'node:child_process'
 
 function groundedEnrichment() {
   return {
@@ -29,6 +33,41 @@ function groundedEnrichment() {
 }
 
 describe('runCli', () => {
+  it('plans and approves Figma-only selection and preserves the artifact when the editor reopens', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'figma-only-plan-'))
+    const blueprint = path.join(root, 'file', 'blueprint')
+    const target = path.join(root, 'app')
+    const input = loginGenerationInput()
+    input.project.screens = []; input.project.bindings = []; input.project.annotations = []
+    input.project.plan.framework = 'react'
+    input.selectedRootIds = ['2:1']
+    const screenId = compileProjectSpec(input).screens[0]!.id
+    for (const [name, contents] of Object.entries(planFiles(input, 'draft').files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, contents)
+    }
+    assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', target], { completePlan: async (messages) => {
+      if (messages[0]!.content.includes('missing project')) {
+        assert.match(messages[1]!.content, /"selectedRootIds":\["2:1"\]/)
+        assert.match(messages[1]!.content, /"status":"unlinked"/)
+      }
+      return { ok: true, body: { summary: [{ text: 'Preserve the selected Figma layout.', sources: [`screen:${screenId}`] }], decisions: [{ topic: 'routing', choice: 'Use the recorded route.', reasoning: 'The selected screen has a route.', sources: [`screen:${screenId}`] }] } }
+    } }), 0)
+    assert.equal(await runCli(['approve', '--blueprint', blueprint, '--target', target]), 0)
+    const artifact = await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8')
+    const model = JSON.parse(artifact).model
+    assert.equal(model.spec.screens.length, 1)
+    assert.deepEqual(model.spec.operations, [])
+    assert.deepEqual(input.project.screens, [])
+    await saveProjectFolder(root, 'file', target)
+    const editor = path.join(root, 'code.sh')
+    const request = { action: 'open' as const, project: input.project, design: input.design, edits: null, knownIds: [...input.knownIds!], selectedRootIds: input.selectedRootIds }
+    const opened = await prepareGeneration({ root, projectRoot: root, extensionPath: root, request, env: { FIGMA_CODE_EDITOR: editor }, exists: () => true, spawnProcess: () => ({ unref() {} }) as ChildProcess })
+    assert.equal(opened.ok, true)
+    assert.equal(await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8'), artifact)
+    assert.equal(JSON.parse(await readFile(path.join(blueprint, 'generation/generation-config.json'), 'utf8')).status, 'approved')
+  })
+
   it('scaffolds from an approved plan and then verifies the login form task', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'generation-cli-'))
     const blueprint = path.join(root, 'blueprint')
@@ -171,6 +210,16 @@ describe('runCli', () => {
     assert.equal(pointer.blueprintDir, blueprint)
     const marker = JSON.parse(await readFile(path.join(target, '.figma-plan.json'), 'utf8')) as { written: boolean }
     assert.equal(marker.written, true)
+    const artifactBefore = await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8')
+    assert.equal(await runCli(['approve', '--blueprint', blueprint, '--target', target]), 0)
+    assert.equal(await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8'), artifactBefore)
+    assert.match(await readFile(path.join(blueprint, 'PROJECT_SPEC.md'), 'utf8'), /keyboard/)
+    assert.equal(await readFile(path.join(blueprint, 'PROJECT_SPEC.md'), 'utf8'), await readFile(path.join(target, 'docs/PROJECT_SPEC.md'), 'utf8'))
+    const changed = JSON.parse(await readFile(path.join(blueprint, 'source/compile-input.json'), 'utf8'))
+    changed.design.nodes['2:2'].text = 'Changed without annotation revision'
+    await writeFile(path.join(blueprint, 'source/compile-input.json'), JSON.stringify(changed))
+    assert.equal(await runCli(['approve', '--blueprint', blueprint, '--target', target]), 1)
+    assert.equal(await runCli(['run', '--blueprint', blueprint, '--target', target]), 1)
   })
 
   it('writes the context folder without writing the plan', async () => {

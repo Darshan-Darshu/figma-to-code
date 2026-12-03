@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { compileBlueprint } from './blueprint.ts'
+import { compilePlanModel } from './model.ts'
 import { taskContext } from './context.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 
@@ -14,6 +15,7 @@ const LOGIN_IDS = [
   'login-submit',
   'error-frame',
   'success-navigation',
+  'login-section-region-email',
   'login-section-region-password',
   'login-section-region-login',
   'login-screen',
@@ -23,6 +25,23 @@ const LOGIN_IDS = [
 ]
 
 describe('compiled plan', () => {
+  it('omits mapping parents outside the selected Figma evidence', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    input.project.screens = []
+    input.project.bindings = []
+    input.project.operations = []
+    input.selectedRootIds = ['2:1']
+    const model = compilePlanModel(input)
+    const byId = new Map(model.mapping.nodes.map((node) => [node.nodeId, node]))
+    assert.ok(byId.has('2:1'))
+    assert.equal(byId.get('2:1')?.parentId, undefined)
+    assert.equal(model.mapping.nodes.every((node) => !node.parentId || byId.has(node.parentId)), true)
+
+    const annotated = compilePlanModel(loginGenerationInput())
+    assert.equal(annotated.mapping.nodes.find((node) => node.nodeId === '2:2')?.parentId, '2:1')
+  })
+
   it('keeps the login task ids and records only source criteria', () => {
     const input = loginGenerationInput()
     input.project.plan.framework = 'react'

@@ -176,7 +176,7 @@ describe('renderNodeImages', { concurrency: 1 }, () => {
     try {
       await assert.rejects(
         () => withFigmaRequestContext({ timeoutMs: 50 }, () => renderNodeImages('FileKey', ['1:2'], 'token', fetchImpl)),
-        (error: unknown) => error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
+        (error: unknown) => error instanceof FigmaApiError && error.status === 504 && error.message.includes('image render')
       )
     } finally {
       server.closeAllConnections()

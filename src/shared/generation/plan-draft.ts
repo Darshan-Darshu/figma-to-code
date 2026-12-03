@@ -1,6 +1,8 @@
 import { commandText, REACT_CREATE, REACT_DIRECTORIES, REACT_INSTALL, REACT_VERIFY } from './adapter.js'
 import { compilerPlanning, compilerSections } from './documents.js'
 import type { CompileInput, PlanModel } from './types.js'
+import { compileDesignContract } from './design-contract.js'
+import { scopedInput } from './scope.js'
 
 const NONE = 'Nothing is recorded.'
 const SECTIONS = ['screens', 'design', 'requirements', 'api', 'rules', 'components', 'architecture', 'decisions'] as const
@@ -34,6 +36,7 @@ export function planSystemPrompt(): string {
 }
 
 export function planFacts(input: CompileInput, model: PlanModel): string {
+  input = scopedInput(input)
   const ready = new Set(model.spec.screens.map((screen) => screen.id))
   const screens = model.spec.screens.map((screen) => ({
     source: annotationScreenSource(screen, input.project.screens),
@@ -42,11 +45,7 @@ export function planFacts(input: CompileInput, model: PlanModel): string {
     nodes: [
       ...screen.frames.map((frame) => ({ source: `node:${frame.nodeId}`, name: frame.name, text: frame.text, role: frame.role })),
       ...screen.fields.map((field) => ({ source: `node:${field.nodeId}`, name: field.name, text: field.label }))
-    ],
-    actions: screen.actions.map((action) => ({
-      name: action.name,
-      call: action.call ? { source: `operation:${action.call.operationId}`, method: action.call.method, path: action.call.path } : null
-    }))
+    ]
   }))
   const bindings = input.project.bindings.filter((binding) => ready.has(binding.screenId)).map((binding) => ({
     source: `binding:${binding.id}`,
@@ -55,17 +54,25 @@ export function planFacts(input: CompileInput, model: PlanModel): string {
     note: binding.note ?? '',
     path: binding.path ?? ''
   }))
-  const operations = model.spec.operations.map((operation) => ({
-    source: `operation:${operation.id}`,
-    method: operation.method,
-    path: operation.path,
-    name: operation.name
-  }))
   const plan = input.project.plan
   return JSON.stringify({
+    schemaVersion: 2,
+    scope: { selectedRootIds: input.selectedRootIds ?? model.spec.screens.flatMap((screen) => screen.frames.filter((frame) => frame.role === 'default').map((frame) => frame.nodeId)), fileKey: input.project.fileKey, designVersion: input.design?.version ?? null },
+    policy: { figmaRequired: true, annotationsOptional: true, apiOptional: true, figmaNodeRowFormat: '[id,parentId,childIds,name,kind,[x,y,width,height],text,fill,typeStyle,layout,componentName,variants,asset,positioned,radius,shadows]', missingBehavior: 'Faithful UI and grounded basic local interactions only. Do not invent backend, business rules, permissions or cross-screen flows.', unlinkedApis: 'Reference candidates only. Propose bindings for explicit individual approval; never execute unapproved mappings.' },
+    design: model.spec.screens.map((screen) => ({
+      source: `screen:${screen.id}`,
+      frames: screen.frames.map((frame) => ({
+        source: `node:${frame.nodeId}`, role: frame.role,
+        contract: planningDesignContract(input.design?.nodes, frame.nodeId, screen.id, input.design?.styles),
+        referenceAvailable: Boolean(input.design?.nodes[frame.nodeId]?.imageUrl)
+      }))
+    })),
+    behavior: model.spec.screens.map((screen) => ({ source: `screen:${screen.id}`, contract: screen })),
+    apiCatalog: input.project.operations.map((operation) => ({ source: `operation:${operation.id}`, status: model.spec.operations.some((used) => used.id === operation.id) ? 'linked' : 'unlinked', contract: operation })),
+    registries: { components: input.project.components, stores: input.project.stores, rules: input.project.rules, authProfiles: input.project.authProfiles.map((profile) => ({ id: profile.id, name: profile.name, kind: profile.kind, headerName: profile.headerName, variableRef: profile.variableRef })) },
+    sourceStatus: { annotations: input.project.bindings.length > 0 || input.project.annotations.length > 0 || model.spec.screens.some((screen) => screen.actions.length > 0 || screen.queries.length > 0), api: input.project.operations.length > 0, warnings: input.design?.warnings ?? [] },
     screens,
     bindings,
-    operations,
     rules: model.rules.map((rule) => ({ source: `rule:${rule.id}`, title: rule.title, description: rule.description, effect: rule.effect })),
     documents: input.project.documents.map((document) => ({ source: `document:${document.id}`, name: document.name, text: document.text })),
     answers: {
@@ -74,9 +81,45 @@ export function planFacts(input: CompileInput, model: PlanModel): string {
       routes: input.project.screens.filter((screen) => screen.route).map((screen) => ({ source: `answer:route:${screen.id}`, screen: screen.name, route: screen.route }))
     }
   })
+
+  function planningDesignContract(nodes: NonNullable<CompileInput['design']>['nodes'] | undefined, rootId: string, screenId: string, styles: NonNullable<CompileInput['design']>['styles']) {
+    const contract = compileDesignContract(nodes, rootId, screenId, styles)
+    if (!contract) return null
+    return {
+      screenId: contract.screenId,
+      frame: contract.frame,
+      tokens: contract.tokens,
+      nodes: contract.nodes.map((node) => [
+        node.nodeId,
+        node.parentId,
+        node.childIds,
+        node.name,
+        node.kind,
+        [node.box.x, node.box.y, node.box.width, node.box.height],
+        node.text,
+        node.fill,
+        node.typeStyle,
+        node.layout,
+        node.componentName,
+        node.variants,
+        node.asset,
+        node.positioned,
+        node.radius,
+        node.shadows
+      ])
+    }
+  }
+}
+
+function planningDesignContract(nodes: CompileInput['design'] extends infer _Design ? Record<string, import('../design.js').DesignNode> | undefined : never, rootId: string, screenId: string, styles: CompileInput['design'] extends infer _Design ? import('../design.js').FileStyle[] | undefined : never) {
+  const contract = compileDesignContract(nodes, rootId, screenId, styles)
+  if (!contract) return null
+  const { sections: _sections, ...withoutDuplicateSections } = contract
+  return withoutDuplicateSections
 }
 
 export function contextDocuments(input: CompileInput): Record<string, string> {
+  input = scopedInput(input)
   const nodes = Object.values(input.design?.nodes ?? {}).sort((left, right) => left.id.localeCompare(right.id))
   const figma = nodes.length === 0
     ? NONE
@@ -157,6 +200,7 @@ export function annotationScreenSource(screen: { id: string; name: string }, scr
 }
 
 export function sourceIds(input: CompileInput): Set<string> {
+  input = scopedInput(input)
   const sources = new Set<string>()
   for (const id of Object.keys(input.design?.nodes ?? {})) sources.add(`node:${id}`)
   for (const screen of input.project.screens) {

@@ -1,3 +1,4 @@
+import { ANNOTATION_SCHEMA_VERSION } from './types.js'
 import type {
   AnnotationProject,
   AuthProfile,
@@ -23,7 +24,7 @@ export function emptyScreenState(): ScreenState {
 
 export function emptyProject(fileKey: string): AnnotationProject {
   return {
-    schemaVersion: 2,
+    schemaVersion: ANNOTATION_SCHEMA_VERSION,
     fileKey,
     revision: 0,
     sources: [],
@@ -35,6 +36,7 @@ export function emptyProject(fileKey: string): AnnotationProject {
     stores: [],
     screens: [],
     bindings: [],
+    annotations: [],
     components: [],
     migrationWarnings: [],
     plan: emptyPlan()
@@ -90,6 +92,9 @@ export function operationReferences(project: AnnotationProject, operationId: str
       const steps = [...action.steps, ...action.onSuccess, ...action.onFailure]
       if (steps.some((step) => step.type === 'call' && step.operationId === operationId)) reasons.push(`action ${action.name}`)
     }
+  }
+  for (const entry of project.annotations) {
+    if ('operationId' in entry.data && entry.data.operationId === operationId) reasons.push(`${entry.category} annotation on ${entry.nodeId}`)
   }
   return reasons
 }
@@ -182,5 +187,5 @@ export function detachedBindings(project: AnnotationProject, knownIds: ReadonlyS
 }
 
 export function annotatedNodeIds(project: AnnotationProject, knownIds: ReadonlySet<string>): Set<string> {
-  return new Set(project.bindings.filter((binding) => knownIds.has(binding.nodeId)).map((binding) => binding.nodeId))
+  return new Set([...project.bindings, ...project.annotations].filter((entry) => knownIds.has(entry.nodeId)).map((entry) => entry.nodeId))
 }

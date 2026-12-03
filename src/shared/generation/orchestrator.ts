@@ -15,6 +15,10 @@ import { createSession, failSession, moveSession, recordAnswer, rememberStage, r
 import type { ClarificationAnswer, ClarificationQuestion, KnowledgeFile, PlanEnrichment, PlanModel, PlanningSession, PlanningStatus } from './types.js'
 import { validatePlan } from './validate.js'
 import { applyPlanUpdate } from './snapshot.js'
+import { scopedInput, scopeError } from './scope.js'
+import { sourceFingerprint } from './artifact.js'
+
+const PLANNING_FACT_LIMIT = 120_000
 
 export interface CompleteJson {
   (messages: { role: 'system' | 'user' | 'assistant'; content: string }[]): Promise<
@@ -31,6 +35,7 @@ export interface PlanEvent {
 }
 
 export interface PlanningResult {
+  model?: PlanModel
   code: number
   message: string
   input: CompileInput
@@ -51,21 +56,27 @@ export async function runPlanning(request: {
   onEvent?: (event: PlanEvent) => void
 }): Promise<PlanningResult> {
   const events: PlanEvent[] = []
-  let input = request.input
+  let input = scopedInput(request.input)
   let knowledge = request.knowledge ?? emptyKnowledge()
   let session = request.session ?? createSession(input.project.fileKey, input.project.revision)
+  let reviewedModel: PlanModel | undefined
   const emit = (event: PlanEvent) => {
     events.push(event)
     request.onEvent?.(event)
   }
   const finish = (code: number, message: string, documents: Record<string, string> | null, publish: boolean): PlanningResult => {
     emit({ event: 'done', status: session.status, message })
-    return { code, message, input, session, knowledge, documents, events, publish }
+    return { code, message, input, session, knowledge, documents, events, publish, model: reviewedModel }
   }
 
-  if (request.action !== 'replan' && request.session && request.session.specRevision !== input.project.revision) {
+  if (input.selectedRootIds !== undefined) {
+    const error = scopeError(input)
+    if (error) return finish(1, error, null, false)
+  }
+
+  if (request.action !== 'replan' && request.session && (request.session.specRevision !== input.project.revision || (request.session.sourceFingerprint && request.session.sourceFingerprint !== sourceFingerprint(input)))) {
     session = { ...request.session, status: 'stale', stale: true }
-    return finish(0, 'Annotations changed. Replan keeps accepted decisions that still apply.', null, false)
+    return finish(0, 'Figma or source context changed. Replan keeps accepted decisions that still apply.', null, false)
   }
   if (request.action === 'replan') {
     knowledge = compatibleKnowledge(knowledge, sourceIds(input))
@@ -76,7 +87,8 @@ export async function runPlanning(request: {
       status: 'initializing',
       approval: 'pending',
       completedStages: [],
-      failedStage: undefined
+      failedStage: undefined,
+      proposedGaps: []
     }
   }
   if (request.action === 'start' && session.status === 'awaiting_clarification' && session.pendingQuestions.length > 0) {
@@ -86,6 +98,7 @@ export async function runPlanning(request: {
   if (request.action === 'start' && session.status === 'approved') return finish(0, 'The plan is approved.', null, false)
   if (input.project.plan.framework !== 'react') return finish(1, 'Select a framework before approving the plan.', null, false)
   if (session.status !== 'initializing') session = { ...session, status: 'initializing' }
+  session = { ...session, sourceFingerprint: sourceFingerprint(input) }
 
   session = must(moveSession(session, 'analyzing_sources'))
   const sourceStages = [
@@ -101,7 +114,7 @@ export async function runPlanning(request: {
   session = must(moveSession(session, 'building_project_model'))
   const compiled = compilePlanModel(input, 'draft')
   session = must(moveSession(session, 'analyzing_gaps'))
-  let gaps = analyzeGaps(input, compiled, knowledge)
+  let gaps = analyzeGaps(input, compiled, knowledge).concat((session.proposedGaps ?? []).map((gap) => ({ ...gap, accepted: Boolean(gapAnswer(knowledge, gap.id)) })))
   const questions = questionsFor(gaps, input, compiled)
   const critical = unresolvedCritical(gaps)
   const skipHigh = request.action === 'continue' || request.action === 'retry'
@@ -119,13 +132,27 @@ export async function runPlanning(request: {
   }
   const complete = request.complete
   const allowed = new Set([...allowedEvidence(input), ...knowledge.entries.filter((entry) => entry.approved).map(answerSource)])
-  const facts = planningFacts(input, compiled, knowledge, request.codebase)
+  const planning = planningFacts(input, compiled, knowledge, request.codebase)
+  if (planning.text.length > PLANNING_FACT_LIMIT) {
+    const { name, size } = planning.largestSource
+    const message = `Planning context is too large (${planning.text.length} characters; limit ${PLANNING_FACT_LIMIT}). Largest source: ${name} (${size} characters). ${planningContextRemedy(name)} No evidence was removed.`
+    return failRun(session, 'architecture', message, (next) => { session = next; return finish(1, message, null, false) })
+  }
+  const facts = planning.text
   session = must(moveSession(session, 'planning_architecture'))
   emit({ event: 'stage', stage: 'gaps', status: session.status, detail: `${gaps.length} gaps` })
   const proposed = await ask(complete, gapMessages(facts), (body) => parseProposedGaps(body, allowed), session)
   session = proposed.session
   if (!proposed.ok) return failRun(session, 'gaps', proposed.message, (next) => { session = next; return finish(1, proposed.message, null, false) })
-  gaps = analyzeGaps(input, compiled, knowledge).concat(proposed.value.gaps.filter((gap) => !gaps.some((item) => item.id === gap.id)))
+  const extra = [...(session.proposedGaps ?? []), ...proposed.value.gaps].filter((gap, index, all) => all.findIndex((item) => item.id === gap.id) === index)
+  session = { ...session, proposedGaps: extra }
+  gaps = analyzeGaps(input, compiled, knowledge).concat(extra.map((gap) => ({ ...gap, accepted: Boolean(gapAnswer(knowledge, gap.id)) })))
+  const proposedQuestions = questionsFor(gaps, input, compiled)
+  if (proposedQuestions.some((question) => question.mandatory) || (!skipHigh && proposedQuestions.length)) {
+    session = { ...session, status: 'awaiting_clarification', pendingQuestions: proposedQuestions }
+    emit({ event: 'questions', status: session.status, message: proposedQuestions[0]?.title })
+    return finish(0, proposedQuestions[0]?.title ?? 'Answer the open questions.', null, false)
+  }
   session = rememberStage(session, 'gaps')
 
   emit({ event: 'stage', stage: 'architecture', status: session.status, detail: 'React' })
@@ -140,9 +167,15 @@ export async function runPlanning(request: {
   if (!architecture.ok) return failRun(session, 'architecture', architecture.message, (next) => { session = next; return finish(1, architecture.message, null, false) })
   session = rememberStage(session, 'architecture')
   session = must(moveSession(session, 'generating_specifications'))
-  const reviewed = await ask(complete, reviewMessages(facts), (body) => parseReview(body, compiled), session)
+  const draft = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: combine(understood.value.enrichment, architecture.value, []) }
+  const reviewed = await ask(complete, reviewMessages(facts, JSON.stringify(draft)), (body) => parseReview(body, compiled), session)
   session = reviewed.session
-  const notes = reviewed.ok ? reviewed.value.notes : []
+  if (!reviewed.ok) return failRun(session, 'review', reviewed.message, (next) => { session = next; return finish(1, reviewed.message, null, false) })
+  const notes = reviewed.value.notes
+  if (notes.length > 0) {
+    session = { ...session, status: 'needs_revision', reviewNotes: notes }
+    return finish(1, `Resolve the plan review: ${notes.join(' ')}`, null, false)
+  }
   const enrichment = combine(understood.value.enrichment, architecture.value, notes)
   const codebaseSummary = summarizeCodebase(request.codebase ?? { entries: [] })
   const model: PlanModel = { ...compiled, gaps, knowledge: knowledge.entries, enrichment, codebaseSummary: codebaseSummary || null }
@@ -164,6 +197,7 @@ export async function runPlanning(request: {
   session = rememberStage(session, 'validation')
   session = must(moveSession(session, 'awaiting_approval'))
   session = { ...session, artifactVersion: session.artifactVersion + 1, approval: 'pending' }
+  reviewedModel = model
   emit({ event: 'stage', stage: 'validation', status: session.status, detail: 'Valid' })
   return finish(0, validation.message, documents, true)
 }
@@ -176,9 +210,10 @@ export function applyPlanningAnswer(input: CompileInput, session: PlanningSessio
   if (notDecided && question.mandatory) return { error: 'This question needs an answer.' }
   const value = notDecided ? 'not_decided' : chosenValue(question, answer.value)
   if (!value) return { error: 'Enter an answer.' }
-  if (question.type === 'text' && question.screenIds.length > 0 && question.mandatory && !value.startsWith('/')) return { error: 'Use a path such as /login.' }
+  const routeQuestion = compilePlanModel(input).unknowns.some((unknown) => unknown.kind === 'route' && question.gapIds.includes(unknown.id))
+  if (routeQuestion && !value.startsWith('/')) return { error: 'Use a path such as /login.' }
   let project = input.project
-  if (!notDecided && question.mandatory && question.screenIds[0]) {
+  if (!notDecided && routeQuestion && question.screenIds[0]) {
     const applied = applyPlanUpdate(project, { kind: 'route', screenId: question.screenIds[0], value })
     if ('error' in applied) return applied
     project = applied.project
@@ -196,11 +231,11 @@ export function applyPlanningAnswer(input: CompileInput, session: PlanningSessio
   const updated = must(moveSession(next, 'updating_knowledge'))
   const reopened = must(moveSession(updated, 'analyzing_gaps'))
   const compiled = compilePlanModel({ ...input, project }, 'draft')
-  const gaps = analyzeGaps({ ...input, project }, compiled, saved)
+  const gaps = analyzeGaps({ ...input, project }, compiled, saved).concat((session.proposedGaps ?? []).map((gap) => ({ ...gap, accepted: Boolean(gapAnswer(saved, gap.id)) })))
   const questions = questionsFor(gaps, { ...input, project }, compiled)
   next = replaceQuestions(must(moveSession(reopened, questions.length > 0 ? 'awaiting_clarification' : 'planning_architecture')), questions)
   if (next.status === 'planning_architecture') next = { ...next, status: 'awaiting_clarification', pendingQuestions: questions }
-  return { input: { ...input, project }, session: next, knowledge: saved }
+  return { input: { ...input, project }, session: { ...next, sourceFingerprint: sourceFingerprint({ ...input, project }) }, knowledge: saved }
 }
 
 export function acceptOpenAssumptions(session: PlanningSession, knowledge: KnowledgeFile): { session: PlanningSession; knowledge: KnowledgeFile } {
@@ -286,12 +321,33 @@ function combine(understanding: PlanEnrichment, architecture: { stateManagement:
   }
 }
 
-function planningFacts(input: CompileInput, model: PlanModel, knowledge: KnowledgeFile, codebase: CodebaseSnapshot | undefined): string {
+function planningFacts(input: CompileInput, model: PlanModel, knowledge: KnowledgeFile, codebase: CodebaseSnapshot | undefined): { text: string; largestSource: { name: string; size: number } } {
   const summary = codebase ? summarizeCodebase(codebase) : ''
   const facts = JSON.parse(planFacts(input, model)) as Record<string, unknown>
   const clarifications = knowledge.entries.filter((entry) => entry.approved).map((entry) => ({ source: answerSource(entry), value: entry.value }))
   if (clarifications.length > 0) facts.clarifications = clarifications
-  return [JSON.stringify(facts), summary ? `Existing codebase:\n${summary}` : ''].filter(Boolean).join('\n\n')
+  const sources = [
+    { name: 'Figma design', value: facts.design },
+    { name: 'screen behavior and annotations', value: { behavior: facts.behavior, screens: facts.screens, bindings: facts.bindings } },
+    { name: 'API catalog', value: facts.apiCatalog },
+    { name: 'requirements documents', value: facts.documents },
+    { name: 'business rules and components', value: { rules: facts.rules, registries: facts.registries } },
+    { name: 'approved decisions', value: { answers: facts.answers, clarifications: facts.clarifications } },
+    { name: 'existing codebase', value: summary }
+  ]
+  const largestSource = sources
+    .map(({ name, value }) => ({ name, size: JSON.stringify(value).length }))
+    .sort((left, right) => right.size - left.size)[0]!
+  const text = [JSON.stringify(facts), summary ? `Existing codebase:\n${summary}` : ''].filter(Boolean).join('\n\n')
+  return { text, largestSource }
+}
+
+function planningContextRemedy(source: string): string {
+  if (source === 'Figma design' || source === 'screen behavior and annotations') return 'Select a smaller Figma frame or simplify its layer detail.'
+  if (source === 'requirements documents') return 'Shorten the attached requirements documents.'
+  if (source === 'API catalog') return 'Reduce or split the API catalog for this project.'
+  if (source === 'existing codebase') return 'Limit the existing-codebase context.'
+  return 'Reduce the largest planning evidence source.'
 }
 
 function chosenValue(question: ClarificationQuestion, value: string): string {

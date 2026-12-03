@@ -2,7 +2,7 @@ import type { CheckResult, SpecField, SpecScreen } from './types.js'
 import { regionNames } from './regions.js'
 
 export interface BrowserStep {
-  action: 'open' | 'fill' | 'click' | 'url' | 'text' | 'visible' | 'screenshot'
+  action: 'open' | 'fill' | 'check' | 'checked' | 'value' | 'click' | 'url' | 'text' | 'visible' | 'screenshot'
   url?: string
   selector?: string
   value?: string
@@ -20,18 +20,25 @@ export function diagnosticGate(baseline: string, current: string): CheckResult {
 export function browserScript(screen: SpecScreen, capture: 'default' | 'after-actions' = 'after-actions'): BrowserStep[] {
   const route = screen.route?.startsWith('/') ? screen.route : '/'
   const steps: BrowserStep[] = [{ action: 'open', url: `http://127.0.0.1:5173${route}` }]
+  for (const control of screen.localControls ?? []) {
+    const selector = `[data-local-control="${attr(control.nodeId)}"]`
+    if (control.kind === 'text-input') {
+      steps.push({ action: 'fill', selector, value: 'local@example.com' }, { action: 'value', selector, expect: 'local@example.com' })
+      steps.push({ action: 'fill', selector, value: 'edited@example.com' }, { action: 'value', selector, expect: 'edited@example.com' })
+    } else {
+      steps.push({ action: 'check', selector, value: 'true' }, { action: 'checked', selector, expect: 'true' })
+      steps.push({ action: 'check', selector, value: 'false' }, { action: 'checked', selector, expect: 'false' })
+    }
+  }
   for (const field of screen.fields) {
     steps.push({ action: 'fill', selector: `[data-field="${attr(field.path)}"]`, value: sampleValue(field) })
   }
   const action = screen.actions.find((item) => item.call) ?? screen.actions[0]
   if (action) steps.push({ action: 'click', selector: `[data-action="${attr(action.id)}"]` })
-  const success = screen.actions.flatMap((item) => item.onSuccess).find((step) => step.startsWith('navigate '))
+  const success = action?.onSuccess.find((step) => step.startsWith('navigate '))
   const successRoute = success ? success.slice('navigate '.length) : ''
   if (successRoute) steps.push({ action: 'url', expect: successRoute })
-  else if (screen.frames.some((frame) => frame.role === 'error')) {
-    const text = screen.frames.find((frame) => frame.role === 'error')?.text || 'error'
-    steps.push({ action: 'text', expect: text })
-  } else steps.push({ action: 'visible', selector: `[data-screen="${attr(screen.id)}"]`, expect: 'true' })
+  else steps.push({ action: 'visible', selector: `[data-screen="${attr(screen.id)}"]`, expect: 'true' })
   const screenshot: BrowserStep = { action: 'screenshot', path: screenshotPath(screen.id) }
   if (capture === 'default') steps.splice(1, 0, { action: 'visible', selector: `[data-screen="${attr(screen.id)}"]`, expect: 'true' }, screenshot)
   else steps.push(screenshot)

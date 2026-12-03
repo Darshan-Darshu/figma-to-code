@@ -66,7 +66,14 @@ export async function fetchFigmaFile(
   if (depth) query.set('depth', String(depth))
   const version = requestContext.getStore()?.version
   if (version) query.set('version', version)
-  return requestFileJson(`${FIGMA_API}/v1/files/${fileKey}${query.size ? `?${query}` : ''}`, token, fetchImpl)
+  return requestFileJson(`${FIGMA_API}/v1/files/${fileKey}${query.size ? `?${query}` : ''}`, token, fetchImpl, undefined, 'file metadata')
+}
+
+export interface FigmaNodeSource {
+  document: unknown
+  styles: Record<string, unknown>
+  components?: Record<string, unknown>
+  componentSets?: Record<string, unknown>
 }
 
 export async function fetchFigmaPage(
@@ -74,23 +81,56 @@ export async function fetchFigmaPage(
   pageId: string,
   version: string,
   token: string,
-  fetchImpl: typeof fetch = fetch
-): Promise<{ document: unknown; styles: Record<string, unknown> }> {
-  const query = new URLSearchParams({ ids: pageId, version })
-  const body = await requestFileJson(`${FIGMA_API}/v1/files/${fileKey}/nodes?${query}`, token, fetchImpl)
-  const entry = isRecord(body) && isRecord(body.nodes) ? body.nodes[pageId] : null
-  if (!isRecord(entry) || !isRecord(entry.document)) {
+  fetchImpl: typeof fetch = fetch,
+  pageName?: string
+): Promise<FigmaNodeSource> {
+  const label = pageName ? `page "${pageName}" structure` : 'page structure'
+  const entry = (await fetchFigmaNodes(fileKey, [pageId], version, token, fetchImpl, 6, label)).get(pageId)
+  if (!entry) {
     throw new FigmaApiError(`Figma did not return the requested page (${pageId}). Import stopped to avoid missing content.`, 502)
   }
-  return { document: entry.document, styles: isRecord(entry.styles) ? entry.styles : {} }
+  return entry
 }
 
-async function requestFileJson(url: string, token: string, fetchImpl: typeof fetch): Promise<unknown> {
+export async function fetchFigmaNodes(
+  fileKey: string,
+  nodeIds: string[],
+  version: string,
+  token: string,
+  fetchImpl: typeof fetch = fetch,
+  depth = 6,
+  timeoutLabel = 'page structure'
+): Promise<Map<string, FigmaNodeSource>> {
+  const query = new URLSearchParams({ ids: nodeIds.join(','), version, depth: String(depth) })
+  const body = await requestFileJson(`${FIGMA_API}/v1/files/${fileKey}/nodes?${query}`, token, fetchImpl, 300_000, timeoutLabel)
+  const nodes = isRecord(body) && isRecord(body.nodes) ? body.nodes : null
+  if (!nodes) throw new FigmaApiError('Figma returned an invalid node batch while loading page structure.', 502)
+  const result = new Map<string, FigmaNodeSource>()
+  for (const id of nodeIds) {
+    const entry = nodes[id]
+    if (isRecord(entry) && isRecord(entry.document)) {
+      result.set(id, {
+        document: entry.document, styles: isRecord(entry.styles) ? entry.styles : {},
+        ...(isRecord(entry.components) ? { components: entry.components } : {}),
+        ...(isRecord(entry.componentSets) ? { componentSets: entry.componentSets } : {})
+      })
+    }
+  }
+  return result
+}
+
+async function requestFileJson(
+  url: string,
+  token: string,
+  fetchImpl: typeof fetch,
+  timeoutMs?: number,
+  timeoutLabel = 'file download'
+): Promise<unknown> {
   const signal = requestContext.getStore()?.signal
   for (let attempt = 0; ; attempt += 1) {
     throwIfAborted(signal)
     try {
-      return await figmaRequest(url, token, fetchImpl)
+      return await figmaRequest(url, token, fetchImpl, timeoutMs, timeoutLabel)
     } catch (error) {
       throwIfAborted(signal)
       if (!isConnectionInterruption(error)) throw error
@@ -197,7 +237,7 @@ async function requestImageBatch(
       : `ids=${ids}&format=png&scale=${scale}&use_absolute_bounds=true`
   const version = requestContext.getStore()?.version
   if (version) query += `&version=${encodeURIComponent(version)}`
-  const body = await figmaRequest(`${FIGMA_API}/v1/images/${fileKey}?${query}`, token, fetchImpl)
+  const body = await figmaRequest(`${FIGMA_API}/v1/images/${fileKey}?${query}`, token, fetchImpl, undefined, 'image render')
   if (!isRecord(body) || !isRecord(body.images)) {
     throw new FigmaApiError('Figma returned image renders in an unexpected shape.', 502)
   }
@@ -209,7 +249,13 @@ async function requestImageBatch(
   return images
 }
 
-async function figmaRequest(url: string, token: string, fetchImpl: typeof fetch): Promise<unknown> {
+async function figmaRequest(
+  url: string,
+  token: string,
+  fetchImpl: typeof fetch,
+  timeoutMs?: number,
+  timeoutLabel = 'request'
+): Promise<unknown> {
   const context = requestContext.getStore()
   let delayMs = 1000
   for (let attempt = 0; ; attempt += 1) {
@@ -219,7 +265,10 @@ async function figmaRequest(url: string, token: string, fetchImpl: typeof fetch)
       if (remaining > 30_000) throw new FigmaApiError(RATE_LIMIT_MESSAGE, 429)
       if (remaining > 0) await delay(remaining, context?.signal)
       const started = performance.now()
-      const signal = figmaRequestSignal()
+      const signal = AbortSignal.any([
+        ...(context?.signal ? [context.signal] : []),
+        AbortSignal.timeout(timeoutMs ?? context?.timeoutMs ?? 120_000)
+      ])
       try {
         const response = await fetchImpl(url, { headers: { 'X-Figma-Token': token }, signal })
         if (response.status !== 429) return { limited: false as const, body: await readJson(response) }
@@ -234,7 +283,12 @@ async function figmaRequest(url: string, token: string, fetchImpl: typeof fetch)
         await response.body?.cancel()
         return { limited: true as const, waitMs }
       } catch (error) {
-        if (signal.aborted) throw signal.reason
+        if (signal.aborted) {
+          if (signal.reason instanceof Error && signal.reason.name === 'TimeoutError') {
+            throw new FigmaApiError(`The Figma ${timeoutLabel} request timed out. Check the network connection and retry.`, 504)
+          }
+          throw signal.reason
+        }
         throw error
       } finally {
         context?.onTiming?.(url.includes('/images/') ? 'render-api' : 'structure-api', performance.now() - started)

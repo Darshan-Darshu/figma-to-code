@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { loadProject } from '../../shared/annotation/index.js'
-import { blueprintFiles, compileBlueprint } from '../../shared/generation/blueprint.js'
 import { keepFramework, planFiles, readSnapshot } from '../../shared/generation/snapshot.js'
 import type { CompileInput, GenerationConfig, GenerationRequest, GenerationResponse, ProjectSpec } from '../../shared/generation/types.js'
 import type { DesignFile } from '../../shared/design.js'
@@ -12,6 +11,8 @@ import { compileProjectSpec } from '../../shared/generation/spec.js'
 import { readSession } from '../../shared/generation/session.js'
 import { editorMissingMessage, launchEditor, resolveEditor } from './launch.js'
 import { readProjectFolder } from './project-folder.js'
+import { scopeError } from '../../shared/generation/scope.js'
+import { artifactFiles, readArtifact, sourceFingerprint } from '../../shared/generation/artifact.js'
 
 const FILE_KEY = /^[A-Za-z0-9]+$/
 
@@ -35,23 +36,24 @@ export async function prepareGeneration(input: {
   if (loaded.corrupt || !FILE_KEY.test(loaded.project.fileKey)) return { ok: false, message: 'Annotations could not be prepared for generation.' }
   const dirs = generationDirs(input.root, loaded.project.fileKey)
   if (!dirs) return { ok: false, message: 'Annotations could not be prepared for generation.' }
-  if (input.request.action === 'open') {
-    return openEditor(input, dirs, {
-      project: loaded.project,
-      design: asDesign(input.request.design),
-      edits: asEdits(input.request.edits),
-      knownIds: new Set(input.request.knownIds)
-    })
-  }
-  const status = input.request.action === 'approve' ? 'approved' : 'draft'
-  const bundle = compileBlueprint({
+  const compileInput: CompileInput = {
     project: loaded.project,
     design: asDesign(input.request.design),
     edits: asEdits(input.request.edits),
-    knownIds: new Set(input.request.knownIds)
-  }, status)
+    knownIds: new Set(input.request.knownIds),
+    selectedRootIds: input.request.selectedRootIds ?? loaded.project.screens.flatMap((screen) => screen.frames.filter((frame) => frame.role === 'default').map((frame) => frame.nodeId))
+  }
+  const error = scopeError(compileInput)
+  if (error) return { ok: false, message: error }
+  if (input.request.action === 'approve' && input.request.selectedRootIds !== undefined) return { ok: false, message: 'Review and approve the selected Figma plan in the code editor.' }
+  if (input.request.action === 'open') {
+    return openEditor(input, dirs, compileInput)
+  }
+  const status = input.request.action === 'approve' ? 'approved' : 'draft'
+  const written = planFiles(compileInput, status)
+  const bundle = written.bundle
   if (input.request.action === 'approve' && !bundle.validation.ok) return { ok: false, message: bundle.validation.message }
-  await writeBlueprint(dirs.blueprintDir, blueprintFiles(bundle))
+  await writeBlueprint(dirs.blueprintDir, written.files)
   await copyFrames(dirs.blueprintDir, input.cacheDir, bundle.spec, asDesign(input.request.design))
   const verb = status === 'approved' ? 'Approved' : 'Wrote'
   return { ok: true, message: `${verb} the generation plan for ${bundle.spec.screens.length} screen${bundle.spec.screens.length === 1 ? '' : 's'}.`, blueprintDir: dirs.blueprintDir, targetDir: dirs.targetDir }
@@ -67,9 +69,12 @@ async function openEditor(
   const project = keepFramework(compileInput.project, previous?.project.plan.framework)
   const keptInput = project === compileInput.project ? compileInput : { ...compileInput, project }
   const session = await readPlanningSession(dirs.blueprintDir)
-  const keepApproved = stored?.config.status === 'approved' && stored.spec.revision === keptInput.project.revision && session?.approval !== 'pending'
-  const written = planFiles(keptInput, keepApproved ? 'approved' : 'draft')
+  const unchanged = previous && sourceFingerprint(previous) === sourceFingerprint(keptInput)
+  const keepApproved = unchanged && stored?.config.status === 'approved' && stored.spec.revision === keptInput.project.revision && session?.approval !== 'pending'
+  const artifact = await readFile(path.join(dirs.blueprintDir, 'planning/artifact.json'), 'utf8').then((text) => readArtifact(JSON.parse(text))).catch(() => null)
+  const written = unchanged && artifact ? artifactFiles(artifact, keptInput, keepApproved ? 'approved' : 'draft') : planFiles(keptInput, keepApproved ? 'approved' : 'draft')
   await writeBlueprint(dirs.blueprintDir, written.files)
+  if (session && !unchanged) await writeBlueprint(dirs.blueprintDir, { 'planning/session.json': `${JSON.stringify({ ...session, status: 'stale', stale: true, approval: 'pending' })}\n` })
   await copyFrames(dirs.blueprintDir, input.cacheDir, compileProjectSpec(compileInput), compileInput.design ?? null)
   const projectDir = await readProjectFolder(path.dirname(path.dirname(dirs.blueprintDir)), compileInput.project.fileKey)
   if (!projectDir) return { ok: false, message: 'Select a project folder before opening the editor.' }

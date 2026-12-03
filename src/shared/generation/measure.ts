@@ -11,6 +11,10 @@ export interface MeasuredBox {
   height: number
   fontSize?: string
   color?: string
+  backgroundColor?: string
+  text?: string
+  fontFamily?: string
+  fontWeight?: string
   paddingTop?: string
   paddingRight?: string
   paddingBottom?: string
@@ -44,6 +48,10 @@ export function parseMeasurement(text: string): MeasuredBox[] | null {
         height: numberOf(record.height),
         fontSize: stringOf(record.fontSize),
         color: stringOf(record.color),
+        backgroundColor: stringOf(record.backgroundColor),
+        text: stringOf(record.text),
+        fontFamily: stringOf(record.fontFamily),
+        fontWeight: stringOf(record.fontWeight),
         paddingTop: stringOf(record.paddingTop),
         paddingRight: stringOf(record.paddingRight),
         paddingBottom: stringOf(record.paddingBottom),
@@ -59,7 +67,10 @@ export function parseMeasurement(text: string): MeasuredBox[] | null {
 export function compareMeasurement(expected: ContractNode[], actual: MeasuredBox[]): VisualIssue[] {
   const issues: VisualIssue[] = []
   for (const node of expected) {
-    if (node.kind === 'frame') continue
+    if (actual.filter((item) => item.nodeId === node.nodeId).length > 1) {
+      issues.push({ node: node.name, property: 'identity', expected: 'one data-node element', actual: 'duplicate', delta: 'duplicate' })
+      continue
+    }
     const found = actual.find((item) => item.nodeId === node.nodeId)
     if (!found) {
       issues.push({ node: node.name, property: 'presence', expected: node.nodeId, actual: 'missing', delta: 'missing' })
@@ -101,8 +112,18 @@ function styleIssues(node: ContractNode, found: MeasuredBox): VisualIssue[] {
       issues.push({ node: node.name, property: 'fontSize', expected: `${size}px`, actual: found.fontSize || 'missing', delta: Number.isFinite(actual) ? `${actual - size}px` : 'missing' })
     }
   }
-  if (node.fill && found.color && normalizeColor(found.color) !== normalizeColor(node.fill)) {
-    issues.push({ node: node.name, property: 'color', expected: node.fill, actual: found.color, delta: 'color' })
+  const paint = node.kind === 'text' ? found.color : found.backgroundColor
+  if (node.fill && paint && normalizeColor(paint) !== normalizeColor(node.fill)) {
+    issues.push({ node: node.name, property: node.kind === 'text' ? 'color' : 'backgroundColor', expected: node.fill, actual: paint, delta: 'color' })
+  }
+  if (node.kind === 'text' && node.text != null && found.text != null && node.text !== found.text) {
+    issues.push({ node: node.name, property: 'text', expected: node.text, actual: found.text, delta: 'text' })
+  }
+  if (node.typeStyle?.fontFamily && found.fontFamily && node.typeStyle.fontFamily.toLowerCase() !== found.fontFamily.split(',')[0]!.replace(/["']/g, '').trim().toLowerCase()) {
+    issues.push({ node: node.name, property: 'fontFamily', expected: node.typeStyle.fontFamily, actual: found.fontFamily, delta: 'font' })
+  }
+  if (node.typeStyle?.fontWeight != null && found.fontWeight && node.typeStyle.fontWeight !== Number(found.fontWeight)) {
+    issues.push({ node: node.name, property: 'fontWeight', expected: String(node.typeStyle.fontWeight), actual: found.fontWeight, delta: 'font' })
   }
   if (node.layout) {
     const spaces: [string, number, string | undefined][] = [

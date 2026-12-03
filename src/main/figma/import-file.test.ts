@@ -7,6 +7,33 @@ import type { ImportProgress } from '../../shared/design.ts'
 import { importDesign, loadDesignStructure } from './import-file.ts'
 
 describe('importDesign', () => {
+  it('merges page component tables and refreshes same-version caches lacking metadata capabilities', async () => {
+    const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-metadata-'))
+    let pageRequests = 0
+    const page = { id: 'page', name: 'Page', type: 'CANVAS', children: [{ id: 'instance', name: 'Button', type: 'INSTANCE', componentId: 'main', componentProperties: { Disabled: { type: 'BOOLEAN', value: false } } }] }
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/nodes')) {
+        pageRequests += 1
+        return Response.json({ nodes: { page: { document: page, components: { main: { key: 'published-key', remote: true } } } } })
+      }
+      return Response.json({ name: 'Demo', version: '42', document: { id: 'document', name: 'Document', type: 'DOCUMENT', children: [{ ...page, children: [] }] } })
+    }
+    try {
+      const options = { url: 'https://www.figma.com/design/FileKey/Demo', token: 'fixture', fileKey: 'FileKey', cacheDir, fetchImpl, onProgress: () => undefined }
+      const first = await loadDesignStructure(options)
+      assert.equal(first.nodes.instance?.inspect?.component?.key, 'published-key')
+      const cached = await loadDesignStructure({ ...options, cachedDesign: first })
+      assert.equal(cached, first)
+      assert.equal(pageRequests, 1)
+      const oldCache = { ...first, metadataVersion: undefined }
+      const refreshed = await loadDesignStructure({ ...options, cachedDesign: oldCache })
+      assert.notEqual(refreshed, oldCache)
+      assert.equal(pageRequests, 2)
+      assert.equal(refreshed.metadataVersion, 1)
+    } finally { await rm(cacheDir, { recursive: true, force: true }) }
+  })
+
   it('batches frame requests, reports frame progress, and reuses cached renders', async () => {
     const cacheDir = await mkdtemp(path.join(tmpdir(), 'figma-import-'))
     const frames = Array.from({ length: 8 }, (_, index) => ({
@@ -52,7 +79,7 @@ describe('importDesign', () => {
       const file = await importDesign(options)
       assert.deepEqual(batches, [['2:0', '2:1', '2:2', '2:3', '2:4', '2:5'], ['2:6', '2:7']])
       assert.equal(peakDownloads, 4)
-      assert.deepEqual(progress.map((event) => event.completedFrames), [0, 1, 2, 3, 4, 5, 6, 7, 8, 8])
+      assert.deepEqual(progress.flatMap((event) => event.completedFrames === undefined ? [] : [event.completedFrames]), [0, 1, 2, 3, 4, 5, 6, 7, 8, 8])
       assert.equal(progress[0]?.completedPages, 0)
       assert.equal(progress.at(-1)?.completedPages, 1)
       assert.equal(progress.at(-1)?.totalFrames, 8)
@@ -80,7 +107,7 @@ describe('importDesign', () => {
         } })
       }
       assert.equal(url.searchParams.get('version'), '42')
-      assert.equal(url.searchParams.has('depth'), false)
+      assert.equal(url.searchParams.get('depth'), '6')
       const page = pages.find((item) => item.id === url.searchParams.get('ids'))!
       return Response.json({ nodes: { [page.id]: {
         document: { ...page, children: [{ id: `${page.id}:child`, name: 'Nested text', type: 'TEXT', characters: 'Hello' }] }
@@ -124,6 +151,39 @@ describe('importDesign', () => {
     assert.equal(file.structureComplete, true)
   })
 
+  it('hydrates deep page trees in bounded batches without dropping descendants', async () => {
+    let nodeBatchRequests = 0
+    const leaf = { id: 'leaf', name: 'Deep text', type: 'TEXT', characters: 'Preserved' }
+    const nestedFrame = { id: 'nested-frame', name: 'Nested', type: 'FRAME', children: [leaf] }
+    const branch = { id: 'branch', name: 'Branch', type: 'GROUP', children: [nestedFrame] }
+    const deepChildren = Array.from({ length: 5 }, (_, index) => ({
+      id: `level-${index + 1}`,
+      name: `Level ${index + 1}`,
+      type: 'GROUP',
+      children: [] as typeof branch[]
+    })).reduceRight((children, node) => [{ ...node, children }], [branch])
+    const page = { id: '1:1', name: 'Page', type: 'CANVAS', children: deepChildren }
+    const boundaryNode = deepChildren[0]!.children[0]!.children[0]!.children[0]!.children[0]!
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = new URL(String(input))
+      if (url.pathname.endsWith('/nodes')) {
+        nodeBatchRequests += 1
+        const ids = url.searchParams.get('ids')!.split(',')
+        if (ids.includes('level-5')) return Response.json({ nodes: { 'level-5': { document: boundaryNode } } })
+        return Response.json({ nodes: { '1:1': { document: page } } })
+      }
+      return Response.json({ name: 'Demo', version: '42', document: {
+        id: '0:0', name: 'Document', type: 'DOCUMENT', children: [{ ...page, children: [] }]
+      } })
+    }
+    const design = await loadDesignStructure({
+      url: 'https://www.figma.com/design/FileKey/Demo', token: 'token', fileKey: 'FileKey',
+      cacheDir: '/tmp/figma-cache', fetchImpl, onProgress: () => undefined
+    })
+    assert.equal(nodeBatchRequests, 2)
+    assert.equal(design.nodes.leaf?.text, 'Preserved')
+  })
+
   it('rejects missing or mismatched pages instead of silently importing partial content', async () => {
     for (const nodes of [{}, { '1:1': { document: { id: 'wrong', name: 'Wrong', type: 'CANVAS' } } }]) {
       const fetchImpl: typeof fetch = async (input) => {
@@ -139,6 +199,20 @@ describe('importDesign', () => {
         onProgress: () => undefined
       }), /Import stopped to avoid missing content/)
     }
+  })
+
+  it('identifies the page when its structure request times out', async () => {
+    const fetchImpl: typeof fetch = async (input) => {
+      if (new URL(String(input)).pathname.endsWith('/nodes')) throw new DOMException('Timed out', 'TimeoutError')
+      return Response.json({ name: 'Demo', version: '42', document: {
+        id: '0:0', name: 'Document', type: 'DOCUMENT',
+        children: [{ id: '1:1', name: 'Large page', type: 'CANVAS' }]
+      } })
+    }
+    await assert.rejects(() => loadDesignStructure({
+      url: 'https://www.figma.com/design/FileKey/Demo', token: 'token', fileKey: 'FileKey',
+      cacheDir: '/tmp/figma-cache', fetchImpl, onProgress: () => undefined
+    }), /structure of page "Large page" timed out|page "Large page" structure request timed out/)
   })
 
   it('reports which required fields are missing from the Figma file response', async () => {

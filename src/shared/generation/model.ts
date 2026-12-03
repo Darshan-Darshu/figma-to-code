@@ -6,10 +6,12 @@ import { compileDesignContract } from './design-contract.js'
 import { declarationsFromContracts, declarationsFromTokens } from './token-css.js'
 import { reactConfig } from './config.js'
 import { compileProjectSpec } from './spec.js'
+import { scopedInput } from './scope.js'
 import { compileTaskGraph } from './task-graph.js'
 import type { ApiContract, CompileInput, DesignMapping, DesignMappingNode, DesignToken, GenerationConfig, PlanModel, PlanUnknown, ProjectSpec, Requirement, RequirementSource, SpecCall, SpecField, SpecScreen } from './types.js'
 
 export function compilePlanModel(input: CompileInput, status: GenerationConfig['status'] = 'draft'): PlanModel {
+  input = scopedInput(input)
   const spec = compileProjectSpec(input)
   const plan = input.project.plan ?? { framework: null, assumptions: [], extraCriteria: [], links: [] }
   const mapping = designMapping(input, spec)
@@ -71,6 +73,10 @@ function designMapping(input: CompileInput, spec: PlanModel['spec']): DesignMapp
     const node = input.design?.nodes[id]
     return node ? [mappingNode(node)] : []
   })
+  const included = new Set(nodes.map((node) => node.nodeId))
+  for (const node of nodes) {
+    if (node.parentId && !included.has(node.parentId)) delete node.parentId
+  }
   return { schemaVersion: 1, fileKey: input.project.fileKey, nodes }
 }
 
@@ -241,6 +247,16 @@ function screenRequirements(input: CompileInput, spec: PlanModel['spec']): Requi
   const requirements: Requirement[] = []
   for (const screen of spec.screens) {
     requirements.push(layoutRequirement(screen))
+    for (const control of screen.localControls ?? []) {
+      requirements.push({
+        id: `REQ-${screen.id}-local-${control.nodeId}`,
+        title: `${control.kind} local interaction`,
+        description: `The Figma component at ${control.nodeId} supports local interaction without inferred backend behavior.`,
+        sources: [{ type: 'figma_node', id: control.nodeId }],
+        acceptanceCriteria: [control.kind === 'text-input' ? `Text entered into data-local-control="${control.nodeId}" remains editable.` : `data-local-control="${control.nodeId}" can be checked and unchecked.`],
+        screenId: screen.id
+      })
+    }
     const bindings = input.project.bindings.filter((binding) => binding.screenId === screen.id)
     for (const action of screen.actions) {
       requirements.push({

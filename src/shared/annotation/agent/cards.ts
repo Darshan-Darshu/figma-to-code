@@ -1,4 +1,5 @@
 import type { Bounds, DesignFile, DesignNode } from '../../design.js'
+import { screenCandidates } from '../../screen-discovery.js'
 
 const GENERIC_NAME = /^(rectangle|frame|group|ellipse|line|vector|image)\s+\d+$/i
 const STATE_WORDS = new Set(['error', 'empty', 'loading', 'success', 'default'])
@@ -34,12 +35,7 @@ export function controlCards(file: DesignFile, rootIds: string[]): ControlCard[]
 }
 
 export function pageFrames(file: DesignFile, pageId: string): DesignNode[] {
-  const page = file.pages.find((item) => item.id === pageId)
-  if (!page) return []
-  return page.childIds.flatMap((id) => {
-    const node = file.nodes[id]
-    return node ? [node] : []
-  })
+  return screenCandidates(file, { pageId })
 }
 
 export function stemName(name: string): string {

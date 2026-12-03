@@ -74,9 +74,11 @@ function reviewAgentList(root, relative) {
 }
 
 function reviewBrowser(input) {
-  const actions = new Set(['start', 'stop', 'open', 'fill', 'click', 'url', 'text', 'visible', 'screenshot', 'preview', 'measure'])
+  const actions = new Set(['start', 'stop', 'reset', 'errors', 'open', 'fill', 'check', 'checked', 'value', 'click', 'url', 'text', 'visible', 'screenshot', 'preview', 'measure'])
   if (!actions.has(input.action || '')) return 'Rejected browser action.'
-  if (input.url && !String(input.url).startsWith('http://127.0.0.1:5173')) return 'Rejected url.'
+  if (input.url) {
+    try { if (new URL(input.url).origin !== 'http://127.0.0.1:5173') return 'Rejected url.' } catch { return 'Rejected url.' }
+  }
   if (input.path && (!safeRelative(input.path) || !String(input.path).startsWith('.generation/screenshots/'))) return `Rejected ${input.path}.`
   return null
 }

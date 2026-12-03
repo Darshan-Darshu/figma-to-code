@@ -1,4 +1,5 @@
 import {
+  ANNOTATION_SCHEMA_VERSION,
   addManualOperation,
   addScreen,
   annotatedNodeIds,
@@ -14,6 +15,8 @@ import {
   removeDocument,
   removeScreen,
   schemaFieldPaths,
+  projectDiagnostics,
+  screenIsReady,
   valueFieldPaths,
   rulesForBinding,
   updateOperation,
@@ -24,6 +27,7 @@ import {
   type ActionStep,
   type AnnotationProject,
   type CatalogOperation,
+  type FrameRole,
   type HttpMethod,
   type NodeBinding,
   type NodeEvent,
@@ -35,6 +39,14 @@ import { NOTES_LIMIT } from '../shared/agent.js'
 import type { EditDocument } from '../shared/edit.js'
 import type { ExportNodeInput, ExportNodeResult, SpecSaveResult } from '../shared/spec.js'
 import { renderStyleLibrary } from './dev-context.js'
+import { renderAnnotationEntries, type AnnotationDraft } from './annotation-editor.js'
+import { screenCandidates } from '../shared/screen-discovery.js'
+import { annotationHistory, recordAnnotationChange, redoAnnotationChange, undoAnnotationChange } from '../shared/annotation/history.js'
+import { renderScreenActions } from './screen-actions.js'
+import { importPortableAnnotations, portableAnnotations, stableAnnotationJson } from '../shared/annotation/portable.js'
+import { compileProjectSpec } from '../shared/generation/spec.js'
+import { renderPermissionSettings } from './permission-settings.js'
+import { renderComponentEditor } from './component-editor.js'
 
 export interface AnnotationElements {
   apiList: HTMLElement
@@ -74,7 +86,7 @@ export interface AnnotationHost {
   onSelectNode?(id: string): void
   highlightNode?(id: string): void
   openAgentAnnotation(): void
-  prepareGeneration?(action: 'write' | 'approve' | 'open'): Promise<void>
+  prepareGeneration?(action: 'write' | 'approve' | 'open', selectedRootIds: string[]): Promise<void>
 }
 
 export interface Annotations {
@@ -85,7 +97,7 @@ export interface Annotations {
   setAgentBusy(busy: boolean): void
 }
 
-type Panel = 'binding' | 'pages'
+type Panel = 'binding' | 'pages' | 'components' | 'handoff' | 'settings'
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
 const EVENTS: NodeEvent[] = ['click', 'change', 'submit', 'select']
 const PIECES = ['mapping', 'validation', 'action', 'route', 'screen', 'repeat', 'custom'] as const
@@ -98,6 +110,7 @@ function isPiece(value: string): value is Piece {
 }
 export function mountAnnotations(elements: AnnotationElements, host: AnnotationHost): Annotations {
   let spec: AnnotationProject = emptyProject('')
+  let history = annotationHistory(spec)
   let nodeId: string | null = null
   let operationId: string | null = null
   let ruleId: string | null = null
@@ -111,12 +124,20 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   let framePick: string | null = null
   let apisOpen = true
   const pending = new Map<string, Set<Piece>>()
+  const annotationDrafts = new Map<string, AnnotationDraft>()
   let applying = false
   let ticket = 0
+  let projectEpoch = 0
+  let saveQueue: Promise<void> = Promise.resolve()
+  let saveError: string | null = null
   let agentBusy = false
+  let importPreview: AnnotationProject | null = null
   const openApiInput = fileInput('openapi-file')
   const postmanInput = fileInput('postman-file')
   const documentInput = fileInput('document-file')
+  const annotationInput = fileInput('annotation-package')
+  annotationInput.accept = '.json,application/json'
+  annotationInput.addEventListener('change', () => void previewAnnotationImport())
   documentInput.accept = '.txt,.md,.markdown,text/plain,text/markdown'
 
   elements.addRule.addEventListener('click', () => {
@@ -211,7 +232,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       return
     }
     void commitBehavior(origin)
-    if (origin === 'outcome') paint()
+    if (origin === 'outcome' || origin === 'frame-feature') paint()
   })
 
   elements.agentLayer.addEventListener('click', () => {
@@ -233,7 +254,13 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   }
 
   function setSpec(next: AnnotationProject): void {
-    spec = next.schemaVersion === 2 ? next : emptyProject(next.fileKey)
+    ticket += 1
+    projectEpoch += 1
+    saveError = null
+    importPreview = null
+    if (spec.fileKey !== next.fileKey) annotationDrafts.clear()
+    spec = next.schemaVersion === ANNOTATION_SCHEMA_VERSION ? next : emptyProject(next.fileKey)
+    history = recordAnnotationChange(history, spec)
     if (operationId && !spec.operations.some((operation) => operation.id === operationId)) operationId = null
     if (ruleId && !spec.rules.some((rule) => rule.id === ruleId)) ruleId = null
     if (documentId && !spec.documents.some((document) => document.id === documentId)) documentId = null
@@ -300,12 +327,53 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
 
   async function openEditor(): Promise<void> {
     if (!spec.fileKey) return
+    const file = host.file()
+    if (!file) return
+    const candidates = screenCandidates(file)
+    if (!candidates.length) { host.setStatus('Import a Figma screen before opening the editor.'); return }
+    const selectedRootIds = await new Promise<string[] | null>((resolve) => {
+      const dialog = document.createElement('dialog')
+      dialog.className = 'modal-dialog generation-scope'
+      const heading = document.createElement('h2')
+      heading.textContent = 'Select Figma screens'
+      const list = document.createElement('div')
+      list.className = 'generation-scope-list'
+      const choices = candidates.map((candidate) => {
+        const row = document.createElement('label')
+        const check = document.createElement('input')
+        check.type = 'checkbox'
+        check.value = candidate.id
+        check.checked = candidate.id === nodeId || spec.screens.some((screen) => screen.frames.some((frame) => frame.nodeId === candidate.id))
+        const text = document.createElement('span')
+        text.textContent = candidate.name
+        row.append(check, text)
+        list.append(row)
+        return check
+      })
+      const tools = document.createElement('div')
+      tools.className = 'modal-actions'
+      const cancel = document.createElement('button')
+      cancel.type = 'button'; cancel.textContent = 'Cancel'
+      const confirm = document.createElement('button')
+      confirm.type = 'button'; confirm.textContent = 'Continue'
+      const update = () => { confirm.disabled = !choices.some((choice) => choice.checked) }
+      list.addEventListener('change', update)
+      const close = (ids: string[] | null) => { dialog.close(); dialog.remove(); resolve(ids) }
+      cancel.addEventListener('click', () => close(null))
+      confirm.addEventListener('click', () => close(choices.filter((choice) => choice.checked).map((choice) => choice.value)))
+      dialog.addEventListener('cancel', (event) => { event.preventDefault(); close(null) })
+      tools.append(cancel, confirm)
+      dialog.append(heading, list, tools)
+      document.body.append(dialog)
+      update(); dialog.showModal()
+    })
+    if (!selectedRootIds) return
     const current = await window.api.projectFolder(spec.fileKey)
     if (!current.projectDir) {
       const picked = await chooseProjectFolder()
       if (!picked) return
     }
-    await host.prepareGeneration?.('open')
+    await host.prepareGeneration?.('open', selectedRootIds)
   }
 
   function paint(): void {
@@ -580,6 +648,9 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     form.append(panelTabs())
     if (panel === 'binding') form.append(bindingPanel())
     if (panel === 'pages') form.append(pagesPanel())
+    if (panel === 'components') form.append(renderComponentEditor({ project: () => spec, file: () => host.file(), nodeId, update: (project) => { spec = project; void persist(elements.behaviorForm) } }))
+    if (panel === 'handoff') form.append(handoffPanel())
+    if (panel === 'settings') form.append(renderPermissionSettings({ project: () => spec, nodeId, update: (project) => { spec = project; void persist(elements.behaviorForm) } }))
     form.append(statusLine())
     applying = false
   }
@@ -587,8 +658,8 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   function panelTabs(): HTMLElement {
     const row = document.createElement('div')
     row.className = 'anno-tabs'
-    const labels: Record<Panel, string> = { binding: 'Layer', pages: 'Screens' }
-    for (const item of ['binding', 'pages'] as const) {
+    const labels: Record<Panel, string> = { binding: 'Layer', pages: 'Screens', components: 'Components', handoff: 'Handoff', settings: 'Settings' }
+    for (const item of ['binding', 'pages', 'components', 'handoff', 'settings'] as const) {
       const tab = document.createElement('button')
       tab.type = 'button'
       tab.className = 'anno-tab'
@@ -597,6 +668,21 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       tab.textContent = labels[item]
       row.append(tab)
     }
+    for (const [action, symbol, label, available] of [
+      ['undo-annotation', '↶', 'Undo annotation change', history.past.length > 0],
+      ['redo-annotation', '↷', 'Redo annotation change', history.future.length > 0]
+    ] as const) {
+      const control = button(action, symbol)
+      control.className = 'anno-tab anno-history'
+      control.title = label
+      control.setAttribute('aria-label', label)
+      control.disabled = !available
+      row.append(control)
+    }
+    const retry = button('retry-annotation-save', 'Retry save')
+    retry.className = 'anno-tab anno-retry'
+    retry.hidden = !saveError
+    row.append(retry)
     return row
   }
 
@@ -623,6 +709,85 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     return block
   }
 
+  function handoffPanel(): HTMLElement {
+    const block = section('Handoff')
+    const file = host.file()
+    const parents = file ? new Map(Object.values(file.nodes).map((node) => [node.id, node.parentId])) : undefined
+    const diagnostics = projectDiagnostics(spec, host.knownIds(), parents, file?.nodes)
+    const ready = spec.screens.filter((screen) => screenIsReady(spec, screen.id, host.knownIds(), parents, file?.nodes)).length
+    const candidates = file ? screenCandidates(file) : []
+    const assigned = new Set(spec.screens.flatMap((screen) => screen.frames.map((frame) => frame.nodeId)))
+    block.append(factRow('Compilation', `${ready} / ${spec.screens.length} groups ready`))
+    block.append(factRow('Unassigned frames', String(candidates.filter((candidate) => !assigned.has(candidate.id)).length)))
+    for (const label of ['Runtime', 'Visual', 'Behavior', 'Accessibility']) block.append(factRow(label, 'Unverified'))
+    for (const diagnostic of diagnostics) {
+      const row = document.createElement('div')
+      row.className = 'annotation-entry-body handoff-issue'
+      row.dataset.diagnosticId = diagnostic.id
+      row.append(note(`${diagnostic.severity.toUpperCase()}: ${diagnostic.message}`))
+      const entry = spec.annotations.find((annotation) => diagnostic.id.startsWith(`annotation-${annotation.id}-`))
+      const binding = spec.bindings.find((item) => item.id === diagnostic.objectId)
+      const screen = spec.screens.find((item) => item.id === diagnostic.objectId)
+      const target = entry?.nodeId ?? binding?.nodeId ?? screen?.frames.find((frame) => frame.role === 'default')?.nodeId
+      if (target) {
+        const go = button('handoff-node', 'Go to layer')
+        go.dataset.nodeId = target
+        row.append(go)
+      }
+      block.append(row)
+    }
+    if (diagnostics.length === 0) block.append(note('No annotation diagnostics.'))
+    block.append(button('export-annotations', 'Export annotations'))
+    block.append(button('import-annotations', 'Import annotations'))
+    block.append(button('export-handoff', 'Export handoff'))
+    block.append(button('export-diagnostics', 'Export diagnostics'))
+    if (importPreview) {
+      block.append(factRow('Replacement screens', `${spec.screens.length} -> ${importPreview.screens.length}`))
+      block.append(factRow('Replacement entries', `${spec.annotations.length} -> ${importPreview.annotations.length}`))
+      block.append(button('apply-annotation-import', 'Apply replacement'))
+      block.append(button('cancel-annotation-import', 'Cancel import'))
+    }
+    return block
+  }
+
+  async function previewAnnotationImport(): Promise<void> {
+    const file = annotationInput.files?.[0]
+    annotationInput.value = ''
+    if (!file) return
+    const epoch = projectEpoch
+    try {
+      if (file.size > 10 * 1024 * 1024) throw new Error('Annotation packages must be smaller than 10 MB.')
+      const value: unknown = JSON.parse(await file.text())
+      if (epoch !== projectEpoch) return
+      importPreview = importPortableAnnotations(value, spec).project
+      panel = 'handoff'
+      paint()
+    } catch (error) {
+      if (epoch === projectEpoch) host.setStatus(error instanceof Error ? error.message : 'The annotation package could not be opened.')
+    }
+  }
+
+  function downloadAnnotations(kind: 'annotations' | 'handoff' | 'diagnostics'): void {
+    try {
+      const file = host.file()
+      const parents = file ? new Map(Object.values(file.nodes).map((node) => [node.id, node.parentId])) : undefined
+      const diagnostics = projectDiagnostics(spec, host.knownIds(), parents, file?.nodes)
+      if (kind === 'handoff' && (spec.screens.length === 0 || diagnostics.some((diagnostic) => diagnostic.severity === 'error'))) throw new Error('Handoff is blocked by annotation diagnostics. Export diagnostics for the issue report.')
+      const verification = { compilation: diagnostics.some((diagnostic) => diagnostic.severity === 'error') ? 'blocked' : 'ready', runtime: 'unverified', visual: 'unverified', behavior: 'unverified', accessibility: 'unverified' }
+      const value = kind === 'annotations' ? portableAnnotations(spec) : {
+        kind: `figma-to-code.${kind}`, formatVersion: 1, fileKey: spec.fileKey, projectRevision: spec.revision, designVersion: file?.version ?? null,
+        verification, diagnostics,
+        ...(kind === 'handoff' ? { annotations: portableAnnotations(spec), generationSpec: compileProjectSpec({ project: portableAnnotations(spec).project, design: file, edits: host.edits(), knownIds: host.knownIds() }) } : {})
+      }
+      const url = URL.createObjectURL(new Blob([stableAnnotationJson(value)], { type: 'application/json' }))
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${spec.fileKey}-${kind}.json`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (error) { host.setStatus(error instanceof Error ? error.message : 'The annotations could not be exported.') }
+  }
+
   function screenEditorPanel(): HTMLElement {
     const block = section('Screen')
     const screen = spec.screens.find((item) => item.id === chosenScreenId())
@@ -635,6 +800,32 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     block.dataset.screen = screen.id
     block.append(field('Name', textInput('screen-name', screen.name)))
     block.append(field('Route', textInput('route', screen.route ?? '', false, '/login')))
+    const frames = section('Frames and states')
+    for (const frame of screen.frames) {
+      const row = document.createElement('div')
+      row.className = 'annotation-entry-body'
+      row.dataset.frameEdit = frame.nodeId
+      const label = document.createElement('strong')
+      label.textContent = host.file()?.nodes[frame.nodeId]?.name ?? `Missing: ${frame.nodeId}`
+      row.append(label)
+      row.append(field('Feature', textInput('frame-feature', frame.featureName)))
+      row.append(field('Role', select('frame-role', ['default', 'loading', 'empty', 'error', 'success', 'step', 'overlay', 'modal', 'drawer', 'popover', 'chrome', 'tab', 'custom'], frame.role)))
+      row.append(field('Render', select('frame-render', ['page', 'modal', 'drawer', 'popover'], frame.renderMode ?? (['modal', 'drawer', 'popover'].includes(frame.role) ? frame.role : 'page'))))
+      const parents = screen.frames.filter((item) => item.nodeId !== frame.nodeId).map((item) => item.featureName)
+      row.append(field('Parent feature', select('frame-parent', ['', ...parents], frame.parentFeature ?? '', false, { '': 'None' })))
+      const remove = button('remove-frame', 'Remove frame', 'danger-button')
+      remove.dataset.frameId = frame.nodeId
+      row.append(remove)
+      frames.append(row)
+    }
+    const file = host.file()
+    const assigned = new Set(spec.screens.flatMap((item) => item.frames.map((frame) => frame.nodeId)))
+    const candidates = file ? screenCandidates(file).filter((candidate) => !assigned.has(candidate.id)) : []
+    if (candidates.length > 0) {
+      frames.append(field('Unassigned frame', select('screen-frame', candidates.map((candidate) => candidate.id), candidates[0]!.id, false, Object.fromEntries(candidates.map((candidate) => [candidate.id, candidate.name])))))
+      frames.append(button('add-frame', 'Assign frame'))
+    }
+    block.append(frames)
     const loads = document.createElement('div')
     loads.className = 'anno-card'
     const label = document.createElement('p')
@@ -651,6 +842,14 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       remove.dataset.queryId = query.id
       row.append(text, remove)
       loads.append(row)
+      const config = document.createElement('div')
+      config.className = 'annotation-entry-body'
+      config.dataset.queryEdit = query.id
+      config.append(field('Trigger', select('query-trigger', ['enter', 'dependency'], query.trigger)))
+      config.append(field('Cache', select('query-cache', ['reusable', 'always'], query.cache)))
+      const features = ['', ...screen.frames.map((frame) => frame.featureName)]
+      for (const state of ['loading', 'empty', 'success', 'error'] as const) config.append(field(`${state[0]!.toUpperCase()}${state.slice(1)} feature`, select(`query-${state}`, features, query[`${state}Feature`] ?? '', false, { '': 'None' })))
+      loads.append(config)
     }
     if (spec.operations.length === 0) loads.append(note('Add an API on the left, then choose it here.'))
     else {
@@ -658,6 +857,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       loads.append(button('add-query', 'Add API'))
     }
     block.append(loads)
+    block.append(renderScreenActions(screen.id, { project: () => spec, update: (project) => { spec = project; void persist(elements.behaviorForm) } }))
     block.append(button('remove-screen', 'Remove screen', 'danger-button'))
     return block
   }
@@ -701,6 +901,11 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       add.className = 'anno-add'
       card.append(add)
     }
+    card.append(renderAnnotationEntries(id, screenId || undefined, {
+      project: () => spec,
+      drafts: annotationDrafts,
+      update: (project) => { spec = project; void persist(elements.behaviorForm) }
+    }))
     return card
   }
 
@@ -1113,6 +1318,12 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     block.append(field('Action', select('event', EVENTS, eventName, false, { click: 'onClick', change: 'onChange', submit: 'onSubmit', select: 'onSelect' })))
     const screen = spec.screens.find((item) => item.id === screenId)
     const action = screen?.actions.find((item) => item.id === binding?.actionId)
+    if (action && (action.steps.length !== 1 || action.onSuccess.length > 0 || action.onFailure.length > 0 || action.precondition || action.steps.some((item) => item.type === 'call' && item.requestMap.length > 0))) {
+      block.dataset.preserveAction = action.id
+      block.append(note(`${action.name}: ${action.steps.length} steps, ${action.onSuccess.length} success steps, ${action.onFailure.length} failure steps.`))
+      block.append(button('edit-screen-actions', 'Edit action chain'))
+      return
+    }
     const step = action?.steps.length === 1 ? action.steps[0] : undefined
     const outcome = step?.type === 'call' || step?.type === 'navigate' || step?.type === 'setState' ? step.type : ''
     block.append(field('Result', select('outcome', ['', 'call', 'navigate', 'setState'], outcome, false, { '': 'None', call: 'Call an API', navigate: 'Go to a screen', setState: 'Set a value' })))
@@ -1156,6 +1367,28 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (!(target instanceof HTMLElement) || applying) return
     const action = target.dataset.action
     const panelName = target.dataset.panel
+    if (action === 'export-annotations' || action === 'export-handoff' || action === 'export-diagnostics') { downloadAnnotations(action === 'export-annotations' ? 'annotations' : action === 'export-handoff' ? 'handoff' : 'diagnostics'); return }
+    if (action === 'import-annotations') { annotationInput.click(); return }
+    if (action === 'handoff-node' && target.dataset.nodeId) { host.onSelectNode?.(target.dataset.nodeId); return }
+    if (action === 'cancel-annotation-import') { importPreview = null; paint(); return }
+    if (action === 'apply-annotation-import' && importPreview) {
+      spec = { ...importPreview, revision: spec.revision }
+      importPreview = null
+      annotationDrafts.clear()
+      void persist(elements.behaviorForm)
+      paint()
+      return
+    }
+    if (action === 'retry-annotation-save') { void persist(elements.behaviorForm, false); return }
+    if (action === 'edit-screen-actions') { contextScreenId = activeScreenId(); panel = 'pages'; screenEditor = true; paint(); return }
+    if (action === 'undo-annotation' || action === 'redo-annotation') {
+      history = action === 'undo-annotation' ? undoAnnotationChange(history, spec.revision) : redoAnnotationChange(history, spec.revision)
+      spec = structuredClone(history.present)
+      annotationDrafts.clear()
+      void persist(elements.behaviorForm, false)
+      paint()
+      return
+    }
     if (target.dataset.rolePick) {
       const input = elements.behaviorForm.querySelector<HTMLInputElement>('[name="role"]')
       if (input) input.value = target.dataset.rolePick
@@ -1163,7 +1396,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       paint()
       return
     }
-    if (panelName === 'binding' || panelName === 'pages') {
+    if (panelName === 'binding' || panelName === 'pages' || panelName === 'components' || panelName === 'handoff' || panelName === 'settings') {
       panel = panelName
       paint()
       return
@@ -1232,6 +1465,10 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (action === 'remove-query' && target.dataset.queryId) {
       const current = spec.screens.find((item) => item.id === chosenScreenId())
       if (!current) return
+      if (spec.annotations.some((entry) => entry.category === 'Swagger' && entry.data.queryId === target.dataset.queryId)) {
+        host.setStatus('This query is referenced by an annotation. Remove that reference first.')
+        return
+      }
       spec = updateScreen(spec, { ...current, queries: current.queries.filter((query) => query.id !== target.dataset.queryId) })
       void persist(elements.behaviorForm)
       paint()
@@ -1239,7 +1476,32 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
     const card = target.closest<HTMLElement>('[data-screen]')
     const screen = card ? spec.screens.find((item) => item.id === card.dataset.screen) : undefined
+    if (action === 'add-frame' && screen) {
+      const id = valueOf(card!, 'screen-frame')
+      if (!id || spec.screens.some((item) => item.frames.some((frame) => frame.nodeId === id))) return
+      const existing = screen.frames.some((frame) => frame.role === 'default')
+      const base = existing ? slug(host.file()?.nodes[id]?.name ?? 'state') : 'default'
+      let featureName = base
+      let index = 2
+      while (screen.frames.some((frame) => frame.featureName === featureName)) featureName = `${base}-${index++}`
+      spec = updateScreen(spec, { ...screen, frames: [...screen.frames, { nodeId: id, role: existing ? 'custom' : 'default', featureName }] })
+      void persist(elements.behaviorForm)
+      paint()
+      return
+    }
+    if (action === 'remove-frame' && screen && target.dataset.frameId) {
+      const frame = screen.frames.find((item) => item.nodeId === target.dataset.frameId)
+      if (!frame) return
+      const referenced = screen.frames.some((item) => item.parentFeature === frame.featureName) || screen.actions.some((item) => [...item.steps, ...item.onSuccess, ...item.onFailure].some((step) => step.type === 'feature' && step.featureName === frame.featureName)) || screen.queries.some((query) => [query.loadingFeature, query.emptyFeature, query.successFeature, query.errorFeature].includes(frame.featureName))
+      if (referenced) { host.setStatus('This frame is referenced by a state, query or action. Remove those references first.'); return }
+      spec = updateScreen(spec, { ...screen, frames: screen.frames.filter((item) => item.nodeId !== frame.nodeId) })
+      void persist(elements.behaviorForm)
+      paint()
+      return
+    }
     if (action === 'remove-screen' && screen) {
+      const referenced = spec.annotations.some((entry) => entry.screenId === screen.id) || spec.screens.some((item) => item.actions.some((action) => [...action.steps, ...action.onSuccess, ...action.onFailure].some((step) => step.type === 'navigate' && step.screenId === screen.id)))
+      if (referenced) { host.setStatus('This screen is referenced by annotations or navigation. Remove those references first.'); return }
       if (contextScreenId === screen.id) {
         contextScreenId = null
         screenEditor = false
@@ -1289,7 +1551,23 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const screen = spec.screens.find((item) => item.id === header?.dataset.screenHeader)
     if (!header || !screen) return
     const route = valueOf(header, 'route').trim()
-    spec = updateScreen(spec, { ...screen, name: valueOf(header, 'screen-name').trim() || screen.name, route: route || null })
+    const renames = new Map<string, string>()
+    const frames = screen.frames.map((frame) => {
+      const row = [...header.querySelectorAll<HTMLElement>('[data-frame-edit]')].find((item) => item.dataset.frameEdit === frame.nodeId)
+      if (!row) return frame
+      const featureName = valueOf(row, 'frame-feature').trim()
+      if (featureName !== frame.featureName) renames.set(frame.featureName, featureName)
+      return { ...frame, featureName, role: valueOf(row, 'frame-role') as FrameRole, renderMode: valueOf(row, 'frame-render') as 'page' | 'modal' | 'drawer' | 'popover', parentFeature: valueOf(row, 'frame-parent') || undefined }
+    })
+    const renamed = (feature: string | undefined): string | undefined => feature ? renames.get(feature) ?? feature : undefined
+    const queries = screen.queries.map((query) => {
+      const row = [...header.querySelectorAll<HTMLElement>('[data-query-edit]')].find((item) => item.dataset.queryEdit === query.id)
+      if (!row) return query
+      return { ...query, trigger: valueOf(row, 'query-trigger') as 'enter' | 'dependency', cache: valueOf(row, 'query-cache') as 'reusable' | 'always', loadingFeature: renamed(valueOf(row, 'query-loading')), emptyFeature: renamed(valueOf(row, 'query-empty')), successFeature: renamed(valueOf(row, 'query-success')), errorFeature: renamed(valueOf(row, 'query-error')) }
+    })
+    const steps = (items: ActionStep[]): ActionStep[] => items.map((step) => step.type === 'feature' ? { ...step, featureName: renamed(step.featureName) ?? step.featureName } : step)
+    const actions = screen.actions.map((action) => ({ ...action, steps: steps(action.steps), onSuccess: steps(action.onSuccess), onFailure: steps(action.onFailure) }))
+    spec = updateScreen(spec, { ...screen, frames: frames.map((frame) => ({ ...frame, parentFeature: renamed(frame.parentFeature) })), queries, actions, name: valueOf(header, 'screen-name').trim() || screen.name, route: route || null })
   }
 
   function saveBinding(): boolean {
@@ -1320,7 +1598,9 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const previousFeature = featureNameOf(screenId, previousAction)
     const savedClick = clickPiece(existing)
     let actionId: string | undefined
-    if (action && outcome) actionId = writeButtonAction(action, screenId, previousAction, event, id)
+    const preservedAction = action?.querySelector<HTMLElement>('[data-preserve-action]')?.dataset.preserveAction
+    if (preservedAction) actionId = preservedAction
+    else if (action && outcome) actionId = writeButtonAction(action, screenId, previousAction, event, id)
     else if (route) actionId = keepOrWriteRoute(route, screenId, previousAction, id, savedClick)
     else if (state) actionId = keepOrWriteState(state, screenId, previousAction, id, savedClick)
     else retireAction(screenId, previousAction, id)
@@ -1330,7 +1610,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     const repeatOf = repeat ? serverField(valueOf(repeat, 'repeat-field')) : undefined
     const custom = card.querySelector<HTMLElement>('[data-piece="custom"]')
     const note = custom ? valueOf(custom, 'note').trim() || undefined : undefined
-    if (!path && !actionId && selectedRuleIds.length === 0 && !repeatOf && !note) {
+    if (!path && !actionId && selectedRuleIds.length === 0 && !repeatOf && !note && !existing?.componentId) {
       if (existing) spec = clearBinding(spec, id)
       return
     }
@@ -1338,7 +1618,10 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       id: existing?.id ?? createId('bind'),
       nodeId: id,
       screenId,
-      role: 'container',
+      role: existing?.role ?? 'container',
+      componentId: existing?.componentId,
+      componentProps: existing?.componentProps,
+      componentSlots: existing?.componentSlots,
       path,
       actionId,
       event: actionId ? event : undefined,
@@ -1492,16 +1775,42 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
   }
 
-  async function persist(form: HTMLFormElement): Promise<void> {
+  async function persist(form: HTMLFormElement, record = true): Promise<void> {
+    if (record) history = recordAnnotationChange(history, spec)
+    const undo = elements.behaviorForm.querySelector<HTMLButtonElement>('[data-action="undo-annotation"]')
+    const redo = elements.behaviorForm.querySelector<HTMLButtonElement>('[data-action="redo-annotation"]')
+    if (undo) undo.disabled = history.past.length === 0
+    if (redo) redo.disabled = history.future.length === 0
     const current = ++ticket
-    const saved = await host.saveSpec(spec)
-    if (current !== ticket) return
+    const epoch = projectEpoch
+    const snapshot = structuredClone(spec)
+    const task = saveQueue.then(async () => {
+      if (epoch !== projectEpoch) return null
+      try {
+        const saved = await host.saveSpec({ ...snapshot, revision: spec.revision })
+        if (epoch === projectEpoch && saved.ok) {
+          spec = { ...spec, revision: saved.revision }
+          history = { ...history, present: { ...history.present, revision: saved.revision } }
+        }
+        return saved
+      } catch (error) {
+        return { ok: false as const, message: error instanceof Error ? error.message : 'The annotations could not be saved.' }
+      }
+    })
+    saveQueue = task.then(() => undefined)
+    const saved = await task
+    if (!saved || current !== ticket || epoch !== projectEpoch) return
+    const retry = elements.behaviorForm.querySelector<HTMLButtonElement>('[data-action="retry-annotation-save"]')
     if (!saved.ok) {
+      saveError = saved.message
+      if (retry) retry.hidden = false
       host.setStatus(saved.message)
       setStatus(form, saved.message)
       return
     }
-    spec = { ...spec, revision: saved.revision }
+    saveError = null
+    if (retry) retry.hidden = true
+    setStatus(form, '')
     host.onChange()
     renderOperations()
   }
@@ -1817,6 +2126,7 @@ function note(text: string): HTMLElement {
 function field(labelText: string, control: HTMLElement): HTMLElement {
   const label = document.createElement('label')
   label.className = 'spec-field'
+  control.setAttribute('aria-label', labelText)
   const span = document.createElement('span')
   span.textContent = labelText
   label.append(span, control)
@@ -1837,10 +2147,11 @@ function select(name: string, values: string[], selected: string, disabled = fal
   const element = document.createElement('select')
   element.name = name
   element.disabled = disabled
-  for (const value of values) {
+  const options = selected && !values.includes(selected) ? [...values, selected] : values
+  for (const value of options) {
     const option = document.createElement('option')
     option.value = value
-    option.textContent = labels[value] ?? (value || 'None')
+    option.textContent = labels[value] ?? (values.includes(value) ? value || 'None' : `Missing: ${value}`)
     option.selected = value === selected
     element.append(option)
   }

@@ -27,6 +27,24 @@ describe('generation gates', () => {
     assert.equal(steps.at(-1)?.path, '.generation/screenshots/screen-login.png')
   })
 
+  it('checks editable values and both toggle states after capturing the initial design', () => {
+    const screen = compileProjectSpec(loginGenerationInput()).screens[0]!
+    screen.localControls = [{ nodeId: 'input', kind: 'text-input', source: 'figma-component' }, { nodeId: 'toggle', kind: 'toggle', source: 'figma-component' }]
+    const steps = browserScript(screen, 'default')
+    assert.equal(steps.findIndex((step) => step.action === 'screenshot') < steps.findIndex((step) => step.action === 'check'), true)
+    assert.deepEqual(steps.filter((step) => step.action === 'checked').map((step) => step.expect), ['true', 'false'])
+    assert.deepEqual(steps.filter((step) => step.action === 'value').map((step) => step.expect), ['local@example.com', 'edited@example.com'])
+  })
+
+  it('does not borrow navigation from a different action or assume an error frame is the happy path', () => {
+    const screen = compileProjectSpec(loginGenerationInput()).screens[0]!
+    screen.actions[0]!.onSuccess = []
+    screen.actions.push({ ...screen.actions[0]!, id: 'other', onSuccess: ['navigate /other'] })
+    const steps = browserScript(screen)
+    assert.equal(steps.some((step) => step.expect === '/other'), false)
+    assert.equal(steps.some((step) => step.action === 'text' && step.expect?.includes('Invalid')), false)
+  })
+
   it('rejects a judge response that is not a match object', () => {
     assert.equal(parseScreenshotJudge({ match: false, differences: ['Spacing'] })?.match, false)
     assert.equal(parseScreenshotJudge({ differences: [] }), null)

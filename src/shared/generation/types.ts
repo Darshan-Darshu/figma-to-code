@@ -1,5 +1,5 @@
 import type { CompileInput } from '../annotation/compile.js'
-import type { PlanAssumption, PlanCriterion, PlanLink } from '../annotation/types.js'
+import type { ActionStep, AppliedRule, BusinessRule, CatalogOperation, ComponentContract, IrBinding, NodeAnnotation, PermissionGate, PlanAssumption, PlanCriterion, PlanLink, ProjectStore, RenderMode, RoleDefinition, RuleOverride, ScreenQuery, ScreenState } from '../annotation/types.js'
 
 export type { CompileInput, PlanAssumption, PlanCriterion, PlanLink }
 
@@ -19,6 +19,8 @@ export interface SpecFrame {
   bounds: SpecBounds | null
   fontSize: number | null
   fill: string | null
+  renderMode?: RenderMode
+  parentFeature?: string
 }
 
 export interface SpecField {
@@ -28,6 +30,7 @@ export interface SpecField {
   path: string
   required: boolean
   format: string | null
+  rules?: AppliedRule[]
 }
 
 export interface SpecMap {
@@ -49,6 +52,10 @@ export interface SpecAction {
   call: SpecCall | null
   onSuccess: string[]
   onFailure: string[]
+  precondition?: string
+  steps?: ActionStep[]
+  successSteps?: ActionStep[]
+  failureSteps?: ActionStep[]
 }
 
 export interface SpecQuery {
@@ -58,6 +65,12 @@ export interface SpecQuery {
   method: string
   path: string
   requestMap: SpecMap[]
+  trigger?: ScreenQuery['trigger']
+  cache?: ScreenQuery['cache']
+  loadingFeature?: string
+  emptyFeature?: string
+  successFeature?: string
+  errorFeature?: string
 }
 
 export interface SpecVisibleLabel {
@@ -93,6 +106,7 @@ export interface SpecRegion {
 }
 
 export interface SpecScreen {
+  localControls?: { nodeId: string; kind: 'text-input' | 'toggle'; source: 'figma-component' }[]
   id: string
   name: string
   route: string | null
@@ -102,6 +116,11 @@ export interface SpecScreen {
   actions: SpecAction[]
   visibleText: SpecVisibleLabel[]
   regions?: SpecRegion[]
+  state?: ScreenState
+  bindings?: IrBinding[]
+  annotations?: NodeAnnotation[]
+  ruleOverrides?: RuleOverride[]
+  permissions?: { gates: PermissionGate[]; roles: RoleDefinition[]; source: { storeId: string; field: string } | null }
 }
 
 export interface SpecOperation {
@@ -114,6 +133,7 @@ export interface SpecOperation {
   responseFields: string[]
   successStatuses: string[]
   errorStatuses: string[]
+  contract?: CatalogOperation
 }
 
 export interface SpecGap {
@@ -129,6 +149,9 @@ export interface ProjectSpec {
   screens: SpecScreen[]
   operations: SpecOperation[]
   gaps: SpecGap[]
+  stores?: ProjectStore[]
+  components?: ComponentContract[]
+  rules?: BusinessRule[]
 }
 
 export interface ShellCommand {
@@ -142,6 +165,8 @@ export interface ConfigFile {
 }
 
 export interface GenerationConfig {
+  artifactId?: string
+  sourceFingerprint?: string
   schemaVersion: 1
   specRevision: number
   framework: string
@@ -186,6 +211,7 @@ export interface GenerationRequest {
   design: unknown
   edits: unknown
   knownIds: string[]
+  selectedRootIds?: string[]
 }
 
 export type GenerationResponse =
@@ -428,6 +454,8 @@ export interface FailedStage {
 }
 
 export interface PlanningSession {
+  sourceFingerprint?: string
+  proposedGaps?: ProjectGap[]
   schemaVersion: 1
   id: string
   fileKey: string

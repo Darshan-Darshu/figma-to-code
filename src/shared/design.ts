@@ -41,12 +41,13 @@ export interface DesignFile {
   warnings: string[]
   styles?: FileStyle[]
   structureComplete?: boolean
+  metadataVersion?: number
 }
 
 export type DesignPaint =
   | { type: 'solid'; color: string }
   | { type: 'gradient'; stops: { color: string; position: number }[] }
-  | { type: 'image' }
+  | { type: 'image'; imageRef?: string }
 
 export type DesignEffect =
   | { type: 'shadow'; color: string | null; offsetX: number; offsetY: number; blur: number; spread: number }
@@ -108,6 +109,16 @@ export interface NodeInspect {
   layout: NodeLayout | null
   componentName: string | null
   variants: { name: string; value: string }[]
+  component?: {
+    id: string | null
+    key: string | null
+    setId: string | null
+    remote: boolean | null
+    properties: { name: string; type: string | null; value: unknown }[]
+    definitions: { name: string; type: string | null; defaultValue?: unknown; variantOptions?: string[] }[] | null
+  }
+  exportSettings?: { format: string; suffix: string; constraint?: { type: string; value: number } }[]
+  prototype?: { transitionNodeId?: string; transitionDuration?: number; transitionEasing?: string; reactions?: unknown[] }
 }
 
 export interface ImageUpdate {

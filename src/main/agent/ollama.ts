@@ -114,7 +114,7 @@ async function jsonTurn(
     const configError = vertexConfigurationError(provider)
     if (configError) return { ok: false, message: configError, retry: false }
     try {
-      const content = await generateVertexText(messages, provider.vertexTextModel, { json: true, signal: AbortSignal.timeout(TIMEOUT_MS) })
+      const content = await generateVertexText(messages, provider.vertexTextModel, { json: true, signal: AbortSignal.timeout(provider.vertexPlanningTimeoutMs) })
       if (!content) return { ok: false, message: 'Vertex AI did not return a plan.', retry: true }
       try {
         return { ok: true, body: JSON.parse(stripFences(content)) }
@@ -165,7 +165,7 @@ export async function completePlanDraft(
     const configError = vertexConfigurationError(provider)
     if (configError) return { ok: false, message: configError }
     try {
-      const content = await generateVertexText(messages, provider.vertexTextModel, { json: true, signal: AbortSignal.timeout(TIMEOUT_MS) })
+      const content = await generateVertexText(messages, provider.vertexTextModel, { json: true, signal: AbortSignal.timeout(provider.vertexPlanningTimeoutMs) })
       if (!content) return { ok: false, message: 'Vertex AI did not return a plan.' }
       try {
         return { ok: true, body: JSON.parse(stripFences(content)) }

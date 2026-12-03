@@ -22,6 +22,10 @@ import { readSession, sessionText } from '../../shared/generation/session.js'
 import { buildPlanStatus } from '../../shared/generation/panel.js'
 import { allowFolderGeneration, applyPlanResult, approveFolderPlan, beginFolderPlan, bindApprovedFolder, shouldBeginFolderPlan, undoFolderPlan } from '../../shared/generation/folder-plan.js'
 import { generationAllowed } from '../../shared/generation/config.js'
+import { artifactFiles, createArtifact, readArtifact, sourceFingerprint, type PlanningArtifact } from '../../shared/generation/artifact.js'
+import { effectiveDesign } from '../../shared/generation/effective-design.js'
+import { taskContext } from '../../shared/generation/context.js'
+import { scopedInput } from '../../shared/generation/scope.js'
 import type { CodebaseSnapshot } from '../../shared/generation/codebase.js'
 import type { DesignFile } from '../../shared/design.js'
 import type { CompileInput, CompleteTurn, GenerationConfig, KnowledgeFile, PlanningSession, ProjectSpec, RunCommand, TaskContext, TaskGraph } from '../../shared/generation/types.js'
@@ -125,14 +129,20 @@ async function planCommand(command: string, blueprint: string, flags: Record<str
     }
     input = { ...input, project: applied.project }
     await writePlan(blueprint, planFiles(input, 'draft').files)
+    const session = await readSessionFile(blueprint)
+    if (session?.enrichment) await writePlan(blueprint, { 'planning/session.json': sessionText({ ...session, status: 'stale', stale: true, approval: 'pending' }) })
   }
   if (command === 'approve') {
-    const compiled = planFiles(input, 'approved')
+    const artifact = await readArtifactFile(blueprint)
+    if (existsSync(path.join(blueprint, 'planning/artifact.json')) && !artifact) { process.stderr.write('The reviewed artifact is invalid. Replan before approving.\n'); return 1 }
+    const compiled = artifact ? artifactFiles(artifact, input, 'approved') : planFiles(input, 'approved')
     if (!compiled.bundle.validation.ok) {
       process.stderr.write(`${compiled.bundle.validation.message}\n`)
       return 1
     }
     const session = await readSessionFile(blueprint)
+    if ((input.selectedRootIds !== undefined || session?.enrichment) && !artifact) { process.stderr.write('Review a generated plan before approving.\n'); return 1 }
+    if (artifact && session?.status !== 'awaiting_approval' && session?.status !== 'approved') { process.stderr.write('Finish reviewing the current plan before approving.\n'); return 1 }
     if (session?.pendingQuestions.some((question) => question.mandatory && !session.answers.some((answer) => answer.questionId === question.id))) {
       process.stderr.write('Answer the open questions before approving the plan.\n')
       return 1
@@ -148,6 +158,8 @@ async function planCommand(command: string, blueprint: string, flags: Record<str
         return 1
       }
       await writePlan(blueprint, compiled.files)
+      if (!await writeDocs(flags.target, compiled.bundle.documents)) return 1
+      await writeFile(path.join(flags.target, '.figma-plan.json'), `${JSON.stringify({ written: true, artifactId: artifact?.id })}\n`)
       await writePlan(blueprint, { 'planning/session.json': sessionText(decided.session) })
       process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, true))}\n`)
       return 0
@@ -199,7 +211,7 @@ async function runPlanCommand(blueprint: string, target: string, flags: Record<s
   const input = await withSavedFramework(blueprint, loaded)
   const action = flags.replan === 'true' ? 'replan' : flags.retry === 'true' ? 'retry' : flags.continue === 'true' ? 'continue' : 'start'
   let session = await readSessionFile(blueprint)
-  const revisionChanged = session !== null && action !== 'replan' && session.specRevision !== input.project.revision
+  const revisionChanged = session !== null && action !== 'replan' && (session.specRevision !== input.project.revision || Boolean(session.sourceFingerprint && session.sourceFingerprint !== sourceFingerprint(input)))
   if (!revisionChanged && session && action === 'start' && !shouldBeginFolderPlan(session, target, action)) {
     process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, true))}\n`)
     return 0
@@ -221,20 +233,20 @@ async function runPlanCommand(blueprint: string, target: string, flags: Record<s
       process.stdout.write(`${JSON.stringify(event)}\n`)
     }
   })
-  const published = Boolean(result.publish && result.documents)
+  const published = Boolean(result.publish && result.documents && result.model)
   const next = applyPlanResult(result.session, target, published, result.code)
-  if (published && result.documents) {
+  if (published && result.documents && result.model) {
     try {
       await linkProjectFolder(blueprint, target)
     } catch (error) {
       process.stderr.write(`${error instanceof Error ? error.message : 'The plan could not be written.'}\n`)
       return 1
     }
-    const files = planFiles(result.input, 'draft').files
-    for (const [name, contents] of Object.entries(result.documents)) files[name] = contents
+    const artifact = createArtifact(result.input, result.model)
+    const files = artifactFiles(artifact, result.input, 'draft').files
     await writePlan(blueprint, files)
     if (!await writeDocs(target, result.documents)) return 1
-    await writeFile(path.join(target, '.figma-plan.json'), `${JSON.stringify({ written: true }, null, 2)}\n`)
+    await writeFile(path.join(target, '.figma-plan.json'), `${JSON.stringify({ written: true, artifactId: artifact.id }, null, 2)}\n`)
   }
   if (!published && result.code !== 0 && next.approval === 'approved' && next.approvedFolder) await setConfigStatus(blueprint, 'approved')
   await writePlan(blueprint, {
@@ -286,16 +298,25 @@ async function decisionCommand(blueprint: string, flags: Record<string, string>)
     sources: (flags.sources ?? '').split(',').map((item) => item.trim()).filter(Boolean)
   })
   await writePlan(blueprint, { 'planning/knowledge.json': knowledgeText(knowledge) })
+  const session = await readSessionFile(blueprint)
+  if (session?.enrichment) {
+    await writePlan(blueprint, { 'planning/session.json': sessionText({ ...session, status: 'stale', stale: true, approval: 'pending' }) })
+    await setConfigStatus(blueprint, 'draft')
+  }
   process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, await storedStatus(blueprint, input.project.revision) === 'approved'))}\n`)
   return 0
 }
 
 async function panelStatus(blueprint: string, input: CompileInput, approved: boolean) {
-  const compiled = planFiles(input, await storedStatus(blueprint, input.project.revision))
-  const session = await readSessionFile(blueprint)
+  input = scopedInput(input)
+  const artifact = await readArtifactFile(blueprint)
+  const status = await storedStatus(blueprint, input.project.revision)
+  const compiled = artifact ? artifactFiles(artifact, input, status) : planFiles(input, status)
+  let session = await readSessionFile(blueprint)
+  if (session?.sourceFingerprint && session.sourceFingerprint !== sourceFingerprint(input)) session = { ...session, status: 'stale', stale: true, approval: 'pending' }
   const knowledge = await readKnowledgeFile(blueprint)
   const docFiles = Object.keys(compiled.files).filter((file) => file.endsWith('.md'))
-  return buildPlanStatus(input, compiled.bundle.model, compiled.bundle.validation, session, knowledge.entries, docFiles, approved && compiled.bundle.validation.ok)
+  return buildPlanStatus(input, compiled.bundle.model, compiled.bundle.validation, session, knowledge.entries, docFiles, approved && compiled.bundle.validation.ok && !session?.stale)
 }
 
 async function readSessionFile(blueprint: string): Promise<PlanningSession | null> {
@@ -499,12 +520,29 @@ function diskWorkspace(target: string, run: RunCommand): AgentWorkspace {
   }
 }
 
+async function readArtifactFile(blueprint: string): Promise<PlanningArtifact | null> {
+  try { return readArtifact(JSON.parse(await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8'))) } catch { return null }
+}
+
 async function runSessionCommand(
   blueprint: string,
   target: string,
   stored: { spec: ProjectSpec; config: GenerationConfig; graph: TaskGraph },
   deps: CliDeps
 ): Promise<number> {
+  const artifact = await readArtifactFile(blueprint)
+  const snapshot = await readCompileInput(blueprint)
+  if (stored.config.artifactId || snapshot?.selectedRootIds !== undefined) {
+    if (!artifact || !snapshot || artifact.id !== stored.config.artifactId || artifact.sourceFingerprint !== sourceFingerprint(snapshot)) {
+      process.stderr.write('The approved artifact is missing, invalid or stale. Replan before generating.\n')
+      return 1
+    }
+    const marker = await readFile(path.join(target, '.figma-plan.json'), 'utf8').then((text) => JSON.parse(text)).catch(() => null)
+    if (marker?.artifactId !== artifact.id) { process.stderr.write('Approve this artifact in the selected folder before generating.\n'); return 1 }
+    const approved = artifactFiles(artifact, snapshot, 'approved').bundle
+    if (!approved.validation.ok || !approved.config) { process.stderr.write(`${approved.validation.message}\n`); return 1 }
+    stored = { spec: approved.spec, graph: approved.graph, config: approved.config }
+  }
   await bindFolder(blueprint, target)
   const folderGate = allowFolderGeneration(await readSessionFile(blueprint), target, await planMarker(target))
   if (!folderGate.ok) {
@@ -521,7 +559,8 @@ async function runSessionCommand(
     spec: stored.spec,
     config: stored.config,
     graph: stored.graph,
-    contexts: Object.fromEntries(await Promise.all(stored.graph.tasks.map(async (task) => [task.id, await readContext(blueprint, task.id)]))),
+    contexts: artifact ? Object.fromEntries(stored.graph.tasks.map((task) => [task.id, taskContext(artifact.model, task.id) ?? undefined])) : Object.fromEntries(await Promise.all(stored.graph.tasks.map(async (task) => [task.id, await readContext(blueprint, task.id)]))),
+    planning: artifact ? { artifactId: artifact.id, enrichment: artifact.model.enrichment, knowledge: artifact.model.knowledge, requirements: artifact.model.requirements } : undefined,
     state: await readAgentFile(target),
     io,
     persist: async (next) => {
@@ -546,8 +585,9 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
     if (designNodes !== undefined) return designNodes
     try {
       const snapshot = readSnapshot(JSON.parse(readFileSync(path.join(blueprint, 'source', 'compile-input.json'), 'utf8')))
-      designNodes = snapshot?.design?.nodes ?? null
-      designStyles = snapshot?.design?.styles ?? []
+      const design = effectiveDesign(snapshot?.design, snapshot?.edits)
+      designNodes = design?.nodes ?? null
+      designStyles = design?.styles ?? []
     } catch {
       designNodes = null
     }

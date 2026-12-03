@@ -44,7 +44,14 @@ export interface FigmaNodeJson {
   counterAxisAlignItems?: string
   layoutSizingHorizontal?: string
   layoutSizingVertical?: string
-  componentProperties?: Record<string, { value?: unknown }>
+  componentId?: string
+  componentProperties?: Record<string, { type?: string; value?: unknown }>
+  componentPropertyDefinitions?: Record<string, { type?: string; defaultValue?: unknown; variantOptions?: string[] }>
+  exportSettings?: { format: string; suffix?: string; constraint?: { type: string; value: number } }[]
+  transitionNodeID?: string
+  transitionDuration?: number
+  transitionEasing?: string
+  reactions?: unknown[]
 }
 
 export interface FigmaFileJson {
@@ -52,9 +59,12 @@ export interface FigmaFileJson {
   version: string
   document: FigmaNodeJson
   styles?: Record<string, unknown>
+  components?: Record<string, unknown>
+  componentSets?: Record<string, unknown>
 }
 
 const MAX_PAINT_EDGE = 4096
+export const DESIGN_METADATA_VERSION = 1
 const MAX_PAINT_PIXELS = 8_000_000
 
 export function paintTargetIds(file: DesignFile, pageId: string): string[] {
@@ -113,7 +123,8 @@ export function buildDesignFile(file: FigmaFileJson, fileKey: string): DesignFil
     pages: [],
     nodes: {},
     warnings: [],
-    styles: []
+    styles: [],
+    metadataVersion: DESIGN_METADATA_VERSION
   }
   const raw: FigmaNodeJson[] = []
 
@@ -123,7 +134,7 @@ export function buildDesignFile(file: FigmaFileJson, fileKey: string): DesignFil
   for (const node of raw) {
     const designNode = design.nodes[node.id]
     if (!designNode) continue
-    designNode.inspect = inspectOf(node, styleNames)
+    designNode.inspect = inspectOf(node, styleNames, file, design)
   }
 
   for (const page of design.pages) {
@@ -269,7 +280,7 @@ function nodeWith(nodes: FigmaNodeJson[], slot: 'fill' | 'text' | 'effect', styl
   return matches.find((node) => node.type === type) ?? matches.find((node) => node.id === styleId) ?? matches[0]
 }
 
-function inspectOf(node: FigmaNodeJson, names: Map<string, string>): NodeInspect {
+function inspectOf(node: FigmaNodeJson, names: Map<string, string>, file: FigmaFileJson, design: DesignFile): NodeInspect {
   const style = node.style
   const corners = cornersOf(node)
   return {
@@ -287,8 +298,33 @@ function inspectOf(node: FigmaNodeJson, names: Map<string, string>): NodeInspect
     corners,
     layout: layoutOf(node),
     componentName: node.type === 'INSTANCE' ? node.name : null,
-    variants: variantsOf(node.componentProperties)
+    variants: variantsOf(node.componentProperties),
+    ...componentMetadata(node, file, design),
+    ...(node.exportSettings ? { exportSettings: structuredClone(node.exportSettings).map((setting) => ({ ...setting, suffix: setting.suffix ?? '' })) } : {}),
+    ...(node.transitionNodeID !== undefined || node.reactions !== undefined ? { prototype: {
+      ...(node.transitionNodeID !== undefined ? { transitionNodeId: node.transitionNodeID } : {}),
+      ...(node.transitionDuration !== undefined ? { transitionDuration: node.transitionDuration } : {}),
+      ...(node.transitionEasing !== undefined ? { transitionEasing: node.transitionEasing } : {}),
+      ...(node.reactions !== undefined ? { reactions: structuredClone(node.reactions) } : {})
+    } } : {})
   }
+}
+
+function componentMetadata(node: FigmaNodeJson, file: FigmaFileJson, design: DesignFile): Pick<NodeInspect, 'component'> {
+  if (!['INSTANCE', 'COMPONENT', 'COMPONENT_SET'].includes(node.type)) return {}
+  const id = node.componentId ?? (node.type === 'INSTANCE' ? null : node.id)
+  const raw = id ? file.components?.[id] ?? file.componentSets?.[id] : undefined
+  const metadata = isRecord(raw) ? raw : {}
+  const parentId = design.nodes[node.id]?.parentId
+  const parentSet = parentId && design.nodes[parentId]?.type === 'COMPONENT_SET' ? parentId : null
+  return { component: {
+    id,
+    key: textOf(metadata.key),
+    setId: textOf(metadata.componentSetId) ?? parentSet,
+    remote: typeof metadata.remote === 'boolean' ? metadata.remote : null,
+    properties: Object.entries(node.componentProperties ?? {}).map(([name, property]) => ({ name, type: property.type ?? null, value: structuredClone(property.value) })),
+    definitions: node.componentPropertyDefinitions ? Object.entries(node.componentPropertyDefinitions).map(([name, definition]) => ({ name, type: definition.type ?? null, ...(definition.defaultValue !== undefined ? { defaultValue: structuredClone(definition.defaultValue) } : {}), ...(definition.variantOptions ? { variantOptions: [...definition.variantOptions] } : {}) })) : null
+  } }
 }
 
 function paintsOf(value: unknown): DesignPaint[] {

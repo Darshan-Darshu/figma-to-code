@@ -9,7 +9,7 @@ import { architectureMessages } from './prompts/architecture.ts'
 import { compilePlanModel } from './model.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 import { planFacts, sourceIds } from './plan-draft.ts'
-import { runPlanning } from './orchestrator.ts'
+import { applyPlanningAnswer, runPlanning } from './orchestrator.ts'
 import { panelMode } from './panel.ts'
 import { summarizeCodebase } from './codebase.ts'
 
@@ -145,6 +145,58 @@ describe('plan enrichment', () => {
 })
 
 describe('planning run', () => {
+  it('reports the largest context source and skips model calls when the budget is exceeded', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    input.project.documents.push({ id: 'large-requirements', name: 'requirements.md', text: 'R'.repeat(121_000) })
+    let calls = 0
+    const result = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      complete: async () => {
+        calls += 1
+        return { ok: false, message: 'The model should not be called for oversized context.' }
+      }
+    })
+    assert.equal(calls, 0)
+    assert.match(result.message, /Planning context is too large/)
+    assert.match(result.message, /Largest source: requirements documents/)
+    assert.match(result.message, /Shorten the attached requirements documents/)
+    assert.match(result.message, /No evidence was removed/)
+    assert.equal(result.session.failedStage?.stage, 'architecture')
+  })
+
+  it('turns proposed critical gaps into answerable questions without treating them as routes', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const result = await runPlanning({ input, session: null, action: 'continue', complete: async () => ({ ok: true, body: { gaps: [{ id: 'confirm-purpose', description: 'Confirm purpose', severity: 'critical', evidence: ['screen:screen-login'] }] } }) })
+    assert.equal(result.session.status, 'awaiting_clarification')
+    assert.equal(result.publish, false)
+    const answered = applyPlanningAnswer(input, result.session, result.knowledge, { questionId: 'q-confirm-purpose', value: 'Use the supplied purpose.' })
+    assert.ok(!('error' in answered))
+    if ('error' in answered) return
+    assert.equal(answered.input.project.screens[0]?.route, '/login')
+    assert.equal(answered.session.pendingQuestions.some((question) => question.id === 'q-confirm-purpose'), false)
+  })
+
+  it('does not publish when actual-draft review fails', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    let call = 0
+    const result = await runPlanning({ input, session: null, action: 'continue', complete: async (messages) => {
+      call += 1
+      if (call === 1) return { ok: true, body: { gaps: [] } }
+      if (call === 2) return { ok: true, body: { summary: [{ text: 'Login collects email.', sources: ['screen:screen-login'] }] } }
+      if (call === 3) return { ok: true, body: { decisions: [{ topic: 'routing', choice: 'One route per screen.', reasoning: 'Login uses /login.', sources: ['screen:screen-login'] }] } }
+      assert.match(messages[1]!.content, /Proposed draft/)
+      assert.match(messages[1]!.content, /Login collects email/)
+      return { ok: false, message: 'Review unavailable.' }
+    } })
+    assert.equal(result.publish, false)
+    assert.equal(result.session.failedStage?.stage, 'review')
+  })
+
   it('pauses before the model call and then writes one document set', async () => {
     const input = loginGenerationInput()
     input.project.plan.framework = 'react'

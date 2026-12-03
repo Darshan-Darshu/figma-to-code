@@ -340,6 +340,7 @@ function isGenerationRequest(value: unknown): value is GenerationRequest {
   if (!isRecord(value)) return false
   if (value.action !== 'write' && value.action !== 'approve' && value.action !== 'open') return false
   if (!Array.isArray(value.knownIds) || !value.knownIds.every((id) => typeof id === 'string')) return false
+  if (value.selectedRootIds !== undefined && (!Array.isArray(value.selectedRootIds) || !value.selectedRootIds.every((id) => typeof id === 'string' && id.length > 0))) return false
   return 'project' in value && 'design' in value && 'edits' in value
 }
 

@@ -10,6 +10,23 @@ import { prepareGeneration } from './prepare.ts'
 import { saveProjectFolder } from './project-folder.ts'
 
 describe('prepareGeneration', () => {
+  it('requires Figma and persists explicit Figma-only selection', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-selection-'))
+    const input = loginGenerationInput()
+    input.project.screens = []
+    input.project.bindings = []
+    const request = { action: 'write' as const, project: input.project, design: input.design, edits: null, knownIds: [...input.knownIds!], selectedRootIds: ['2:1'] }
+    const result = await prepareGeneration({ root, projectRoot: root, extensionPath: root, request })
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    const snapshot = JSON.parse(await readFile(path.join(result.blueprintDir, 'source/compile-input.json'), 'utf8'))
+    assert.deepEqual(snapshot.selectedRootIds, ['2:1'])
+    const spec = JSON.parse(await readFile(path.join(result.blueprintDir, 'contracts/project-spec.json'), 'utf8'))
+    assert.equal(spec.screens.length, 1)
+    assert.deepEqual(spec.operations, [])
+    assert.equal((await prepareGeneration({ root, projectRoot: root, extensionPath: root, request: { ...request, design: null } })).ok, false)
+  })
+
   it('opens the editor from the current design before the plan is approved', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'generation-prepare-'))
     const input = loginGenerationInput()

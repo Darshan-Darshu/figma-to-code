@@ -8,6 +8,100 @@ import { loginGenerationInput } from './login-fixture.ts'
 import { compileProjectSpec, renderProjectSpec } from './spec.ts'
 
 describe('compileProjectSpec', () => {
+  it('grounds basic local controls in component identity, not arbitrary layer names', () => {
+    const input = loginGenerationInput()
+    input.project.screens = []; input.project.bindings = []; input.project.operations = []
+    input.selectedRootIds = ['2:1']
+    input.design!.nodes['2:2']!.inspect = { componentName: 'TextField', variants: [] } as DesignNode['inspect']
+    input.design!.nodes['2:3']!.inspect = { componentName: 'Checkbox', variants: [] } as DesignNode['inspect']
+    input.design!.nodes['2:4']!.name = 'TextField'
+    const spec = compileProjectSpec(input)
+    assert.deepEqual(spec.screens[0]?.localControls?.map((control) => [control.nodeId, control.kind]), [['2:2', 'text-input'], ['2:3', 'toggle']])
+    assert.deepEqual(spec.screens[0]?.actions, [])
+  })
+
+  it('compiles only selected Figma screens without inventing annotation or API behavior', () => {
+    const project = emptyProject('file')
+    const input = { project, design: dashboardDesign(), selectedRootIds: ['frame'] }
+    const spec = compileProjectSpec(input)
+    assert.equal(spec.screens.length, 1)
+    assert.equal(spec.screens[0]?.frames[0]?.nodeId, 'frame')
+    assert.equal(spec.screens[0]?.route, '/')
+    assert.deepEqual(spec.screens[0]?.actions, [])
+    assert.deepEqual(spec.operations, [])
+    assert.deepEqual(project.screens, [])
+    assert.deepEqual(compileProjectSpec({ ...input, selectedRootIds: ['missing'] }).screens, [])
+    assert.match(compileProjectSpec({ ...input, selectedRootIds: ['missing'] }).gaps[0]!.message, /missing or unusable/)
+  })
+
+  it('retains selected annotated screen groups and excludes unrelated screens', () => {
+    const input = { ...loginGenerationInput(), selectedRootIds: ['2:1'] }
+    input.project.screens.find((screen) => screen.id === 'screen-login')!.actions[0]!.onSuccess = []
+    const spec = compileProjectSpec(input)
+    assert.equal(spec.screens.length, 1)
+    assert.equal(spec.screens[0]?.id, 'screen-login')
+    assert.ok(spec.screens[0]?.frames.some((frame) => frame.role === 'error'))
+    assert.equal(spec.operations[0]?.id, 'op-login')
+  })
+
+  it('reports navigation to an unselected screen instead of expanding scope silently', () => {
+    const spec = compileProjectSpec({ ...loginGenerationInput(), selectedRootIds: ['2:1'] })
+    assert.equal(spec.screens.length, 0)
+    assert.ok(spec.gaps.length > 0)
+  })
+
+  it('preserves executable annotations, state, effective rules and complete action contracts', () => {
+    const input = loginGenerationInput()
+    const login = input.project.screens.find((screen) => screen.name === 'Login')!
+    input.project.annotations = [{
+      id: 'login-accessible', nodeId: login.frames[0]!.nodeId, screenId: login.id,
+      category: 'Accessibility', data: { accessibleName: 'Sign in' },
+      customFields: [{ key: 'Review', value: 'Approved' }], source: 'manual', expanded: true
+    }]
+    login.actions[0]!.precondition = 'form.email'
+    const spec = compileProjectSpec(input)
+    const compiled = JSON.parse(JSON.stringify(spec.screens.find((screen) => screen.id === login.id)))
+    assert.deepEqual(compiled.state, JSON.parse(JSON.stringify(login.state)))
+    assert.deepEqual(compiled.annotations, input.project.annotations)
+    assert.deepEqual(compiled.actions[0].steps, login.actions[0]!.steps)
+    assert.equal(compiled.actions[0].precondition, 'form.email')
+    assert.deepEqual(compiled.actions[0].successSteps, login.actions[0]!.onSuccess)
+    assert.deepEqual(compiled.actions[0].failureSteps, login.actions[0]!.onFailure)
+    assert.ok(compiled.bindings.some((item: { rules: unknown[] }) => item.rules.length > 0))
+    assert.deepEqual(spec.operations[0]?.contract, input.project.operations[0])
+  })
+
+  it('retains edited binding facts, disabled rules and binding-owned annotations', () => {
+    const input = loginGenerationInput()
+    const login = input.project.screens.find((screen) => screen.name === 'Login')!
+    const email = input.project.bindings.find((binding) => binding.screenId === login.id && binding.path === 'form.email')!
+    email.ruleOverrides = input.project.rules.map((rule) => ({ ruleId: rule.id, mode: 'disable' }))
+    input.project.annotations = [{ id: 'bound-note', nodeId: email.nodeId, category: 'Notes', data: { content: 'Keep this field' }, customFields: [], source: 'manual', expanded: true }]
+    input.edits = { fileKey: input.project.fileKey, overrides: {}, names: { [email.nodeId]: 'Primary email' }, content: { [email.nodeId]: 'Email address' }, fontSizes: {}, fills: {}, nodes: {}, roots: {} }
+    const compiled = compileProjectSpec(input).screens.find((screen) => screen.id === login.id)!
+    assert.equal(compiled.fields.find((field) => field.name === 'email')?.required, false)
+    assert.equal(compiled.bindings?.find((binding) => binding.binding.id === email.id)?.node?.text, 'Email address')
+    assert.equal(compiled.bindings?.find((binding) => binding.binding.id === email.id)?.node?.name, 'Primary email')
+    assert.deepEqual(compiled.annotations, input.project.annotations)
+    assert.deepEqual(compileProjectSpec({ project: input.project }).screens.find((screen) => screen.id === login.id)?.annotations, input.project.annotations)
+  })
+
+  it('keeps all call operations and query lifecycle configuration', () => {
+    const input = loginGenerationInput()
+    const login = input.project.screens.find((screen) => screen.name === 'Login')!
+    const extra = { ...input.project.operations[0]!, id: 'follow-up' }
+    input.project.operations.push(extra)
+    login.actions[0]!.onSuccess.push({ type: 'call', operationId: extra.id, requestMap: [] })
+    login.queries.push({ id: 'load', name: 'Load', operationId: extra.id, trigger: 'dependency', cache: 'always', requestMap: [], loadingFeature: 'default', emptyFeature: 'error', successFeature: 'default', errorFeature: 'error' })
+    const spec = compileProjectSpec(input)
+    const compiled = spec.screens.find((screen) => screen.id === login.id)!
+    assert.equal(spec.operations.length, 2)
+    assert.equal(compiled.queries[0]?.trigger, 'dependency')
+    assert.equal(compiled.queries[0]?.cache, 'always')
+    assert.equal(compiled.queries[0]?.errorFeature, 'error')
+    assert.deepEqual(compiled.actions[0]?.successSteps, login.actions[0]!.onSuccess)
+  })
+
   it('writes the login screen, its call, and no framework name', () => {
     const spec = compileProjectSpec(loginGenerationInput())
     const login = spec.screens.find((screen) => screen.name === 'Login')

@@ -1,22 +1,36 @@
 import { compileGenerationIr, type CompileInput } from '../annotation/compile.js'
 import { parseFormField, parseServerPath } from '../annotation/markup.js'
-import type { ActionStep, AnnotationProject, AppliedRule, CatalogOperation, NodeBinding } from '../annotation/types.js'
+import { activeRules, rulesForBinding } from '../annotation/rules.js'
+import type { ActionStep, AnnotationProject, AppliedRule, CatalogOperation, IrBinding, NodeAnnotation, NodeBinding } from '../annotation/types.js'
 import type { DesignFile } from '../design.js'
+import { compileDesignContract } from './design-contract.js'
 import { screenRegions } from './regions.js'
+import { scopedInput, scopeError } from './scope.js'
 import type { ProjectSpec, SpecAction, SpecCall, SpecField, SpecFrame, SpecGap, SpecOperation, SpecQuery, SpecScreen, SpecVisibleLabel } from './types.js'
 
 const VISIBLE_TEXT_LIMIT = 24
 
 export function compileProjectSpec(input: CompileInput): ProjectSpec {
+  if (input.selectedRootIds !== undefined) {
+    const error = scopeError(input)
+    if (error) return { schemaVersion: 1, fileKey: input.project.fileKey, revision: input.project.revision, screens: [], operations: [], gaps: [{ screenId: '', name: 'Figma selection', message: error }] }
+  }
+  input = scopedInput(input)
   const ir = compileGenerationIr(input)
   const ready = new Set(ir.screens.filter((screen) => screen.ready).map((screen) => screen.id))
-  const screens = ir.screens.filter((screen) => screen.ready).map((screen) => screenSpec(input.project, input.design, screen.id))
+  const screens = ir.screens.filter((screen) => screen.ready).map((screen) => screenSpec(input.project, input.design, screen.id, screen.bindings, screen.annotations ?? []))
   const operationIds = new Set<string>()
   for (const screen of screens) {
     for (const action of screen.actions) {
       if (action.call) operationIds.add(action.call.operationId)
+      for (const step of [...(action.steps ?? []), ...(action.successSteps ?? []), ...(action.failureSteps ?? [])]) {
+        if (step.type === 'call') operationIds.add(step.operationId)
+      }
     }
     for (const query of screen.queries) operationIds.add(query.operationId)
+    for (const annotation of screen.annotations ?? []) {
+      if ('operationId' in annotation.data && annotation.data.operationId) operationIds.add(annotation.data.operationId)
+    }
   }
   return {
     schemaVersion: 1,
@@ -24,7 +38,10 @@ export function compileProjectSpec(input: CompileInput): ProjectSpec {
     revision: input.project.revision,
     screens,
     operations: input.project.operations.filter((operation) => operationIds.has(operation.id)).map(operationSpec),
-    gaps: ir.screens.filter((screen) => !ready.has(screen.id)).flatMap((screen) => gapLines(screen.id, screen.name, screen.diagnostics))
+    gaps: ir.screens.filter((screen) => !ready.has(screen.id)).flatMap((screen) => gapLines(screen.id, screen.name, screen.diagnostics)),
+    stores: input.project.stores,
+    components: input.project.components,
+    rules: input.project.rules
   }
 }
 
@@ -63,25 +80,46 @@ export function renderProjectSpec(spec: ProjectSpec): string {
   return lines.join('\n')
 }
 
-function screenSpec(project: AnnotationProject, design: DesignFile | null | undefined, screenId: string): SpecScreen {
+function screenSpec(project: AnnotationProject, design: DesignFile | null | undefined, screenId: string, irBindings: IrBinding[], annotations: NodeAnnotation[]): SpecScreen {
   const screen = project.screens.find((item) => item.id === screenId)
   if (!screen) {
     return { id: screenId, name: screenId, route: null, frames: [], fields: [], queries: [], actions: [], visibleText: [], regions: [] }
   }
   const bindings = project.bindings.filter((binding) => binding.screenId === screen.id)
-  const frames = screen.frames.map((frame) => frameSpec(design, frame.nodeId, frame.role, frame.featureName))
+  const frames = screen.frames.map((frame) => ({ ...frameSpec(design, frame.nodeId, frame.role, frame.featureName), renderMode: frame.renderMode ?? (frame.role === 'modal' || frame.role === 'drawer' || frame.role === 'popover' ? frame.role : 'page'), parentFeature: frame.parentFeature }))
   const root = frames.find((frame) => frame.role === 'default') ?? frames[0]
   return {
     id: screen.id,
     name: screen.name,
     route: screen.route,
     frames,
+    state: screen.state,
+    ruleOverrides: screen.ruleOverrides,
+    annotations,
+    localControls: localControls(design, root?.nodeId ?? '', bindings),
+    permissions: {
+      gates: project.permissionGates?.filter((gate) => gate.screenId === screen.id) ?? [],
+      roles: project.roles ?? [], source: project.roleSource ?? null
+    },
+    bindings: irBindings,
     fields: bindings.filter((binding) => binding.role === 'input').flatMap((binding) => fieldSpec(project, binding)),
-    queries: screen.queries.map((query) => querySpec(project, query.id, query.name, query.operationId, query.requestMap)),
-    actions: screen.actions.map((action) => actionSpec(project, bindings, action.id, action.name, action.steps, action.onSuccess, action.onFailure)),
+    queries: screen.queries.map((query) => ({ ...query, ...querySpec(project, query.id, query.name, query.operationId, query.requestMap) })),
+    actions: screen.actions.map((action) => ({ ...actionSpec(project, bindings, action.id, action.name, action.steps, action.onSuccess, action.onFailure), precondition: action.precondition, steps: action.steps, successSteps: action.onSuccess, failureSteps: action.onFailure })),
     visibleText: visibleLabels(design, root?.nodeId ?? '', bindings),
     regions: screenRegions(design?.nodes, root?.nodeId ?? '')
   }
+}
+
+function localControls(design: DesignFile | null | undefined, rootId: string, bindings: NodeBinding[]): NonNullable<SpecScreen['localControls']> {
+  const contract = compileDesignContract(design?.nodes, rootId, '')
+  return (contract?.nodes ?? []).flatMap((node): NonNullable<SpecScreen['localControls']> => {
+    if (!node.componentName || bindings.some((binding) => binding.nodeId === node.nodeId)) return []
+    if (node.variants.some((variant) => /disabled|readonly/i.test(variant.name) && /true|disabled/i.test(variant.value))) return []
+    const component = node.componentName.toLowerCase().split(/[\s/_.-]+/)
+    if (component.some((name) => ['textfield', 'input', 'textarea'].includes(name))) return [{ nodeId: node.nodeId, kind: 'text-input' as const, source: 'figma-component' as const }]
+    if (component.some((name) => ['checkbox', 'switch', 'toggle'].includes(name))) return [{ nodeId: node.nodeId, kind: 'toggle' as const, source: 'figma-component' as const }]
+    return []
+  })
 }
 
 function visibleLabels(design: DesignFile | null | undefined, rootId: string, bindings: NodeBinding[]): SpecVisibleLabel[] {
@@ -131,14 +169,15 @@ function frameSpec(design: DesignFile | null | undefined, nodeId: string, role: 
 function fieldSpec(project: AnnotationProject, binding: NodeBinding): SpecField[] {
   const name = parseFormField(binding.path)
   if (!name || !binding.path) return []
-  const rules = project.rules.filter((rule) => binding.selectedRuleIds.includes(rule.id)).map((rule) => ({ rule, status: 'inherit' as const, effect: rule.effect }))
+  const rules = activeRules(rulesForBinding(project, binding))
   return [{
     nodeId: binding.nodeId,
     name,
     label: name,
     path: binding.path,
     required: rules.some((rule) => rule.effect.kind === 'validation' && rule.effect.required === true),
-    format: validationFormat(rules)
+    format: validationFormat(rules),
+    rules
   }]
 }
 
@@ -213,7 +252,8 @@ function operationSpec(operation: CatalogOperation): SpecOperation {
     requestFields: Object.keys(operation.requestBody?.properties ?? {}),
     responseFields: responseFieldNames(operation),
     successStatuses: operation.successResponses.map((response) => response.status),
-    errorStatuses: operation.errorResponses.map((response) => response.status)
+    errorStatuses: operation.errorResponses.map((response) => response.status),
+    contract: operation
   }
 }
 

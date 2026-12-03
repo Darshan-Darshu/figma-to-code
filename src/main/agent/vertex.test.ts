@@ -6,7 +6,7 @@ import { designAssetUrl } from '../figma/design-url.ts'
 import { completeAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
 import { setVertexClientFactoryForTesting } from './vertex.ts'
 
-const envKeys = ['CLOUD_PROVIDER', 'VERTEX_AI_PROJECT', 'VERTEX_AI_LOCATION', 'VERTEX_AI_TEXT_MODEL', 'VERTEX_AI_VISION_MODEL', 'VERTEX_AI_EMBEDDING_MODEL'] as const
+const envKeys = ['CLOUD_PROVIDER', 'VERTEX_AI_PROJECT', 'VERTEX_AI_LOCATION', 'VERTEX_AI_TEXT_MODEL', 'VERTEX_AI_VISION_MODEL', 'VERTEX_AI_EMBEDDING_MODEL', 'VERTEX_AI_PLANNING_TIMEOUT_MS'] as const
 
 interface FakeModels {
   generateContent?: (request: Record<string, unknown>) => Promise<unknown>
@@ -181,6 +181,7 @@ function useCloud(context: { after(callback: () => void): void }, models: FakeMo
   process.env.VERTEX_AI_TEXT_MODEL = 'vertex-text-test'
   process.env.VERTEX_AI_VISION_MODEL = 'vertex-vision-test'
   process.env.VERTEX_AI_EMBEDDING_MODEL = 'vertex-embedding-test'
+  process.env.VERTEX_AI_PLANNING_TIMEOUT_MS = '180000'
   setVertexClientFactoryForTesting(() => ({ models } as unknown as GoogleGenAI))
   context.after(() => {
     for (const [key, value] of previous) {

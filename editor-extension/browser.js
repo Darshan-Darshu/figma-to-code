@@ -8,11 +8,13 @@ const { nodeBin } = require('./node-bin')
 let browser
 let page
 let appTerminal
+let runtimeErrors = []
 
 function reset() {
   browser = null
   page = null
   appTerminal = null
+  runtimeErrors = []
 }
 
 async function act(vscode, folder, input) {
@@ -27,7 +29,7 @@ async function act(vscode, folder, input) {
 
 async function perform(vscode, folder, input) {
   if (input.action === 'start') {
-    if (await portOpen(5173)) return { ok: true, text: 'The dev server is running.' }
+    if (await portOpen(5173)) return appTerminal && path.resolve(appTerminal.creationOptions.cwd) === path.resolve(folder) ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'Port 5173 is occupied by an unverified server. Stop it before verification.' }
     const started = await startApp(vscode, folder)
     return started ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'The dev server did not start.' }
   }
@@ -40,6 +42,8 @@ async function perform(vscode, folder, input) {
     return { ok: true, text: 'stopped' }
   }
   if (input.action === 'preview') return openEditorPreview(vscode, folder, input.url)
+  if (input.action === 'reset') { await closeBrowser(); runtimeErrors = []; return { ok: true, text: 'reset' } }
+  if (input.action === 'errors') return { ok: true, text: JSON.stringify(runtimeErrors) }
   const ready = await ensurePage()
   if (!ready.ok) return ready
   if (input.action === 'open') {
@@ -53,6 +57,12 @@ async function perform(vscode, folder, input) {
     await page.fill(input.selector, input.value || '')
     return { ok: true, text: 'filled' }
   }
+  if (input.action === 'check') {
+    await page.locator(input.selector).setChecked(input.value === 'true')
+    return { ok: true, text: 'checked' }
+  }
+  if (input.action === 'checked') return { ok: true, text: String(await page.locator(input.selector).isChecked()) }
+  if (input.action === 'value') return { ok: true, text: await page.locator(input.selector).inputValue() }
   if (input.action === 'click') {
     const before = page.url()
     await page.click(input.selector)
@@ -62,8 +72,7 @@ async function perform(vscode, folder, input) {
   if (input.action === 'url') return { ok: true, text: page.url() }
   if (input.action === 'text') return { ok: true, text: await page.locator('body').innerText() }
   if (input.action === 'visible') {
-    const count = await page.locator(input.selector).count()
-    return { ok: true, text: count > 0 ? 'true' : 'false' }
+    return { ok: true, text: await visible(page, input.selector) ? 'true' : 'false' }
   }
   if (input.action === 'screenshot') {
     if (!inside(folder, input.path)) return { ok: false, text: `Rejected ${input.path}.` }
@@ -92,6 +101,10 @@ async function measurePage(input) {
       height: rect.height,
       fontSize: style.fontSize,
       color: style.color,
+      backgroundColor: style.backgroundColor,
+      text: element.children.length === 0 ? element.textContent : undefined,
+      fontFamily: style.fontFamily,
+      fontWeight: style.fontWeight,
       paddingTop: style.paddingTop,
       paddingRight: style.paddingRight,
       paddingBottom: style.paddingBottom,
@@ -165,6 +178,7 @@ async function ensurePage() {
     try {
       browser = await launch()
       page = await browser.newPage({ deviceScaleFactor: 1, reducedMotion: 'reduce' })
+      collectRuntimeErrors(page, runtimeErrors)
       page.setDefaultTimeout(15000)
       return { ok: true, text: 'ready' }
     } catch (error) {
@@ -287,4 +301,18 @@ function gitCommit(folder, input) {
   return { ok: true, text: 'Committed.' }
 }
 
-module.exports = { act, commandResultText, gitCommit, prepareCapture, reset, runTerminal, startApp }
+async function visible(activePage, selector) {
+  const elements = activePage.locator(selector)
+  const count = await elements.count()
+  for (let index = 0; index < count; index += 1) if (await elements.nth(index).isVisible()) return true
+  return false
+}
+
+function collectRuntimeErrors(activePage, errors) {
+  const record = (kind, message) => { if (errors.length < 30) errors.push({ kind, message: String(message).slice(0, 300) }) }
+  activePage.on('pageerror', (error) => record('pageerror', error.message))
+  activePage.on('console', (message) => { if (message.type() === 'error') record('console', message.text()) })
+  activePage.on('requestfailed', (request) => record('requestfailed', `${request.method()} ${new URL(request.url()).pathname}`))
+}
+
+module.exports = { act, collectRuntimeErrors, commandResultText, gitCommit, prepareCapture, reset, runTerminal, startApp, visible }

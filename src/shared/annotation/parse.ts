@@ -1,4 +1,6 @@
 import { applyMarkup } from './markup.js'
+import { readNodeAnnotations } from './entries.js'
+import { readPermissionConfig } from './permissions.js'
 import { migrateV1 } from './migrate.js'
 import { emptyPlan, emptyProject, emptyScreenState } from './project.js'
 import { isRecord } from './schema.js'
@@ -37,7 +39,7 @@ import type {
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
 const EVENTS: readonly NodeEvent[] = ['click', 'change', 'submit', 'select']
 const ROLES: readonly NodeRole[] = ['text', 'input', 'button', 'list', 'image', 'form', 'container', 'component']
-const FRAMES: readonly FrameRole[] = ['default', 'loading', 'empty', 'error', 'success', 'step', 'overlay', 'modal', 'drawer', 'tab', 'custom']
+const FRAMES: readonly FrameRole[] = ['default', 'loading', 'empty', 'error', 'success', 'step', 'overlay', 'modal', 'drawer', 'popover', 'chrome', 'tab', 'custom']
 const SCHEMA_TYPES: readonly SchemaType[] = ['string', 'number', 'integer', 'boolean', 'object', 'array', 'null', 'unknown']
 
 export interface LoadedProject {
@@ -55,13 +57,13 @@ export function loadProject(value: unknown, fileKey: string): LoadedProject {
     const markup = applyMarkup(migrated.project)
     return { project: migrated.project, corrupt: false, warnings: [...migrated.warnings, ...markup] }
   }
-  if (value.schemaVersion !== 2) {
+  if (value.schemaVersion !== 2 && value.schemaVersion !== 3) {
     return { project: emptyProject(fileKey), corrupt: true, warnings: [] }
   }
-  return readV2(value, fileKey)
+  return readVersionedProject(value, fileKey)
 }
 
-function readV2(value: Record<string, unknown>, fileKey: string): LoadedProject {
+function readVersionedProject(value: Record<string, unknown>, fileKey: string): LoadedProject {
   const project = emptyProject(fileKey)
   const warnings: string[] = []
   project.revision = typeof value.revision === 'number' && value.revision >= 0 ? Math.floor(value.revision) : 0
@@ -74,14 +76,29 @@ function readV2(value: Record<string, unknown>, fileKey: string): LoadedProject 
   project.stores = readArray(value.stores, readStore, warnings, 'store')
   project.screens = readArray(value.screens, readScreen, warnings, 'screen')
   project.bindings = readArray(value.bindings, readBinding, warnings, 'binding')
+  const entries = readNodeAnnotations(value.schemaVersion === 2 ? [] : value.annotations)
+  const frameErrors = Array.isArray(value.screens) ? value.screens.flatMap((screen) => {
+    if (!isRecord(screen) || !Array.isArray(screen.frames)) return []
+    return screen.frames.flatMap((frame) => {
+      if (!isRecord(frame)) return []
+      const invalidRender = frame.renderMode !== undefined && !['page', 'modal', 'drawer', 'popover'].includes(String(frame.renderMode))
+      const invalidParent = frame.parentFeature !== undefined && typeof frame.parentFeature !== 'string'
+      return invalidRender || invalidParent ? [`Frame ${String(frame.nodeId)} contains invalid ownership metadata. The project was not saved.`] : []
+    })
+  }) : []
+  project.annotations = entries.annotations
   project.components = readArray(value.components, readComponent, warnings, 'component')
+  const permissions = readPermissionConfig(value)
+  project.roles = permissions.roles
+  project.permissionGates = permissions.gates
+  project.roleSource = permissions.roleSource
   project.migrationWarnings = Array.isArray(value.migrationWarnings)
     ? value.migrationWarnings.filter((item): item is string => typeof item === 'string')
     : []
   project.plan = readPlan(value.plan)
   dedupe(project, warnings)
   const markup = applyMarkup(project)
-  return { project, corrupt: false, warnings: [...warnings, ...markup] }
+  return { project, corrupt: entries.errors.length > 0 || frameErrors.length > 0 || permissions.errors.length > 0, warnings: [...warnings, ...entries.errors, ...frameErrors, ...permissions.errors, ...markup] }
 }
 
 function readArray<T>(value: unknown, read: (item: unknown) => T | null, warnings: string[], label: string): T[] {
@@ -312,7 +329,12 @@ function readScreen(value: unknown): CodeScreen | null {
 function readFrame(value: unknown): ScreenFrame | null {
   if (!isRecord(value) || typeof value.nodeId !== 'string' || typeof value.featureName !== 'string') return null
   if (!FRAMES.includes(value.role as FrameRole)) return null
-  return { nodeId: value.nodeId, role: value.role as FrameRole, featureName: value.featureName }
+  if (value.renderMode !== undefined && !['page', 'modal', 'drawer', 'popover'].includes(String(value.renderMode))) return null
+  return {
+    nodeId: value.nodeId, role: value.role as FrameRole, featureName: value.featureName,
+    ...(value.renderMode !== undefined ? { renderMode: value.renderMode as ScreenFrame['renderMode'] } : {}),
+    ...(typeof value.parentFeature === 'string' && value.parentFeature ? { parentFeature: value.parentFeature } : {})
+  }
 }
 
 function readState(value: unknown): ScreenState {
@@ -420,6 +442,8 @@ function readBinding(value: unknown): NodeBinding | null {
     note: text(value.note),
     tag: text(value.tag),
     componentId: text(value.componentId),
+    ...(isRecord(value.componentProps) ? { componentProps: structuredClone(value.componentProps) } : {}),
+    ...(isRecord(value.componentSlots) ? { componentSlots: Object.fromEntries(Object.entries(value.componentSlots).map(([name, nodes]) => [name, strings(nodes)])) } : {}),
     selectedRuleIds: strings(value.selectedRuleIds),
     ruleOverrides: readOverrides(value.ruleOverrides)
   }
@@ -430,13 +454,22 @@ function readComponent(value: unknown): ComponentContract | null {
   const props = Array.isArray(value.props)
     ? value.props.flatMap((item) => {
         if (!isRecord(item) || typeof item.name !== 'string' || typeof item.type !== 'string') return []
-        return [{ name: item.name, type: item.type, tag: text(item.tag) }]
+        return [{ name: item.name, type: item.type, tag: text(item.tag),
+          ...(typeof item.required === 'boolean' ? { required: item.required } : {}),
+          ...(['manual', 'catalog', 'code'].includes(String(item.requiredSource)) ? { requiredSource: item.requiredSource as 'manual' | 'catalog' | 'code' } : {}),
+          ...(item.defaultValue !== undefined ? { defaultValue: structuredClone(item.defaultValue) } : {}),
+          ...(typeof item.figmaProperty === 'string' ? { figmaProperty: item.figmaProperty } : {})
+        }]
       })
     : []
   const events = Array.isArray(value.events)
     ? value.events.flatMap((item) => (isRecord(item) && typeof item.name === 'string' ? [{ name: item.name }] : []))
     : []
-  return { id: value.id, name: value.name, figmaName: text(value.figmaName), props, events }
+  return { id: value.id, name: value.name, figmaName: text(value.figmaName), props, events,
+    ...(typeof value.libraryKey === 'string' ? { libraryKey: value.libraryKey } : {}),
+    ...(typeof value.codeName === 'string' ? { codeName: value.codeName } : {}),
+    ...(Array.isArray(value.slots) ? { slots: value.slots.flatMap((slot) => isRecord(slot) && typeof slot.name === 'string' && typeof slot.required === 'boolean' ? [{ name: slot.name, required: slot.required }] : []) } : {})
+  }
 }
 
 function readPlan(value: unknown): PlanRecord {

@@ -5,6 +5,7 @@ import { readAIProviderConfig, vertexConfigurationError } from './provider-confi
 describe('readAIProviderConfig', () => {
   it('keeps Ollama selected when cloud mode is unset or false', () => {
     assert.equal(readAIProviderConfig({}).cloudProvider, false)
+    assert.equal(readAIProviderConfig({}).vertexPlanningTimeoutMs, 180_000)
     assert.equal(readAIProviderConfig({ CLOUD_PROVIDER: 'false' }).cloudProvider, false)
   })
 
@@ -15,7 +16,8 @@ describe('readAIProviderConfig', () => {
       VERTEX_AI_LOCATION: ' global ',
       VERTEX_AI_TEXT_MODEL: 'gemini-custom',
       VERTEX_AI_VISION_MODEL: 'gemini-vision',
-      VERTEX_AI_EMBEDDING_MODEL: 'embedding-custom'
+      VERTEX_AI_EMBEDDING_MODEL: 'embedding-custom',
+      VERTEX_AI_PLANNING_TIMEOUT_MS: '240000'
     })
 
     assert.deepEqual(config, {
@@ -24,9 +26,15 @@ describe('readAIProviderConfig', () => {
       vertexLocation: 'global',
       vertexTextModel: 'gemini-custom',
       vertexVisionModel: 'gemini-vision',
-      vertexEmbeddingModel: 'embedding-custom'
+      vertexEmbeddingModel: 'embedding-custom',
+      vertexPlanningTimeoutMs: 240_000
     })
     assert.equal(vertexConfigurationError(config), null)
+  })
+
+  it('uses the default for invalid planning timeout overrides', () => {
+    assert.equal(readAIProviderConfig({ VERTEX_AI_PLANNING_TIMEOUT_MS: 'invalid' }).vertexPlanningTimeoutMs, 180_000)
+    assert.equal(readAIProviderConfig({ VERTEX_AI_PLANNING_TIMEOUT_MS: '600001' }).vertexPlanningTimeoutMs, 180_000)
   })
 
   it('requires a project only when cloud mode is enabled', () => {
