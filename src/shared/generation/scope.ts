@@ -1,6 +1,6 @@
 import type { CompileInput } from '../annotation/compile.js'
 import { emptyScreenState } from '../annotation/project.js'
-import type { CodeScreen } from '../annotation/types.js'
+import type { ActionStep, CodeScreen } from '../annotation/types.js'
 import { screenCandidates } from '../screen-discovery.js'
 import { effectiveDesign } from './effective-design.js'
 
@@ -31,7 +31,12 @@ export function scopedInput(input: CompileInput): CompileInput {
   input = { ...input, design: effectiveDesign(input.design, input.edits) }
   if (input.selectedRootIds === undefined || scopeError(input)) return input
   const selected = [...new Set(input.selectedRootIds)]
-  const screens: CodeScreen[] = input.project.screens.filter((screen) => screen.frames.some((frame) => selected.includes(frame.nodeId)))
+  const screens: CodeScreen[] = input.project.screens
+    .filter((screen) => screen.frames.some((frame) => selected.includes(frame.nodeId)))
+    .map((screen) => {
+      const roots = selected.filter((id) => screen.frames.some((frame) => frame.nodeId === id))
+      return roots.length === 1 ? promoteSelectedRoot(screen, roots[0]!) : screen
+    })
   const owned = new Set(screens.flatMap((screen) => screen.frames.map((frame) => frame.nodeId)))
   const usedIds = new Set(input.project.screens.map((screen) => screen.id))
   for (const id of selected) {
@@ -57,5 +62,36 @@ export function scopedInput(input: CompileInput): CompileInput {
       annotations: input.project.annotations.filter((annotation) => !annotation.screenId || screenIds.has(annotation.screenId)),
       permissionGates: input.project.permissionGates?.filter((gate) => screenIds.has(gate.screenId))
     }
+  }
+}
+
+function promoteSelectedRoot(screen: CodeScreen, nodeId: string): CodeScreen {
+  const root = screen.frames.find((frame) => frame.nodeId === nodeId)
+  if (!root || (root.role === 'default' && root.featureName === 'default')) return screen
+  const previousFeature = root.featureName
+  const featureName = (value: string) => value === previousFeature ? 'default' : value
+  const step = (value: ActionStep): ActionStep => value.type === 'feature'
+    ? { ...value, featureName: featureName(value.featureName) }
+    : value
+  return {
+    ...screen,
+    frames: screen.frames
+      .filter((frame) => frame.nodeId === nodeId || frame.role !== 'default')
+      .map((frame) => frame.nodeId === nodeId
+        ? { ...frame, role: 'default', featureName: 'default' }
+        : { ...frame, parentFeature: frame.parentFeature ? featureName(frame.parentFeature) : undefined }),
+    actions: screen.actions.map((action) => ({
+      ...action,
+      steps: action.steps.map(step),
+      onSuccess: action.onSuccess.map(step),
+      onFailure: action.onFailure.map(step)
+    })),
+    queries: screen.queries.map((query) => ({
+      ...query,
+      loadingFeature: query.loadingFeature ? featureName(query.loadingFeature) : undefined,
+      emptyFeature: query.emptyFeature ? featureName(query.emptyFeature) : undefined,
+      successFeature: query.successFeature ? featureName(query.successFeature) : undefined,
+      errorFeature: query.errorFeature ? featureName(query.errorFeature) : undefined
+    }))
   }
 }

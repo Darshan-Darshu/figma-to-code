@@ -2,6 +2,8 @@ export const MAX_ITERATIONS = 100
 export const STATIONARITY_NUDGE = 8
 export const STATIONARITY_STOP = 16
 export const EXPLORE_STREAK = 8
+export const IMPLEMENTATION_TURN_LIMIT = 8
+export const IMPLEMENTATION_STALLED_TEXT = 'Generation stopped because no screen-code edit was applied after eight implementation turns.'
 export const CONTEXT_TOKENS = 32_768
 export const COMPACT_RATIO = 0.7
 export const SUMMARY_RATIO = 0.85
@@ -17,6 +19,7 @@ export interface AgentToolCall {
   id: string
   name: string
   arguments: Record<string, string>
+  thoughtSignature?: string
 }
 
 export interface AgentMessage {
@@ -86,9 +89,10 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   }, ['summary'])
 ]
 
-export function agentTools(closure: boolean): ToolDefinition[] {
-  if (!closure) return AGENT_TOOLS
-  return AGENT_TOOLS.filter((item) => item.function.name === 'attempt_completion')
+export function agentTools(closure: boolean, implementationRequired = false): ToolDefinition[] {
+  if (closure) return AGENT_TOOLS.filter((item) => item.function.name === 'attempt_completion')
+  if (implementationRequired) return AGENT_TOOLS.filter((item) => !READ_ONLY_TOOLS.has(item.function.name) || item.function.name === 'read_file')
+  return AGENT_TOOLS
 }
 
 export function contextBudget(): number {

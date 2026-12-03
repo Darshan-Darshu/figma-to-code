@@ -1,4 +1,4 @@
-import type { DesignNode, FileStyle } from '../design.js'
+import type { DesignEffect, DesignNode, FileStyle } from '../design.js'
 
 export interface ContractBox {
   nodeId: string
@@ -166,7 +166,7 @@ function toNode(node: DesignNode, frame: { x: number; y: number }, positioned: b
     asset: assetOf(node),
     positioned,
     radius: node.cornerRadius,
-    shadows: (node.inspect?.effects ?? []).flatMap((effect) => effect.type === 'shadow' ? [`${effect.offsetX} ${effect.offsetY} ${effect.blur} ${effect.spread}`] : [])
+    shadows: (node.inspect?.effects ?? []).flatMap((effect) => effect.type === 'shadow' ? [shadowValue(effect)].filter((value): value is string => value !== null) : [])
   }
 }
 
@@ -232,7 +232,10 @@ function tokensFrom(nodes: ContractNode[], styles: FileStyle[]): DesignContract[
     }
     if (style.kind === 'effect') {
       for (const effect of style.effects) {
-        if (effect.type === 'shadow') shadows.add(`${effect.offsetX} ${effect.offsetY} ${effect.blur} ${effect.spread}`)
+        if (effect.type === 'shadow') {
+          const value = shadowValue(effect)
+          if (value) shadows.add(value)
+        }
       }
     }
   }
@@ -243,6 +246,11 @@ function tokensFrom(nodes: ContractNode[], styles: FileStyle[]): DesignContract[
     radii: [...radii].sort((left, right) => left - right),
     shadows: [...shadows].sort()
   }
+}
+
+function shadowValue(effect: Extract<DesignEffect, { type: 'shadow' }>): string | null {
+  if (!effect.color) return null
+  return `${effect.offsetX}px ${effect.offsetY}px ${effect.blur}px ${effect.spread}px ${effect.color}`
 }
 
 function typeKey(style: ContractType): string {

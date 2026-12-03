@@ -6,7 +6,8 @@ import { readAIProviderConfig, vertexConfigurationError } from './provider-confi
 type VertexPart = {
   text?: string
   inlineData?: { mimeType: string; data: string }
-  functionCall?: { name?: string; args?: Record<string, unknown> }
+  thoughtSignature?: string
+  functionCall?: { id?: string; name?: string; args?: Record<string, unknown> }
   functionResponse?: { name: string; response: Record<string, unknown> }
 }
 
@@ -133,8 +134,17 @@ export async function generateVertexAgentTurn(
         if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') args[key] = String(value)
       }
       const existing = toolCalls.find((item) => item.name === call.name)
-      if (existing) Object.assign(existing.arguments, args)
-      else toolCalls.push({ id: `vertex_call_${toolCalls.length + 1}`, name: call.name, arguments: args })
+      if (existing) {
+        Object.assign(existing.arguments, args)
+        if (part.thoughtSignature) existing.thoughtSignature = part.thoughtSignature
+      } else {
+        toolCalls.push({
+          id: call.id || `vertex_call_${toolCalls.length + 1}`,
+          name: call.name,
+          arguments: args,
+          ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {})
+        })
+      }
     }
   }
   return { content, toolCalls }
@@ -177,7 +187,12 @@ function agentContents(messages: AgentMessage[]): { contents: VertexContent[]; s
     const parts: VertexPart[] = []
     if (message.content) parts.push({ text: message.content })
     if (message.role === 'assistant') {
-      for (const call of message.toolCalls ?? []) parts.push({ functionCall: { name: call.name, args: call.arguments } })
+      for (const call of message.toolCalls ?? []) {
+        parts.push({
+          functionCall: { id: call.id, name: call.name, args: call.arguments },
+          ...(call.thoughtSignature ? { thoughtSignature: call.thoughtSignature } : {})
+        })
+      }
     }
     if (parts.length > 0) contents.push({ role: message.role === 'assistant' ? 'model' : 'user', parts })
   }

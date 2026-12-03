@@ -58,7 +58,7 @@ describe('Vertex AI provider', () => {
       },
       generateContentStream: async function* (request) {
         requests.push(request)
-        yield { candidates: [{ content: { parts: [{ text: 'Reading the file.' }, { functionCall: { name: 'read_file', args: { path: 'src/App.tsx' } } }] } }] }
+        yield { candidates: [{ content: { parts: [{ text: 'Reading the file.' }, { functionCall: { name: 'read_file', args: { path: 'src/App.tsx' } }, thoughtSignature: 'vertex-thought-signature' }] } }] }
       }
     })
     const fetchImpl: typeof fetch = async () => {
@@ -76,8 +76,17 @@ describe('Vertex AI provider', () => {
     const agent = await completeAgentTurn(messages, tools, fetchImpl, { firstByteMs: 1_000, idleMs: 1_000, deadlineMs: 5_000 })
 
     assert.equal(agent.content, 'Reading the file.')
-    assert.deepEqual(agent.toolCalls[0], { id: 'vertex_call_1', name: 'read_file', arguments: { path: 'src/App.tsx' } })
+    assert.deepEqual(agent.toolCalls[0], { id: 'vertex_call_1', name: 'read_file', arguments: { path: 'src/App.tsx' }, thoughtSignature: 'vertex-thought-signature' })
     assert.equal((requests[1]?.config as { tools?: unknown[] }).tools?.length, 1)
+
+    await completeAgentTurn([
+      ...messages,
+      { role: 'assistant', content: agent.content, toolCalls: agent.toolCalls },
+      { role: 'tool', name: 'read_file', toolCallId: 'vertex_call_1', content: 'App source.' }
+    ], tools, fetchImpl, { firstByteMs: 1_000, idleMs: 1_000, deadlineMs: 5_000 })
+    const replay = requests[2]?.contents as { role: string; parts: { thoughtSignature?: string; functionCall?: unknown }[] }[]
+    const replayedCall = replay.find((item) => item.role === 'model')?.parts.find((part) => part.functionCall)
+    assert.equal(replayedCall?.thoughtSignature, 'vertex-thought-signature')
   })
 
   it('sends image bytes to Vertex for screenshot judging, description, and layer matching', async (context) => {

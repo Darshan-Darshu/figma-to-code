@@ -5,6 +5,7 @@ import type { CatalogOperation } from '../annotation/types.ts'
 import type { DesignFile, DesignNode } from '../design.ts'
 import { compileBlueprint } from './blueprint.ts'
 import { loginGenerationInput } from './login-fixture.ts'
+import { scopedInput } from './scope.ts'
 import { compileProjectSpec, renderProjectSpec } from './spec.ts'
 
 describe('compileProjectSpec', () => {
@@ -42,6 +43,15 @@ describe('compileProjectSpec', () => {
     assert.equal(spec.screens[0]?.id, 'screen-login')
     assert.ok(spec.screens[0]?.frames.some((frame) => frame.role === 'error'))
     assert.equal(spec.operations[0]?.id, 'op-login')
+  })
+
+  it('promotes only the selected annotated frame to the generation root', () => {
+    const input = { ...loginGenerationInput(), selectedRootIds: ['2:9'] }
+    const originalFrames = input.project.screens[0]!.frames.map((frame) => ({ ...frame }))
+    const scoped = scopedInput(input)
+    const frames = scoped.project.screens[0]!.frames
+    assert.deepEqual(frames.map((frame) => [frame.nodeId, frame.role]), [['2:9', 'default']])
+    assert.deepEqual(input.project.screens[0]!.frames, originalFrames)
   })
 
   it('reports navigation to an unselected screen instead of expanding scope silently', () => {

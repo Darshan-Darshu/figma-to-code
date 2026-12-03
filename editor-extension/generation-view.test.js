@@ -3,6 +3,12 @@ const { describe, it } = require('node:test')
 const { applyGenerationEvent, emptyView, renderGeneration } = require('./generation-view')
 
 describe('generation view', () => {
+  it('shows when generation is waiting on the model', () => {
+    const state = applyGenerationEvent(emptyView(), { kind: 'status', mode: 'running', label: 'Waiting for model (30s)' })
+    assert.match(renderGeneration(state), /Waiting for model \(30s\)/)
+    assert.match(renderGeneration(state), /data-action="stop"/)
+  })
+
   it('renders a tool row, a diff row, a measurement row, and Stop', () => {
     let state = emptyView()
     const fixture = [

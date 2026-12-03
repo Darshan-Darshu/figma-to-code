@@ -5,6 +5,8 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import type { ChildProcess } from 'node:child_process'
 import { loginGenerationInput } from '../../shared/generation/login-fixture.ts'
+import { compileProjectSpec } from '../../shared/generation/spec.ts'
+import { readSnapshot } from '../../shared/generation/snapshot.ts'
 import { editorMissingMessage, launchEditor, resolveEditor } from './launch.ts'
 import { prepareGeneration } from './prepare.ts'
 import { saveProjectFolder } from './project-folder.ts'
@@ -27,10 +29,23 @@ describe('prepareGeneration', () => {
     assert.equal((await prepareGeneration({ root, projectRoot: root, extensionPath: root, request: { ...request, design: null } })).ok, false)
   })
 
+  it('does not fall back to an annotation default when no Figma root is selected', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-selection-required-'))
+    const input = loginGenerationInput()
+    const result = await prepareGeneration({
+      root,
+      projectRoot: root,
+      extensionPath: root,
+      request: { action: 'write', project: input.project, design: input.design, edits: null, knownIds: [...input.knownIds!] }
+    })
+    assert.equal(result.ok, false)
+    if (!result.ok) assert.match(result.message, /Select at least one Figma screen/)
+  })
+
   it('opens the editor from the current design before the plan is approved', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'generation-prepare-'))
     const input = loginGenerationInput()
-    const request = { action: 'open' as const, project: input.project, design: input.design ?? null, edits: null, knownIds: [...(input.knownIds ?? [])] }
+    const request = { action: 'open' as const, project: input.project, design: input.design ?? null, edits: null, knownIds: [...(input.knownIds ?? [])], selectedRootIds: ['2:1', '3:1'] }
     const editor = path.join(root, 'code.sh')
     const project = await mkdtemp(path.join(root, 'project-'))
     assert.equal((await saveProjectFolder(root, input.project.fileKey, project)).ok, true)
@@ -49,8 +64,13 @@ describe('prepareGeneration', () => {
     })
     assert.equal(opened.ok, true)
     if (!opened.ok) return
-    const snapshot = JSON.parse(await readFile(path.join(opened.blueprintDir, 'source', 'compile-input.json'), 'utf8')) as { project: { fileKey: string } }
+    const snapshot = JSON.parse(await readFile(path.join(opened.blueprintDir, 'source', 'compile-input.json'), 'utf8')) as { project: { fileKey: string }; selectedRootIds?: string[] }
     assert.equal(snapshot.project.fileKey, input.project.fileKey)
+    assert.deepEqual(snapshot.selectedRootIds, ['2:1', '3:1'])
+    const restored = readSnapshot(snapshot)
+    assert.ok(restored)
+    const restoredSpec = compileProjectSpec(restored)
+    assert.equal(restoredSpec.screens.length, 2, JSON.stringify(restoredSpec.gaps))
     assert.equal(spawned[0], editor)
     assert.equal(spawned.includes('--extensionDevelopmentPath'), true)
     assert.equal(spawned.includes(root), true)
@@ -59,8 +79,8 @@ describe('prepareGeneration', () => {
     assert.equal(spawned.at(-1), opened.blueprintDir)
 
     input.project.plan.framework = 'react'
-    const approved = await prepareGeneration({ root, projectRoot: root, extensionPath: root, request: { ...request, action: 'approve', project: input.project } })
-    assert.equal(approved.ok, true)
+    const approved = await prepareGeneration({ root, projectRoot: root, extensionPath: root, request: { ...request, action: 'approve', project: input.project, selectedRootIds: undefined } })
+    assert.equal(approved.ok, true, approved.message)
     const kept = await prepareGeneration({
       root,
       projectRoot: root,
@@ -98,7 +118,7 @@ describe('prepareGeneration', () => {
     const editor = path.join(root, 'code.sh')
     const project = await mkdtemp(path.join(root, 'project-'))
     assert.equal((await saveProjectFolder(root, input.project.fileKey, project)).ok, true)
-    const request = { action: 'open' as const, project: input.project, design: input.design ?? null, edits: null, knownIds: [...(input.knownIds ?? [])] }
+    const request = { action: 'open' as const, project: input.project, design: input.design ?? null, edits: null, knownIds: [...(input.knownIds ?? [])], selectedRootIds: ['2:1'] }
     const first = await prepareGeneration({
       root,
       projectRoot: root,

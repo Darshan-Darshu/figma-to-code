@@ -45,6 +45,10 @@ function setup() {
   return { spec, config: reactConfig(spec.revision, 'approved'), graph: compileTaskGraph(spec) }
 }
 
+function firstScreenFile(ready: ReturnType<typeof setup>): string {
+  return ready.graph.tasks.find((task) => task.screenId)?.files[0] ?? 'src/App.tsx'
+}
+
 function harness(complete: AgentIO['completeAgent'], call?: (name: string, input: Record<string, string>) => ToolResult | null, state: AgentState = emptyAgentState()): { io: AgentIO; events: { kind?: string; tone?: string; line?: string; label?: string }[]; calls: number } {
   const events: { kind?: string; tone?: string; line?: string; label?: string }[] = []
   let calls = 0
@@ -162,9 +166,10 @@ describe('runAgentHarness', () => {
 
   it('compares the default screen before filling fields or navigating', async () => {
     const ready = setup()
+    const sourceFile = firstScreenFile(ready)
     const actions: string[] = []
     const script = [
-      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' })]),
+      turn([call('write_file', { path: sourceFile, contents: 'export {}\n' })]),
       turn([call('attempt_completion', { summary: 'done' })])
     ]
     const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
@@ -179,8 +184,9 @@ describe('runAgentHarness', () => {
 
   it('rejects a browser navigation assertion whose tool succeeded at the wrong route', async () => {
     const ready = setup()
+    const sourceFile = firstScreenFile(ready)
     const script = [
-      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' })]),
+      turn([call('write_file', { path: sourceFile, contents: 'export {}\n' })]),
       turn([call('attempt_completion', { summary: 'done' })])
     ]
     const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
@@ -228,14 +234,103 @@ describe('runAgentHarness', () => {
     assert.match(prompt, /acceptanceCriteria/)
   })
 
-  it('stops when the same tool call is repeated', async () => {
+  it('bounds repeated exploration after the implementation limit', async () => {
     const ready = setup()
     const box = harness(async () => turn([call('read_file', { path: 'src/App.tsx' })]))
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
     assert.equal(box.calls, 16)
     assert.equal(result.code, 1)
-    assert.match(result.message, /repeated/)
+    assert.match(result.message, /no screen-code edit/)
     assert.equal(result.state.blocked?.taskId, 'agent')
+  })
+
+  it('requires implementation after eight read-only turns and restores it on retry', async () => {
+    const ready = setup()
+    const persisted: AgentState[] = []
+    let restrictedTools: string[] = []
+    let readAttempts = 0
+    let attemptedUnlistedRead = false
+    const box = harness(async (messages, tools) => {
+      restrictedTools = tools.map((item) => item.function.name)
+      if (!attemptedUnlistedRead) {
+        attemptedUnlistedRead = true
+        return turn([call('read_file', { path: 'context/figma.md' })])
+      }
+      assert.match(messages.find((message) => message.role === 'tool' && message.name === 'read_file')?.content ?? '', /Repository exploration is paused/)
+      return { content: '', toolCalls: [], failed: true, message: 'stop after checking tools' }
+    }, (name, input) => {
+      if (name === 'read_file' && input.path === 'context/figma.md') {
+        readAttempts += 1
+        return { ok: true, text: '# Figma' }
+      }
+      return null
+    })
+    const state: AgentState = {
+      ...emptyAgentState(),
+      emptyBuild: true,
+      iteration: 8,
+      messages: Array.from({ length: 8 }, (_, index) => ({
+        role: 'assistant' as const,
+        content: '',
+        toolCalls: [call('list_dir', { path: `src/${index}` }, `list-${index}`)]
+      }))
+    }
+    await runAgentHarness({ ...ready, state, io: box.io, persist: async (next) => { persisted.push(next) } })
+    assert.equal(restrictedTools.includes('read_file'), true)
+    assert.equal(restrictedTools.includes('list_dir'), false)
+    assert.equal(restrictedTools.includes('grep_repo'), false)
+    assert.equal(restrictedTools.includes('edit_file'), true)
+    assert.equal(readAttempts, 0)
+    assert.equal(persisted.at(-1)?.implementationRequired, true)
+    assert.equal(readAgentState(JSON.parse(agentStateText(persisted.at(-1)!))).implementationRequired, true)
+  })
+
+  it('keeps a legacy run guarded after a token edit until screen code is written', async () => {
+    const ready = setup()
+    const sourceFile = firstScreenFile(ready)
+    const turns = [
+      turn([call('read_file', { path: sourceFile }, 'source-read')]),
+      turn([call('edit_file', { path: 'src/lib/tokens/tokens.css', old_string: 'old', new_string: 'new' }, 'token-edit')]),
+      turn([call('read_file', { path: 'context/figma.md' }, 'context-read')]),
+      turn([call('write_file', { path: sourceFile, contents: 'export {}\n' }, 'screen-write')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop after screen edit' }
+    ]
+    let contextReads = 0
+    let sourceReads = 0
+    let tokenEditTools: string[] = []
+    let postScreenEditTools: string[] = []
+    let turnsSeen = 0
+    const snapshots: AgentState[] = []
+    const box = harness(async (_messages, tools) => {
+      const turnIndex = turnsSeen++
+      const current = turns.shift() ?? { content: '', toolCalls: [], failed: true, message: 'unexpected turn' }
+      if (current.toolCalls[0]?.id === 'token-edit') tokenEditTools = tools.map((item) => item.function.name)
+      if (turnIndex === 4) postScreenEditTools = tools.map((item) => item.function.name)
+      return current
+    }, (name, input) => {
+      if (name === 'read_file' && input.path === sourceFile) { sourceReads += 1; return { ok: true, text: 'screen source' } }
+      if (name === 'read_file' && input.path === 'context/figma.md') { contextReads += 1; return { ok: true, text: '# Figma' } }
+      if (name === 'edit_file' || name === 'write_file') return { ok: true, text: `Wrote ${input.path}.` }
+      return null
+    })
+    const saved = readAgentState({
+      emptyBuild: true,
+      agentIteration: 20,
+      agentEdits: 1,
+      implementationRequired: false,
+      agentMessages: [
+        { role: 'assistant', content: '', toolCalls: [{ id: 'old-token-edit', name: 'edit_file', arguments: { path: 'src/lib/tokens/tokens.css', old_string: 'a', new_string: 'b' } }] },
+        { role: 'tool', name: 'edit_file', toolCallId: 'old-token-edit', content: 'Wrote src/lib/tokens/tokens.css.' }
+      ]
+    })
+    assert.equal(saved.implementationRequired, true)
+    await runAgentHarness({ ...ready, state: saved, io: box.io, persist: async (state) => { snapshots.push(state) } })
+    assert.equal(sourceReads, 1)
+    assert.equal(contextReads, 0)
+    assert.equal(tokenEditTools.includes('list_dir'), false)
+    assert.equal(snapshots.at(-1)?.screenEdits, 1)
+    assert.equal(snapshots.at(-1)?.implementationRequired, false)
+    assert.equal(postScreenEditTools.includes('list_dir'), true)
   })
 
   it('keeps an ambiguous edit and rejects completion before any edit succeeds', async () => {
@@ -259,14 +354,15 @@ describe('runAgentHarness', () => {
 
   it('rejects completion while a screen misses the contract, then accepts the match', async () => {
     const ready = setup()
+    const sourceFile = firstScreenFile(ready)
     let measures = 0
     const script = [
-      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' }, 'write')]),
+      turn([call('write_file', { path: sourceFile, contents: 'export {}\n' }, 'write')]),
       turn([call('attempt_completion', { summary: 'first' }, 'first')]),
       turn([call('attempt_completion', { summary: 'second' }, 'second')])
     ]
     const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'extra' }, (name, input) => {
-      if (name === 'write_file') return { ok: true, text: 'Wrote src/App.tsx.' }
+      if (name === 'write_file') return { ok: true, text: `Wrote ${input.path}.` }
       if (name === 'browser' && input.action === 'measure') {
         measures += 1
         return { ok: true, text: measures === 1 ? WIDE : MEASURED }
@@ -288,6 +384,7 @@ describe('runAgentHarness', () => {
       emptyBuild: true,
       agentIteration: 2,
       agentEdits: 1,
+      agentScreenEdits: 1,
       agentMessages: [{ role: 'user', content: 'keep me' }]
     })
     const box = harness(async () => turn([call('attempt_completion', { summary: 'done' }, 'done')]))
@@ -295,6 +392,29 @@ describe('runAgentHarness', () => {
     assert.equal(result.code, 0)
     assert.equal(result.state.messages[0]?.content, 'keep me')
     assert.equal(result.state.messages.some((message) => message.content.includes('You are a coding agent')), false)
+  })
+
+  it('drops an unsigned Vertex call and result when retrying its signature error', async () => {
+    const ready = setup()
+    const saved = readAgentState({
+      emptyBuild: true,
+      blocked: { taskId: 'agent', reason: 'Vertex AI request failed: Function call is missing a thought_signature.' },
+      agentMessages: [
+        { role: 'user', name: 'design_context', content: 'Continue the implementation.' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'vertex_call_1', name: 'list_dir', arguments: { path: '.' } }] },
+        { role: 'tool', name: 'list_dir', toolCallId: 'vertex_call_1', content: 'src/ and package.json' }
+      ]
+    })
+    let sent: AgentMessage[] = []
+    const box = harness(async (messages) => {
+      sent = messages
+      return { content: '', toolCalls: [], failed: true, message: 'stop after validating repaired history' }
+    })
+    const result = await runAgentHarness({ ...ready, state: saved, io: box.io })
+    assert.equal(result.message, 'stop after validating repaired history')
+    assert.equal(sent.some((message) => message.toolCalls?.some((toolCall) => toolCall.id === 'vertex_call_1')), false)
+    assert.equal(sent.some((message) => message.role === 'tool' && message.toolCallId === 'vertex_call_1'), false)
+    assert.equal(sent.some((message) => message.name === 'design_context'), true)
   })
 
   it('retries one timeout and records it in the feed', async () => {
@@ -408,14 +528,15 @@ describe('runAgentHarness', () => {
 
   it('attaches the same excerpt when completion runs a failing check', async () => {
     const ready = setup()
+    const sourceFile = firstScreenFile(ready)
     const file = Array.from({ length: 30 }, (_, index) => index === 12 ? '  ]' : `line ${index + 1}`).join('\n')
     const script: AgentTurn[] = [
-      turn([call('write_file', { path: 'src/App.tsx', contents: 'export {}\n' }, 'write')]),
+      turn([call('write_file', { path: sourceFile, contents: 'export {}\n' }, 'write')]),
       turn([call('attempt_completion', { summary: 'done' }, 'done')]),
       { content: '', toolCalls: [], failed: true, message: 'stop the script' }
     ]
     const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name, input) => {
-      if (name === 'write_file') return { ok: true, text: 'Wrote src/App.tsx.' }
+      if (name === 'write_file') return { ok: true, text: `Wrote ${input.path}.` }
       if (name === 'shell') return { ok: false, text: "src/A.tsx(10,1): error TS1005: ';' expected." }
       if (name === 'read_file' && input.path.endsWith('tokens.css')) return { ok: true, text: '/* tokens */\n' }
       if (name === 'read_file') return { ok: true, text: file }
@@ -454,9 +575,38 @@ describe('runAgentHarness', () => {
     assert.equal(note.includes('attempt_completion'), false)
     assert.equal(result.code, 1)
   })
+
+  it('keeps implementation tools available after a token-only build near the iteration limit', async () => {
+    const ready = setup()
+    let names: string[] = []
+    const box = harness(async (_messages, tools) => {
+      names = tools.map((tool) => tool.function.name)
+      return { content: '', toolCalls: [], failed: true, message: 'stop after checking tools' }
+    })
+    await runAgentHarness({
+      ...ready,
+      state: { ...emptyAgentState(), emptyBuild: true, iteration: 98, edits: 1, builtEdits: 1, implementationRequired: true },
+      io: box.io
+    })
+    assert.equal(names.includes('edit_file'), true)
+    assert.equal(names.includes('attempt_completion'), true)
+  })
 })
 
 describe('agent tool helpers', () => {
+  it('preserves Vertex thought signatures when saved agent messages are restored', () => {
+    const signature = 'vertex-thought-signature'
+    const state = readAgentState({
+      agentMessages: [{
+        role: 'assistant', content: '',
+        toolCalls: [{ id: 'vertex_call_1', name: 'read_file', arguments: { path: 'src/App.tsx' }, thoughtSignature: signature }]
+      }]
+    })
+    assert.equal(state.messages[0]?.toolCalls?.[0]?.thoughtSignature, signature)
+    const restored = readAgentState(JSON.parse(agentStateText(state)))
+    assert.equal(restored.messages[0]?.toolCalls?.[0]?.thoughtSignature, signature)
+  })
+
   it('pins design context when older tool turns are compacted', () => {
     const messages = bloatedHistory('z'.repeat(20_000))
     messages.splice(1, 0, { role: 'user', name: 'design_context', content: 'Exact Figma text and component mappings' })

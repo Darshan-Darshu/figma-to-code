@@ -11,6 +11,9 @@ import {
   BUILD_FAILED_TEXT,
   CLOSURE_TEXT,
   EXPLORE_NUDGE_TEXT,
+  EXPLORE_STREAK,
+  IMPLEMENTATION_STALLED_TEXT,
+  IMPLEMENTATION_TURN_LIMIT,
   MAX_ITERATIONS,
   NO_EDIT_TEXT,
   READ_ONLY_TOOLS,
@@ -55,27 +58,51 @@ export interface AgentState {
   messages: AgentMessage[]
   iteration: number
   edits: number
+  screenEdits: number
+  implementationTurns: number
   builtEdits: number
   matched: boolean
+  implementationRequired: boolean
 }
 
 export function emptyAgentState(): AgentState {
-  return { emptyBuild: false, scaffoldSteps: [], blocked: null, messages: [], iteration: 0, edits: 0, builtEdits: 0, matched: false }
+  return { emptyBuild: false, scaffoldSteps: [], blocked: null, messages: [], iteration: 0, edits: 0, screenEdits: 0, implementationTurns: 0, builtEdits: 0, matched: false, implementationRequired: false }
 }
 
 export function readAgentState(value: unknown): AgentState {
   const record = value && typeof value === 'object' ? value as Record<string, unknown> : {}
   const blocked = record.blocked && typeof record.blocked === 'object' ? record.blocked as Record<string, unknown> : null
+  const iteration = typeof record.agentIteration === 'number' ? record.agentIteration : 0
+  const edits = typeof record.agentEdits === 'number' ? record.agentEdits : 0
+  const screenEdits = typeof record.agentScreenEdits === 'number' ? record.agentScreenEdits : 0
   return {
     emptyBuild: record.emptyBuild === true,
     scaffoldSteps: strings(record.scaffoldSteps),
     blocked: blocked && typeof blocked.taskId === 'string' && typeof blocked.reason === 'string' ? { taskId: blocked.taskId, reason: blocked.reason } : null,
     messages: readMessages(record.agentMessages),
-    iteration: typeof record.agentIteration === 'number' ? record.agentIteration : 0,
-    edits: typeof record.agentEdits === 'number' ? record.agentEdits : 0,
+    iteration,
+    edits,
+    screenEdits,
+    implementationTurns: typeof record.agentImplementationTurns === 'number' ? record.agentImplementationTurns : 0,
     builtEdits: typeof record.agentBuiltEdits === 'number' ? record.agentBuiltEdits : 0,
-    matched: record.agentMatched === true
+    matched: record.agentMatched === true,
+    implementationRequired: record.implementationRequired === true || (screenEdits === 0 && iteration >= EXPLORE_STREAK)
   }
+}
+
+function discardUnsignedVertexCalls(state: AgentState): void {
+  if (!/function call is missing a thought_signature/i.test(state.blocked?.reason ?? '')) return
+  const invalidIds = new Set(state.messages.flatMap((message) => message.role === 'assistant'
+    ? (message.toolCalls ?? []).filter((call) => call.id.startsWith('vertex_call_') && !call.thoughtSignature).map((call) => call.id)
+    : []))
+  if (invalidIds.size === 0) return
+  state.messages = state.messages.flatMap((message) => {
+    if (message.role === 'tool' && message.toolCallId && invalidIds.has(message.toolCallId)) return []
+    if (message.role !== 'assistant' || !message.toolCalls?.some((call) => invalidIds.has(call.id))) return [message]
+    const toolCalls = message.toolCalls.filter((call) => !invalidIds.has(call.id))
+    if (!message.content && toolCalls.length === 0) return []
+    return [{ ...message, toolCalls }]
+  })
 }
 
 export function agentStateText(state: AgentState): string {
@@ -92,8 +119,11 @@ export function agentStateText(state: AgentState): string {
     agentMessages: state.messages,
     agentIteration: state.iteration,
     agentEdits: state.edits,
+    agentScreenEdits: state.screenEdits,
+    agentImplementationTurns: state.implementationTurns,
     agentBuiltEdits: state.builtEdits,
-    agentMatched: state.matched
+    agentMatched: state.matched,
+    implementationRequired: state.implementationRequired
   }, null, 2)}\n`
 }
 
@@ -109,6 +139,9 @@ export async function runAgentHarness(input: {
 }): Promise<{ code: number; message: string; state: AgentState }> {
   const io = input.io
   const state = copyState(input.state)
+  discardUnsignedVertexCalls(state)
+  const screenFiles = new Set(input.graph.tasks.filter((task) => task.screenId).flatMap((task) => task.files))
+  state.screenEdits = Math.max(state.screenEdits, countSuccessfulScreenEdits(state.messages, screenFiles))
   const save = async () => {
     if (input.persist) await input.persist(state)
   }
@@ -122,7 +155,9 @@ export async function runAgentHarness(input: {
   if (!allowed.ok) return finish(1, allowed.message, 'blocked', 'Blocked')
   if (input.config.artifactId && (input.planning?.artifactId !== input.config.artifactId || input.graph.tasks.some((task) => !input.contexts?.[task.id]))) return finish(1, 'The approved planning context is missing or does not match the artifact.', 'blocked', 'Blocked')
 
+  if (state.blocked?.reason === IMPLEMENTATION_STALLED_TEXT) state.implementationTurns = 0
   state.blocked = null
+  state.implementationRequired = state.screenEdits === 0 && (state.implementationRequired || state.iteration >= EXPLORE_STREAK)
   if (state.emptyBuild) {
     for (const task of input.graph.tasks) {
       if (task.kind === 'scaffold' && !state.scaffoldSteps.includes(task.id)) state.scaffoldSteps.push(task.id)
@@ -175,30 +210,35 @@ export async function runAgentHarness(input: {
 
   for (let iteration = state.iteration + 1; iteration <= MAX_ITERATIONS; iteration += 1) {
     if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
+    if (state.implementationRequired && state.implementationTurns >= IMPLEMENTATION_TURN_LIMIT) {
+      state.blocked = { taskId: 'agent', reason: IMPLEMENTATION_STALLED_TEXT }
+      return finish(1, IMPLEMENTATION_STALLED_TEXT, 'blocked', 'Blocked')
+    }
     const stationarity = stationarityAction(streak)
     if (stationarity === 'stop') {
       state.blocked = { taskId: 'agent', reason: 'The same tool call was repeated.' }
       return finish(1, state.blocked.reason, 'blocked', 'Blocked')
     }
     const checkFailed = latestCheckFailed(state.messages)
+    state.implementationRequired ||= state.screenEdits === 0 && (state.iteration >= EXPLORE_STREAK || explorationStreak(names))
     const notes = [
       stationarity === 'nudge' ? STATIONARITY_NUDGE_TEXT : '',
       !checkFailed && explorationStreak(names) ? EXPLORE_NUDGE_TEXT : '',
       checkFailed ? BUILD_FAILED_TEXT : (iterationNudge(iteration) ?? '')
     ].filter(Boolean)
     for (const note of notes) state.messages.push({ role: 'user', content: note })
-    const closure = closureOnly(iteration) && state.builtEdits === state.edits && state.edits > 0
-    const tools = agentTools(closure)
+    const closure = closureOnly(iteration) && state.builtEdits === state.edits && state.screenEdits > 0
+    const tools = agentTools(closure, state.implementationRequired)
     state.messages = compactMessages(state.messages)
     await save()
-    let turn = await io.completeAgent(state.messages, tools)
+    let turn = await completeAgentWithProgress(io, state.messages, tools)
     if (turn.timedOut) {
       io.emit({ kind: 'feed', tone: 'note', line: TIMEOUT_TEXT })
       state.messages = compactMessages(state.messages)
       await save()
-      turn = await io.completeAgent(state.messages, tools)
+      turn = await completeAgentWithProgress(io, state.messages, tools)
     } else if (turn.failed) {
-      turn = await io.completeAgent(state.messages, tools)
+      turn = await completeAgentWithProgress(io, state.messages, tools)
     }
     if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
     if (turn.timedOut) {
@@ -211,21 +251,38 @@ export async function runAgentHarness(input: {
       state.blocked = { taskId: 'agent', reason: message }
       return finish(1, message, 'blocked', 'Blocked')
     }
+    io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
     if (turn.content.trim()) io.emit({ kind: 'feed', tone: 'thinking', line: turn.content.trim() })
     if (turn.toolCalls.length === 0) {
       state.messages.push({ role: 'assistant', content: turn.content })
       state.messages.push({ role: 'user', content: 'Call a tool, or call attempt_completion when the screens are implemented.' })
       state.iteration = iteration
+      if (state.implementationRequired) state.implementationTurns += 1
       await save()
       continue
     }
-    const outcome = await applyCalls(turn, closure, input, state, io, streak, names)
+    const outcome = await applyCalls(turn, closure, input, state, io, streak, names, screenFiles)
     state.iteration = iteration
+    if (state.implementationRequired) state.implementationTurns += 1
     await save()
     if (outcome.done) return outcome.result
   }
   state.blocked = { taskId: 'agent', reason: 'The iteration budget was used.' }
   return finish(1, state.blocked.reason, 'blocked', 'Blocked')
+}
+
+async function completeAgentWithProgress(io: AgentIO, messages: AgentMessage[], tools: ToolDefinition[]): Promise<AgentTurn> {
+  const started = Date.now()
+  io.emit({ kind: 'status', mode: 'running', label: 'Waiting for model' })
+  const timer = setInterval(() => {
+    const seconds = Math.floor((Date.now() - started) / 1000)
+    io.emit({ kind: 'status', mode: 'running', label: `Waiting for model (${seconds}s)` })
+  }, 15_000)
+  try {
+    return await io.completeAgent(messages, tools)
+  } finally {
+    clearInterval(timer)
+  }
 }
 
 async function applyCalls(
@@ -235,14 +292,15 @@ async function applyCalls(
   state: AgentState,
   io: AgentIO,
   streak: string[],
-  names: string[]
+  names: string[],
+  screenFiles: ReadonlySet<string>
 ): Promise<{ done: true; result: { code: number; message: string; state: AgentState } } | { done: false }> {
   const calls = turn.toolCalls
   state.messages.push({ role: 'assistant', content: turn.content, toolCalls: calls })
   const readResults = new Map<number, ToolResult>()
   await Promise.all(calls.map(async (call, index) => {
     if (!READ_ONLY_TOOLS.has(call.name)) return
-    readResults.set(index, await executeCall(call, closure, input, state, io, streak, names))
+    readResults.set(index, await executeCall(call, closure, input, state, io, streak, names, screenFiles))
   }))
   for (const [index, call] of calls.entries()) {
     if (READ_ONLY_TOOLS.has(call.name)) {
@@ -254,7 +312,7 @@ async function applyCalls(
       if (result) return { done: true, result }
       continue
     }
-    remember(state, call, await executeCall(call, closure, input, state, io, streak, names))
+    remember(state, call, await executeCall(call, closure, input, state, io, streak, names, screenFiles))
   }
   return { done: false }
 }
@@ -265,7 +323,7 @@ async function completeAttempt(
   state: AgentState,
   io: AgentIO
 ): Promise<{ code: number; message: string; state: AgentState } | null> {
-  if (state.edits === 0) {
+  if (state.screenEdits === 0) {
     remember(state, call, { ok: false, text: NO_EDIT_TEXT, code: 'rejected' })
     return null
   }
@@ -291,7 +349,8 @@ async function executeCall(
   state: AgentState,
   io: AgentIO,
   streak: string[],
-  names: string[]
+  names: string[],
+  screenFiles: ReadonlySet<string>
 ): Promise<ToolResult> {
   if (closure && call.name !== 'attempt_completion') {
     return { ok: false, text: CLOSURE_TEXT, code: 'rejected' }
@@ -300,6 +359,10 @@ async function executeCall(
   streak.push(fingerprint)
   names.push(call.name)
   io.emit({ kind: 'feed', tone: 'tool', line: toolLine(call) })
+  if (state.implementationRequired && READ_ONLY_TOOLS.has(call.name)) {
+    const sourceRead = call.name === 'read_file' && screenFiles.has(call.arguments.path ?? '')
+    if (!sourceRead) return { ok: false, text: 'Repository exploration is paused. Read a task-owned screen source file or implement the screen.', code: 'rejected' }
+  }
   if (call.name === 'edit_file' || call.name === 'write_file') {
     const rejection = reviewAgentPath(call.arguments.path ?? '')
     if (rejection) return { ok: false, text: rejection, code: 'rejected' }
@@ -309,6 +372,11 @@ async function executeCall(
     const result = await dispatch(call, input.config, io)
     if (result.ok) {
       state.edits += 1
+      if (screenFiles.has(call.arguments.path ?? '')) {
+        state.screenEdits += 1
+        state.implementationRequired = false
+        state.implementationTurns = 0
+      }
       io.emit({ kind: 'feed', tone: 'edit', line: call.arguments.path ?? '', path: call.arguments.path ?? '', added: change.added, removed: change.removed })
       return result
     }
@@ -570,9 +638,22 @@ function copyState(state: AgentState): AgentState {
     messages: state.messages.map((message) => ({ ...message, toolCalls: message.toolCalls?.map((call) => ({ ...call, arguments: { ...call.arguments } })) })),
     iteration: state.iteration,
     edits: state.edits,
+    screenEdits: state.screenEdits,
+    implementationTurns: state.implementationTurns,
     builtEdits: state.builtEdits,
-    matched: state.matched
+    matched: state.matched,
+    implementationRequired: state.implementationRequired
   }
+}
+
+function countSuccessfulScreenEdits(messages: AgentMessage[], screenFiles: ReadonlySet<string>): number {
+  const successfulCalls = new Set(messages.flatMap((message) =>
+    message.role === 'tool' && (message.name === 'edit_file' || message.name === 'write_file') && /^Wrote\s/.test(message.content) && message.toolCallId
+      ? [message.toolCallId]
+      : []))
+  return messages.reduce((count, message) => count + (message.role === 'assistant'
+    ? (message.toolCalls ?? []).filter((call) => successfulCalls.has(call.id) && screenFiles.has(call.arguments.path ?? '')).length
+    : 0), 0)
 }
 
 function readMessages(value: unknown): AgentMessage[] {
@@ -593,7 +674,12 @@ function readMessages(value: unknown): AgentMessage[] {
         const args = toolCall.arguments && typeof toolCall.arguments === 'object' ? toolCall.arguments as Record<string, unknown> : {}
         const input: Record<string, string> = {}
         for (const [key, entry] of Object.entries(args)) if (typeof entry === 'string') input[key] = entry
-        return [{ id: toolCall.id, name: toolCall.name, arguments: input }]
+        return [{
+          id: toolCall.id,
+          name: toolCall.name,
+          arguments: input,
+          ...(typeof toolCall.thoughtSignature === 'string' ? { thoughtSignature: toolCall.thoughtSignature } : {})
+        }]
       })
     }
     return [message]

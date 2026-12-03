@@ -10,15 +10,15 @@ export function declarationsFromContracts(contracts: DesignContract[]): string[]
   for (const contract of contracts) {
     for (const color of contract.tokens.colors) colors.add(color.toLowerCase())
     for (const style of contract.tokens.type) type.set(typeKey(style), style)
-    for (const value of contract.tokens.space) space.add(value)
-    for (const value of contract.tokens.radii) radii.add(value)
+    for (const value of contract.tokens.space) if (Number.isFinite(value)) space.add(value)
+    for (const value of contract.tokens.radii) if (Number.isFinite(value)) radii.add(value)
     for (const shadow of contract.tokens.shadows) shadows.add(shadow)
   }
   const lines: string[] = []
   for (const color of [...colors].sort()) lines.push(colorDeclaration(color))
   for (const style of [...type.values()]) lines.push(...typeDeclarations(style))
-  for (const value of [...space].sort((left, right) => left - right)) lines.push(`--space-${value}: ${value}px;`)
-  for (const value of [...radii].sort((left, right) => left - right)) lines.push(`--radius-${value}: ${value}px;`)
+  for (const value of [...space].sort((left, right) => left - right)) lines.push(`--space-${numericTokenName(value)}: ${value}px;`)
+  for (const value of [...radii].sort((left, right) => left - right)) lines.push(`--radius-${numericTokenName(value)}: ${value}px;`)
   for (const shadow of [...shadows].sort()) lines.push(`--shadow-${slug(shadow)}: ${shadow};`)
   return unique(lines)
 }
@@ -50,9 +50,11 @@ function declarationFromCriterion(criterion: string): string[] {
 
 function declarationFromToken(property: string, value: string): string[] {
   if (property === 'fill' || property === 'color') return [colorDeclaration(value)]
-  if (property === 'fontSize' || property === 'font-size') return [`--font-size-${value}: ${value}px;`]
-  if (property === 'fontWeight' || property === 'font-weight') return [`--font-weight-${value}: ${value};`]
-  if (property === 'cornerRadius' || property === 'radius') return [`--radius-${value}: ${value}px;`]
+  const numericValue = Number(value)
+  if (!Number.isFinite(numericValue)) return []
+  if (property === 'fontSize' || property === 'font-size') return [`--font-size-${numericTokenName(numericValue)}: ${value}px;`]
+  if (property === 'fontWeight' || property === 'font-weight') return [`--font-weight-${numericTokenName(numericValue)}: ${value};`]
+  if (property === 'cornerRadius' || property === 'radius') return [`--radius-${numericTokenName(numericValue)}: ${value}px;`]
   return []
 }
 
@@ -64,11 +66,17 @@ function colorDeclaration(value: string): string {
 function typeDeclarations(style: DesignContract['tokens']['type'][number]): string[] {
   const lines: string[] = []
   if (style.fontFamily) lines.push(`--font-family-${slug(style.fontFamily)}: ${style.fontFamily};`)
-  if (style.fontSize != null) lines.push(`--font-size-${style.fontSize}: ${style.fontSize}px;`)
-  if (style.fontWeight != null) lines.push(`--font-weight-${style.fontWeight}: ${style.fontWeight};`)
-  if (style.lineHeight != null) lines.push(`--line-height-${style.lineHeight}: ${style.lineHeight}px;`)
-  if (style.letterSpacing != null) lines.push(`--letter-spacing-${style.letterSpacing}: ${style.letterSpacing}px;`)
+  if (style.fontSize != null && Number.isFinite(style.fontSize)) lines.push(`--font-size-${numericTokenName(style.fontSize)}: ${style.fontSize}px;`)
+  if (style.fontWeight != null && Number.isFinite(style.fontWeight)) lines.push(`--font-weight-${numericTokenName(style.fontWeight)}: ${style.fontWeight};`)
+  if (style.lineHeight != null && Number.isFinite(style.lineHeight)) lines.push(`--line-height-${numericTokenName(style.lineHeight)}: ${style.lineHeight}px;`)
+  if (style.letterSpacing != null && Number.isFinite(style.letterSpacing)) lines.push(`--letter-spacing-${numericTokenName(style.letterSpacing)}: ${style.letterSpacing}px;`)
   return lines
+}
+
+function numericTokenName(value: number): string {
+  const [coefficient, exponent] = Math.abs(Object.is(value, -0) ? 0 : value).toString().toLowerCase().split('e')
+  const exponentName = exponent === undefined ? '' : `-exp-${Number(exponent) < 0 ? `negative-${Math.abs(Number(exponent))}` : exponent}`
+  return `${value < 0 ? 'negative-' : ''}${coefficient?.replace('.', '-') ?? '0'}${exponentName}`
 }
 
 function typeKey(style: DesignContract['tokens']['type'][number]): string {

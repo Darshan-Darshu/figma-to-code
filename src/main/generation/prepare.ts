@@ -36,12 +36,15 @@ export async function prepareGeneration(input: {
   if (loaded.corrupt || !FILE_KEY.test(loaded.project.fileKey)) return { ok: false, message: 'Annotations could not be prepared for generation.' }
   const dirs = generationDirs(input.root, loaded.project.fileKey)
   if (!dirs) return { ok: false, message: 'Annotations could not be prepared for generation.' }
+  const previous = input.request.action === 'approve' && input.request.selectedRootIds === undefined
+    ? await readCompileSnapshot(dirs.blueprintDir)
+    : null
   const compileInput: CompileInput = {
     project: loaded.project,
     design: asDesign(input.request.design),
     edits: asEdits(input.request.edits),
     knownIds: new Set(input.request.knownIds),
-    selectedRootIds: input.request.selectedRootIds ?? loaded.project.screens.flatMap((screen) => screen.frames.filter((frame) => frame.role === 'default').map((frame) => frame.nodeId))
+    selectedRootIds: input.request.selectedRootIds ?? previous?.selectedRootIds
   }
   const error = scopeError(compileInput)
   if (error) return { ok: false, message: error }
