@@ -5,6 +5,7 @@ import path from 'node:path'
 import { describe, it } from 'node:test'
 import type { ImportProgress } from '../../shared/design.ts'
 import { ImportJobManager } from './import-jobs.ts'
+import { readStoredDesign } from './recents.ts'
 
 async function fixture(intercept?: (url: URL, init?: RequestInit) => Promise<Response | undefined>) {
   const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'figma-jobs-'))
@@ -29,8 +30,11 @@ async function fixture(intercept?: (url: URL, init?: RequestInit) => Promise<Res
       return Response.json({ images: Object.fromEntries(ids.map((id) => [id, `https://cdn.example/${id}`])) })
     }
     if (url.pathname.endsWith('/nodes')) {
-      const page = pages.find((item) => item.id === url.searchParams.get('ids'))!
-      return Response.json({ nodes: { [page.id]: { document: page } } })
+      const ids = url.searchParams.get('ids')!.split(',')
+      return Response.json({ nodes: Object.fromEntries(ids.map((id) => {
+        const document = [...pages, ...pages.flatMap((page) => page.children)].find((item) => item.id === id)!
+        return [id, { document }]
+      })) })
     }
     return Response.json({ name: 'Demo', version, document: {
       id: '0:0', name: 'Document', type: 'DOCUMENT', children: pages.map((page) => ({ ...page, children: [] }))
@@ -47,6 +51,71 @@ async function fixture(intercept?: (url: URL, init?: RequestInit) => Promise<Res
 const input = { url: 'https://www.figma.com/design/FileKey/Demo', token: 'job-token' }
 
 describe('progressive import jobs', () => {
+  it('opens before stalled details, paints early, checkpoints pause, and resumes details on reopen', async () => {
+    let blocked = true
+    let detailStarted!: () => void
+    let imageStarted!: () => void
+    const details = new Promise<void>((resolve) => { detailStarted = resolve })
+    const image = new Promise<void>((resolve) => { imageStarted = resolve })
+    const test = await fixture(async (url, init) => {
+      if (url.pathname.endsWith('/nodes') && url.searchParams.get('ids') === '2:2' && blocked) {
+        detailStarted()
+        return new Promise<Response>((_resolve, reject) => {
+          init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true })
+        })
+      }
+      if (url.hostname === 'cdn.example') imageStarted()
+      return undefined
+    })
+    const metadata = { name: 'Demo', version: '42', document: { id: '0:0', name: 'Document', type: 'DOCUMENT', children: [{ id: '1:2', name: 'Page 2', type: 'CANVAS' }] } }
+    try {
+      const ready = await test.manager.load(1, 'FileKey', input, { metadata, selectedPageIds: ['1:2'] })
+      assert.equal(ready.file.structureComplete, false)
+      assert.deepEqual(ready.file.pendingNodeIds, ['2:2'])
+      assert.equal(test.requests.length, 1)
+      assert.equal(test.requests[0].searchParams.get('depth'), '1')
+      test.manager.start(1, ready.jobId)
+      await Promise.all([details, image])
+      assert.ok(!test.events.some((event) => event.phase === 'complete'))
+      await assert.rejects(test.manager.withAssets(1, 'FileKey', async () => 'export'), /Node details are still loading/)
+      await test.manager.pause(1, ready.jobId)
+      const stored = await readStoredDesign(test.cacheDir, 'FileKey')
+      assert.deepEqual(stored?.pendingNodeIds, ['2:2'])
+      assert.equal(stored?.structureComplete, false)
+      blocked = false
+      const reopened = await test.manager.adopt(1, stored!, input.token, input.url)
+      await test.manager.finish(1, 'FileKey')
+      assert.equal(reopened.file.structureComplete, true)
+      assert.deepEqual(reopened.file.pendingNodeIds, [])
+      assert.ok(test.events.some((event) => event.jobId === reopened.jobId && event.nodeDetails?.complete))
+    } finally { await test.cleanup() }
+  })
+
+  it('imports only chosen pages, renders only their images, and persists additive scope', async () => {
+    const test = await fixture()
+    const metadata = { name: 'Demo', version: '42', document: { id: '0:0', name: 'Document', type: 'DOCUMENT', children: [1, 2, 3].map((index) => ({ id: `1:${index}`, name: `Page ${index}`, type: 'CANVAS' })) } }
+    try {
+      const first = await test.manager.load(1, 'FileKey', input, { metadata, selectedPageIds: ['1:2'], sessionId: 'selection-session' })
+      assert.deepEqual(test.requests.map((url) => url.searchParams.get('ids')), ['1:2'])
+      assert.ok(test.events.some((event) => event.phase === 'loading' && event.sessionId === 'selection-session' && event.version === '42' && event.jobId === first.jobId && event.pageId === '1:2'))
+      assert.ok(!test.requests.some((url) => url.pathname.includes('/images/')))
+      await test.manager.finish(1, 'FileKey')
+      assert.deepEqual(test.requests.filter((url) => url.pathname.includes('/images/')).map((url) => url.searchParams.get('ids')), ['2:2'])
+      const next = await test.manager.load(1, 'FileKey', input, { metadata, selectedPageIds: ['1:1'] })
+      assert.deepEqual(next.file.pages.map((page) => page.id), ['1:1', '1:2'])
+      assert.deepEqual(test.requests.filter((url) => url.pathname.endsWith('/nodes')).map((url) => url.searchParams.get('ids')), ['1:2', '2:2', '1:1'])
+      assert.equal(test.manager.start(1, first.jobId), false)
+      await test.manager.finish(1, 'FileKey')
+      assert.deepEqual(test.requests.filter((url) => url.pathname.includes('/images/')).map((url) => url.searchParams.get('ids')), ['2:2', '2:1'])
+      const stored = await readStoredDesign(test.cacheDir, 'FileKey')
+      assert.equal(stored?.scopedImport, true)
+      assert.deepEqual(stored?.pages.map((page) => page.id), ['1:1', '1:2'])
+      const restored = await test.manager.adopt(1, stored!, input.token, input.url)
+      assert.deepEqual(restored.file.pages.map((page) => page.id), ['1:1', '1:2'])
+      assert.ok(!test.requests.some((url) => url.searchParams.get('ids') === '1:3'))
+    } finally { await test.cleanup() }
+  })
+
   it('drains an interrupted old download before reimporting the same file', async () => {
     let blocked = true
     let downloading!: () => void

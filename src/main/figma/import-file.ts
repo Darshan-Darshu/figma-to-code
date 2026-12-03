@@ -18,6 +18,9 @@ export interface ImportDesignOptions {
   flush?: () => Promise<void>
   fetchImpl?: typeof fetch
   cachedDesign?: DesignFile | null
+  selectedPageIds?: string[]
+  metadata?: FigmaFileJson
+  inventoryOnly?: boolean
   priorityPage?: () => string | null
   runBatch?: (task: () => Promise<IteratorResult<void>>) => Promise<IteratorResult<void>>
   onTiming?: (phase: string, elapsedMs: number) => void
@@ -26,16 +29,24 @@ export interface ImportDesignOptions {
 export async function loadDesignStructure(options: ImportDesignOptions): Promise<DesignFile> {
   const fetchImpl = options.fetchImpl ?? fetch
   const started = performance.now()
-  const payload = await fetchFigmaFile(options.fileKey, options.token, fetchImpl, 1)
-  const fileJson = parseFileJson(payload)
+  const fileJson = structuredClone(options.metadata ?? parseFileJson(await fetchFigmaFile(options.fileKey, options.token, fetchImpl, 1)))
   options.onTiming?.('metadata', performance.now() - started)
   const cached = options.cachedDesign
-  if (cached?.structureComplete && cached.metadataVersion === DESIGN_METADATA_VERSION && cached.fileKey === options.fileKey && cached.version === fileJson.version) {
-    await attachCachedImages(cached, options.cacheDir)
-    options.onTiming?.('structure-ready', performance.now() - started)
-    return cached
+  const allPages = fileJson.document.children ?? []
+  const selected = options.selectedPageIds
+  if (selected && (selected.length === 0 || selected.some((id) => !allPages.some((page) => page.id === id)))) {
+    throw new FigmaApiError('Select at least one valid page from the page list.', 400)
   }
-  const metadataPages = fileJson.document.children ?? []
+  const retained = cached?.fileKey === options.fileKey && cached.scopedImport ? cached.pages.map((page) => page.id) : []
+  const scope = selected ? new Set([...retained, ...selected]) : null
+  const scopedPages = allPages.filter((page) => !scope || scope.has(page.id))
+  const reusable = cached?.structureComplete && cached.metadataVersion === DESIGN_METADATA_VERSION && cached.fileKey === options.fileKey && cached.version === fileJson.version ? cached : null
+  if (reusable && scopedPages.length === reusable.pages.length && scopedPages.every((page) => reusable.pages.some((entry) => entry.id === page.id))) {
+    await attachCachedImages(reusable, options.cacheDir)
+    options.onTiming?.('structure-ready', performance.now() - started)
+    return selected && !reusable.scopedImport ? { ...reusable, scopedImport: true } : reusable
+  }
+  const metadataPages = scopedPages.filter((page) => !reusable?.pages.some((entry) => entry.id === page.id))
   const completedPageIndices = new Set<number>()
   let completedStructurePages = 0
   const abort = new AbortController()
@@ -53,11 +64,13 @@ export async function loadDesignStructure(options: ImportDesignOptions): Promise
       updates: []
     })
     try {
-      const result = await fetchFigmaPage(options.fileKey, page.id, fileJson.version, options.token, fetchImpl, page.name)
+      const result = await fetchFigmaPage(options.fileKey, page.id, fileJson.version, options.token, fetchImpl, page.name, options.inventoryOnly ? 1 : PAGE_TREE_DEPTH)
       if (!isNode(result.document) || result.document.id !== page.id || result.document.type !== 'CANVAS') {
         throw new FigmaApiError(`Figma returned an invalid page (${page.id}). Import stopped to avoid missing content.`, 502)
       }
-      const hydrated = await hydratePageTree(result.document, options.fileKey, fileJson.version, options.token, fetchImpl, page.name)
+      const hydrated = options.inventoryOnly
+        ? { document: result.document, styles: {}, components: {}, componentSets: {} }
+        : await hydratePageTree(result.document, options.fileKey, fileJson.version, options.token, fetchImpl, page.name)
       const position = index + 1
       completedPageIndices.add(index)
       while (completedPageIndices.has(completedStructurePages)) completedStructurePages += 1
@@ -89,7 +102,36 @@ export async function loadDesignStructure(options: ImportDesignOptions): Promise
   }
   fileJson.document = { ...fileJson.document, children: results.map((result) => result.document) }
   const design = buildDesignFile(fileJson, options.fileKey)
-  design.structureComplete = true
+  if (reusable) {
+    const newPages = new Map(design.pages.map((page) => [page.id, page]))
+    const previousPages = new Map(reusable.pages.map((page) => [page.id, page]))
+    design.pages = scopedPages.map((page) => newPages.get(page.id) ?? previousPages.get(page.id)!)
+    const copyNode = (id: string): void => {
+      const node = reusable.nodes[id]
+      if (!node || design.nodes[id]) return
+      design.nodes[id] = structuredClone(node)
+      node.childIds.forEach(copyNode)
+    }
+    for (const page of design.pages) {
+      if (!newPages.has(page.id)) {
+        copyNode(page.id)
+        page.childIds.forEach(copyNode)
+      }
+    }
+    const styles = new Map((reusable.styles ?? []).map((style) => [style.id, style]))
+    for (const style of design.styles ?? []) {
+      const resolved = style.kind === 'color' ? style.paints.length > 0
+        : style.kind === 'effect' ? style.effects.length > 0 : style.fontFamily !== null || style.fontSize !== null
+      if (!styles.has(style.id) || resolved) styles.set(style.id, style)
+    }
+    design.styles = [...styles.values()]
+    design.warnings = [...new Set([...reusable.warnings, ...design.warnings])]
+  }
+  if (selected || cached?.scopedImport) design.scopedImport = true
+  const removed = retained.filter((id) => !allPages.some((page) => page.id === id))
+  if (removed.length > 0) design.warnings.push(`${removed.length} previously imported page(s) are no longer in this Figma version. Saved edits and annotations are retained.`)
+  design.pendingNodeIds = options.inventoryOnly ? results.flatMap((result) => boundaryContainers(result.document, 1)) : []
+  design.structureComplete = design.pendingNodeIds.length === 0
   await attachCachedImages(design, options.cacheDir)
   options.onTiming?.('structure-ready', performance.now() - started)
   return design
@@ -97,6 +139,77 @@ export async function loadDesignStructure(options: ImportDesignOptions): Promise
 
 const PAGE_TREE_DEPTH = 6
 const CONTAINER_TYPES = new Set(['BOOLEAN_OPERATION', 'CANVAS', 'COMPONENT', 'COMPONENT_SET', 'DOCUMENT', 'FRAME', 'GROUP', 'INSTANCE', 'SECTION'])
+
+export async function hydrateDesignStructure(design: DesignFile, options: ImportDesignOptions): Promise<void> {
+  if (!design.pendingNodeIds) return
+  const expanded = new Set<string>()
+  while (design.pendingNodeIds.length > 0) {
+    const priority = options.priorityPage?.()
+    const queue = [...design.pendingNodeIds].sort((first, second) =>
+      Number(nodePage(design, second) === priority) - Number(nodePage(design, first) === priority))
+    const batch = queue.slice(0, 4)
+    const pageId = nodePage(design, batch[0]) ?? design.pages[0]?.id ?? ''
+    const pageName = design.pages.find((page) => page.id === pageId)?.name ?? 'selected page'
+    options.onProgress({ fileKey: design.fileKey, pageId, completedPages: 0, totalPages: design.pages.length,
+      message: `Loading node details for ${pageName}: ${expanded.size} groups loaded, ${design.pendingNodeIds.length} pending...`, updates: [] })
+    const sources = await fetchFigmaNodes(design.fileKey, batch, design.version, options.token, options.fetchImpl ?? fetch, 2, `node details for "${pageName}"`)
+    const documents: FigmaNodeJson[] = []
+    const styles: Record<string, unknown> = {}
+    const components: Record<string, unknown> = {}
+    const componentSets: Record<string, unknown> = {}
+    for (const id of batch) {
+      const source = sources.get(id)
+      if (!source || !isNode(source.document) || source.document.id !== id || source.document.type !== design.nodes[id]?.type) {
+        throw new FigmaApiError(`Figma did not return valid node details for ${id}. Resume loading to retry.`, 502)
+      }
+      documents.push(source.document)
+      Object.assign(styles, source.styles)
+      Object.assign(components, source.components)
+      Object.assign(componentSets, source.componentSets)
+    }
+    const fragment = buildDesignFile({ name: design.name, version: design.version, styles, components, componentSets,
+      document: { id: 'detail-document', name: 'Details', type: 'DOCUMENT', children: [
+        { id: pageId, name: pageName, type: 'CANVAS', children: documents }
+      ] } }, design.fileKey)
+    for (const id of batch) fragment.nodes[id].parentId = design.nodes[id].parentId
+    for (const [id, node] of Object.entries(fragment.nodes)) {
+      node.imageUrl = design.nodes[id]?.imageUrl ?? node.imageUrl
+      node.svgUrl = design.nodes[id]?.svgUrl ?? node.svgUrl
+    }
+    Object.assign(design.nodes, fragment.nodes)
+    for (const id of batch) expanded.add(id)
+    const remaining: Set<string> = new Set(design.pendingNodeIds.filter((id) => !expanded.has(id)))
+    for (const document of documents) {
+      for (const id of boundaryContainers(document, 2)) {
+        if (!expanded.has(id)) remaining.add(id)
+      }
+    }
+    design.pendingNodeIds = [...remaining]
+    design.structureComplete = remaining.size === 0
+    const mergedStyles = new Map((design.styles ?? []).map((style) => [style.id, style]))
+    for (const style of fragment.styles ?? []) {
+      const resolved = style.kind === 'color' ? style.paints.length > 0
+        : style.kind === 'effect' ? style.effects.length > 0 : style.fontFamily !== null || style.fontSize !== null
+      if (!mergedStyles.has(style.id) || resolved) mergedStyles.set(style.id, style)
+    }
+    design.styles = [...mergedStyles.values()]
+    options.onProgress({ fileKey: design.fileKey, pageId, completedPages: 0, totalPages: design.pages.length,
+      message: design.structureComplete ? 'Node details loaded.' : `Loaded ${expanded.size} node groups; ${remaining.size} pending...`,
+      styles: design.styles, nodeDetails: { nodes: fragment.nodes, pendingNodeIds: [...remaining], complete: design.structureComplete }, updates: [] })
+    await options.persist?.(design)
+  }
+}
+
+function nodePage(design: DesignFile, id: string): string | null {
+  const visited = new Set<string>()
+  let current: string | null = id
+  while (current && !visited.has(current)) {
+    if (design.pages.some((page) => page.id === current)) return current
+    visited.add(current)
+    current = design.nodes[current]?.parentId ?? null
+  }
+  return null
+}
 
 async function hydratePageTree(
   root: FigmaNodeJson,
@@ -524,7 +637,7 @@ function asStyleNode(value: unknown): FigmaNodeJson | null {
   return value as unknown as FigmaNodeJson
 }
 
-function parseFileJson(value: unknown): FigmaFileJson {
+export function parseFileJson(value: unknown): FigmaFileJson {
   if (!isRecord(value)) {
     throw new FigmaApiError('Figma returned an invalid file response; expected a JSON object.', 502)
   }

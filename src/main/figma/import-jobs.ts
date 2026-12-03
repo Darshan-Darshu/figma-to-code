@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { DesignFile, ImportInput, ImportProgress } from '../../shared/design.js'
-import { FigmaApiError, withFigmaRequestContext } from './client.js'
-import { attachCachedImages, loadDesignStructure, loadFileStyles, pageNeedsPaint, paintMissingPages } from './import-file.js'
+import { FigmaApiError, withFigmaRequestContext, withFigmaRequestSignal } from './client.js'
+import { attachCachedImages, hydrateDesignStructure, loadDesignStructure, loadFileStyles, pageNeedsPaint, paintMissingPages, type ImportDesignOptions } from './import-file.js'
 import { createDesignCheckpoint, readStoredDesign, rememberProject, saveDesignFile } from './recents.js'
 import { createLimiter } from './work-queue.js'
+import type { FigmaFileJson } from './model.js'
 
 interface ImportJob {
   id: string
@@ -38,16 +39,24 @@ export class ImportJobManager {
     this.fetchImpl = fetchImpl
   }
 
-  async load(owner: number, fileKey: string, input: ImportInput): Promise<{ file: DesignFile; jobId: string }> {
-    return this.install(owner, fileKey, input, async (job) => loadDesignStructure({
-      ...input,
-      fileKey,
-      cacheDir: this.cacheDir,
-      fetchImpl: this.fetchImpl,
-      cachedDesign: await readStoredDesign(this.cacheDir, fileKey),
-      onTiming: (phase, elapsedMs) => this.timing(job, phase, elapsedMs),
-      onProgress: () => undefined
-    }))
+  async load(owner: number, fileKey: string, input: ImportInput, scope?: { metadata: FigmaFileJson; selectedPageIds: string[]; sessionId?: string }): Promise<{ file: DesignFile; jobId: string }> {
+    return this.install(owner, fileKey, input, async (job) => {
+      const file = await loadDesignStructure({
+        ...input,
+        ...scope,
+        inventoryOnly: Boolean(scope),
+        fileKey,
+        cacheDir: this.cacheDir,
+        fetchImpl: this.fetchImpl,
+        cachedDesign: await readStoredDesign(this.cacheDir, fileKey),
+        onTiming: (phase, elapsedMs) => this.timing(job, phase, elapsedMs),
+        onProgress: (progress) => {
+          if (scope?.sessionId) this.publish(owner, job, { ...progress, sessionId: scope.sessionId })
+        }
+      })
+      job.priority = scope?.selectedPageIds[0] ?? null
+      return file
+    })
   }
 
   async adopt(owner: number, file: DesignFile, token: string, url: string): Promise<{ file: DesignFile; jobId: string }> {
@@ -109,10 +118,10 @@ export class ImportJobManager {
     job.task = this.context(job, async () => {
       let message = ''
       try {
-        if (!job.token && job.file!.pages.some((page) => pageNeedsPaint(job.file!, page.id))) {
+        if (!job.token && (job.file!.pendingNodeIds?.length || job.file!.pages.some((page) => pageNeedsPaint(job.file!, page.id)))) {
           throw new Error('Import the file again to resume image loading with a Figma token.')
         }
-        await paintMissingPages(job.file!, {
+        const options: ImportDesignOptions = {
           url: job.url, token: job.token, fileKey: job.fileKey, cacheDir: this.cacheDir,
           fetchImpl: this.fetchImpl,
           priorityPage: () => job.priority,
@@ -120,7 +129,20 @@ export class ImportJobManager {
           persist: () => job.checkpoint.mark(),
           flush: () => job.checkpoint.flush(),
           onProgress: (progress) => this.publish(owner, job, progress)
-        }, this.fetchImpl)
+        }
+        const workers = new AbortController()
+        const failures: unknown[] = []
+        const watch = (task: Promise<void>): Promise<void> => task.catch((error: unknown) => {
+          failures.push(error)
+          workers.abort(error)
+          throw error
+        })
+        await withFigmaRequestSignal(workers.signal, () => Promise.allSettled([
+          watch(hydrateDesignStructure(job.file!, options)),
+          watch(paintMissingPages(job.file!, options, this.fetchImpl))
+        ]))
+        if (failures.length > 0) throw failures[0]
+        if (job.file!.pendingNodeIds !== undefined) await paintMissingPages(job.file!, options, this.fetchImpl)
         job.abort.signal.throwIfAborted()
         if (job.token && !job.file!.structureComplete && !job.file!.styles?.length) {
           const styles = await loadFileStyles(job.fileKey, job.token, this.fetchImpl)
@@ -128,15 +150,16 @@ export class ImportJobManager {
           this.publish(owner, job, { ...this.progress(job, ''), styles })
         }
         const missing = job.file!.pages.filter((page) => pageNeedsPaint(job.file!, page.id)).length
+        if (job.file!.pendingNodeIds?.length) throw new Error('Node details are incomplete. Resume loading to retry.')
         if (missing > 0) throw new Error(`${missing} page(s) still have missing images. Resume loading to retry.`)
         await job.checkpoint.flush()
         await rememberProject(this.cacheDir, job.file!, job.url)
         job.phase = 'complete'
-        message = job.file!.warnings.length > 0 ? `Images loaded with ${job.file!.warnings.length} render warning(s).` : 'Images loaded.'
+        message = job.file!.warnings.length > 0 ? `Content loaded with ${job.file!.warnings.length} render warning(s).` : 'Content loaded.'
       } catch (error) {
         job.phase = job.abort.signal.aborted ? 'cancelled'
           : error instanceof FigmaApiError && error.status === 429 ? 'paused' : 'failed'
-        message = error instanceof Error ? error.message : 'Image loading failed.'
+        message = error instanceof Error ? error.message : 'Content loading failed.'
       } finally {
         try {
           if (job.phase !== 'complete') {
@@ -169,7 +192,7 @@ export class ImportJobManager {
     if (this.jobs.get(owner) !== job) return
     job.abort = new AbortController()
     job.phase = 'paused'
-    this.publish(owner, job, this.progress(job, 'Image loading paused.'))
+    this.publish(owner, job, this.progress(job, 'Content loading paused.'))
   }
 
   async cancel(owner: number, jobId?: string): Promise<void> {
@@ -193,6 +216,7 @@ export class ImportJobManager {
   async withAssets<Output>(owner: number, fileKey: string, task: (file: DesignFile) => Promise<Output>): Promise<Output | undefined> {
     const job = this.jobs.get(owner)
     if (!job || job.fileKey !== fileKey || !job.file) return undefined
+    if (job.file.pendingNodeIds?.length) throw new Error('Node details are still loading. Retry after content loading completes.')
     const operation = job.assets(() => this.context(job, async () => {
       const result = await task(job.file!)
       await job.checkpoint.mark()
@@ -208,7 +232,7 @@ export class ImportJobManager {
     if (!job || job.fileKey !== fileKey || !job.file) return null
     this.start(owner, job.id)
     await job.task
-    if (job.abort.signal.aborted || job.phase !== 'complete') throw new Error('Image loading is incomplete. Resume loading before generating code.')
+    if (job.abort.signal.aborted || job.phase !== 'complete' || job.file.pendingNodeIds?.length) throw new Error('Image loading is incomplete. Resume content loading before generating code.')
     return job.file
   }
 
@@ -216,7 +240,8 @@ export class ImportJobManager {
     return withFigmaRequestContext({
       signal: job.abort.signal,
       version: job.file?.version,
-      onTiming: (phase, elapsedMs) => this.timing(job, phase, elapsedMs)
+      onTiming: (phase, elapsedMs) => this.timing(job, phase, elapsedMs),
+      onRequest: (event) => console.info('[figma-request]', JSON.stringify({ jobId: job.id, ...event }))
     }, task)
   }
 
@@ -238,6 +263,6 @@ export class ImportJobManager {
 
   private publish(owner: number, job: ImportJob, progress: ImportProgress): void {
     if (this.jobs.get(owner) !== job) return
-    this.send(owner, { ...progress, jobId: job.id, version: job.file?.version, phase: job.phase })
+    this.send(owner, { ...progress, jobId: job.id, version: job.file?.version ?? progress.version, phase: job.phase })
   }
 }

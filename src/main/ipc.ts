@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, webContents } from 'electron/main'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { ImportInput, ImportResult, OpenRecentResult, RecentProject, RenderNodesResult } from '../shared/design.js'
+import type { ImportFailure, ImportInput, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesResult, SelectedImportInput } from '../shared/design.js'
 import type { EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
@@ -16,12 +16,14 @@ import { readEditsFile, readSpecFile, writeEditsFile } from './figma/edits.js'
 import { saveAnnotationProject } from './figma/spec-store.js'
 import { cacheDirectory, exportNodeAssets, renderCachedPngs } from './figma/import-file.js'
 import { ImportJobManager } from './figma/import-jobs.js'
+import { PageDiscovery } from './figma/page-discovery.js'
 import { listRecents, readStoredDesign, saveDesignFile } from './figma/recents.js'
-import { FigmaUrlError, parseFigmaFileUrl } from './figma/parse-url.js'
+import { FigmaUrlError } from './figma/parse-url.js'
 import { loadFigmaToken, saveFigmaToken } from './figma/token-store.js'
 
 export function registerFigmaIpc(userData: string): void {
   const cacheDir = cacheDirectory(userData)
+  const discovery = new PageDiscovery(cacheDir)
   const jobs = new ImportJobManager(cacheDir, (owner, progress) => {
     const sender = webContents.fromId(owner)
     if (sender && !sender.isDestroyed()) sender.send('figma:progress', progress)
@@ -39,12 +41,14 @@ export function registerFigmaIpc(userData: string): void {
     watched.add(owner)
     sender.once('destroyed', () => {
       watched.delete(owner)
+      discovery.cancel(owner)
       viewRequests.delete(owner)
       void jobs.cancel(owner)
     })
-    sender.on('render-process-gone', () => { void jobs.cancel(owner) })
+    sender.on('render-process-gone', () => { discovery.cancel(owner); void jobs.cancel(owner) })
     sender.on('did-start-navigation', (_event, _url, _inPlace, isMainFrame) => {
       if (isMainFrame) {
+        discovery.cancel(owner)
         nextRequest(owner)
         void jobs.cancel(owner)
       }
@@ -54,11 +58,15 @@ export function registerFigmaIpc(userData: string): void {
   app.on('before-quit', (event) => {
     if (stopping) return
     event.preventDefault()
+    for (const owner of watched) discovery.cancel(owner)
     void jobs.stopAll().finally(() => { stopping = true; app.quit() })
   })
 
   ipcMain.handle('figma:cancel-import', (event, jobId?: unknown) => {
-    if (typeof jobId !== 'string') nextRequest(event.sender.id)
+    if (typeof jobId !== 'string') {
+      discovery.cancel(event.sender.id)
+      nextRequest(event.sender.id)
+    }
     return jobs.cancel(event.sender.id, typeof jobId === 'string' ? jobId : undefined)
   })
 
@@ -73,26 +81,32 @@ export function registerFigmaIpc(userData: string): void {
     if (typeof jobId === 'string' && typeof pageId === 'string') jobs.prioritize(event.sender.id, jobId, pageId)
   })
 
+  ipcMain.handle('figma:list-pages', async (event, input: unknown): Promise<PageListResult> => {
+    if (!isImportInput(input)) return { ok: false, error: 'bad-url', message: 'Enter a Figma file URL and a personal access token.' }
+    try {
+      watch(event.sender.id)
+      return await discovery.list(event.sender.id, input)
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') return { ok: false, error: 'cancelled', message: 'Page listing cancelled.' }
+      return failureFrom(error)
+    }
+  })
+
+  ipcMain.handle('figma:cancel-page-list', (event) => discovery.cancel(event.sender.id))
+
   ipcMain.handle('figma:import', async (event, input: unknown): Promise<ImportResult> => {
-    if (!isImportInput(input)) {
-      return { ok: false, error: 'bad-url', message: 'Enter a Figma file URL and a personal access token.' }
+    if (!isSelectedImportInput(input)) {
+      return { ok: false, error: 'figma', message: 'List pages and select the pages to import first.' }
     }
     if (!input.token.trim()) {
       return { ok: false, error: 'unauthorized', message: 'Enter a personal access token.' }
     }
 
-    let fileKey: string
     try {
-      fileKey = parseFigmaFileUrl(input.url).fileKey
-    } catch (error) {
-      const message = error instanceof FigmaUrlError ? error.message : 'Enter a Figma file URL.'
-      return { ok: false, error: 'bad-url', message }
-    }
-
-    const request = nextRequest(event.sender.id)
-    try {
+      const scope = discovery.take(event.sender.id, input)
+      const request = nextRequest(event.sender.id)
       watch(event.sender.id)
-      const loaded = await jobs.load(event.sender.id, fileKey, { url: input.url.trim(), token: input.token.trim() })
+      const loaded = await jobs.load(event.sender.id, scope.fileKey, { url: input.url.trim(), token: input.token.trim() }, { ...scope, sessionId: input.sessionId })
       if (viewRequests.get(event.sender.id) !== request) {
         await jobs.cancel(event.sender.id, loaded.jobId)
         return { ok: false, error: 'cancelled', message: 'Import cancelled.' }
@@ -114,6 +128,7 @@ export function registerFigmaIpc(userData: string): void {
     const request = nextRequest(event.sender.id)
     try {
       watch(event.sender.id)
+      discovery.cancel(event.sender.id)
       await jobs.cancel(event.sender.id)
       const file = await readStoredDesign(cacheDir, fileKey)
       if (!file) return { ok: false, message: 'This project could not be opened. Import it again.' }
@@ -247,7 +262,7 @@ export function registerFigmaIpc(userData: string): void {
     if (isRecord(input.design) && typeof input.design.fileKey === 'string') {
       try {
         const design = await jobs.finish(event.sender.id, input.design.fileKey)
-        if (design) request = { ...input, design }
+        if (design) request = { ...input, design, knownIds: [...new Set([...input.knownIds, ...Object.keys(design.nodes)])] }
       } catch (error) {
         return { ok: false, message: error instanceof Error ? error.message : 'Images are still loading.' }
       }
@@ -309,7 +324,7 @@ export function registerFigmaIpc(userData: string): void {
 const EDIT_WARNING = 'Saved edits could not be read. Starting from the imported file.'
 const SPEC_WARNING = 'Saved annotations could not be read. Starting with an empty spec.'
 
-function failureFrom(error: unknown): ImportResult {
+function failureFrom(error: unknown): ImportFailure {
   if (error instanceof FigmaApiError) {
     if (error.status === 403) return { ok: false, error: 'unauthorized', message: error.message }
     if (error.status === 404) return { ok: false, error: 'not-found', message: error.message }
@@ -353,4 +368,10 @@ function isImportInput(value: unknown): value is ImportInput {
     typeof value.url === 'string' &&
     typeof value.token === 'string'
   )
+}
+
+function isSelectedImportInput(value: unknown): value is SelectedImportInput {
+  return isImportInput(value) && 'sessionId' in value && typeof value.sessionId === 'string' &&
+    'selectedPageIds' in value && Array.isArray(value.selectedPageIds) && value.selectedPageIds.length > 0 &&
+    value.selectedPageIds.every((id) => typeof id === 'string' && id.length > 0)
 }

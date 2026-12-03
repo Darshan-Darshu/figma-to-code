@@ -1,12 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron/renderer'
-import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, RecentProject, RenderNodesInput, RenderNodesResult } from '../shared/design.js'
+import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesInput, RenderNodesResult, SelectedImportInput } from '../shared/design.js'
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
 import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
 
 contextBridge.exposeInMainWorld('api', {
-  importFigmaFile: (input: ImportInput): Promise<ImportResult> => ipcRenderer.invoke('figma:import', input),
+  listFigmaPages: (input: ImportInput): Promise<PageListResult> => ipcRenderer.invoke('figma:list-pages', input),
+  cancelPageDiscovery: (): Promise<void> => ipcRenderer.invoke('figma:cancel-page-list'),
+  importFigmaFile: (input: SelectedImportInput): Promise<ImportResult> => ipcRenderer.invoke('figma:import', input),
   listRecents: (): Promise<RecentProject[]> => ipcRenderer.invoke('figma:list-recents'),
   openRecent: (fileKey: string): Promise<OpenRecentResult> => ipcRenderer.invoke('figma:open-recent', fileKey),
   loadEdits: (fileKey: string): Promise<EditLoad> => ipcRenderer.invoke('figma:load-edits', fileKey),

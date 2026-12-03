@@ -112,7 +112,7 @@ export function mountAgentModal(root: HTMLElement, host: AgentModalHost): AgentM
     lockedScreen = next.mode === 'selection' && next.nodeId ? annotationScreenForNode(host.project(), host.file(), next.nodeId) : null
     brief.value = ''
     clearPlan()
-    setStatus('')
+    setStatus(host.file()?.pendingNodeIds?.length ? 'Node details are still loading. Wait for content loading to complete before AI annotation.' : '')
     renderPage()
     renderScreen()
     renderApis()
@@ -214,6 +214,10 @@ export function mountAgentModal(root: HTMLElement, host: AgentModalHost): AgentM
   }
 
   async function annotate(): Promise<void> {
+    if (host.file()?.pendingNodeIds?.length) {
+      setStatus('Node details are still loading. Wait for content loading to complete before AI annotation.', true)
+      return
+    }
     const chosen = selectedScreen()
     const operations = selectedOperations()
     const text = brief.value.trim()
