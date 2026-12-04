@@ -9,6 +9,7 @@
     "start": "npm run build && electron .",
     "test:annotation-ui": "npm run build && node scripts/annotation-ui-smoke.mjs",
     "test:import-ui": "npm run build && node scripts/import-ui-smoke.mjs",
+    "test:uifactory-import-ui": "npm run build && node scripts/ui-factory-import-smoke.mjs",
     "test": "node --experimental-strip-types --import ./test-register.mjs --test src/main/figma/*.test.ts src/main/agent/*.test.ts src/main/generation/*.test.ts src/renderer/*.test.ts src/shared/annotation/*.test.ts src/shared/annotation/agent/*.test.ts src/shared/generation/*.test.ts editor-extension/*.test.js"
   },
   "license": "MIT",

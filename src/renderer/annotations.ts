@@ -43,6 +43,8 @@ import { renderAnnotationEntries, type AnnotationDraft } from './annotation-edit
 import { screenCandidates } from '../shared/screen-discovery.js'
 import { annotationHistory, recordAnnotationChange, redoAnnotationChange, undoAnnotationChange } from '../shared/annotation/history.js'
 import { annotationMergeConflicts, applyAnnotationMerge, type AnnotationVersionEntry, type MergeConflict, type MergePick } from '../shared/annotation/versions.js'
+import { importUiFactoryBundle, isUiFactoryBundle } from '../shared/annotation/ui-factory-import.js'
+import type { UiFactoryImportResult } from '../shared/annotation/ui-factory-import.js'
 import { renderScreenActions } from './screen-actions.js'
 import { importPortableAnnotations, portableAnnotations, stableAnnotationJson } from '../shared/annotation/portable.js'
 import { compileProjectSpec } from '../shared/generation/spec.js'
@@ -133,6 +135,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
   let saveError: string | null = null
   let agentBusy = false
   let importPreview: AnnotationProject | null = null
+  let uiFactoryImportPreview: (UiFactoryImportResult & { conflicts: MergeConflict[]; picks: Record<string, MergePick> }) | null = null
   let versions: AnnotationVersionEntry[] = []
   let selectedVersionId = ''
   let storedPlans: { id: string; label: string; detail: string }[] = []
@@ -269,6 +272,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     projectEpoch += 1
     saveError = null
     importPreview = null
+    uiFactoryImportPreview = null
     if (spec.fileKey !== next.fileKey) {
       annotationDrafts.clear()
       versions = []
@@ -908,6 +912,53 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       block.append(button('apply-annotation-import', 'Apply replacement'))
       block.append(button('cancel-annotation-import', 'Cancel import'))
     }
+    if (uiFactoryImportPreview) {
+      const preview = uiFactoryImportPreview
+      block.append(factRow('UI Factory source', preview.sourceName))
+      block.append(factRow('Imported screens / frames', `${preview.counts.screens} / ${preview.counts.frames}`))
+      block.append(factRow('Imported APIs / components', `${preview.counts.operations} / ${preview.counts.components}`))
+      block.append(factRow('Imported rules / roles / stores', `${preview.counts.rules} / ${preview.counts.roles} / ${preview.counts.stores}`))
+      block.append(factRow('Imported flow actions', String(preview.counts.actions)))
+      block.append(factRow('Imported annotations / layer bindings', `${preview.counts.annotations} / ${preview.counts.bindings}`))
+      block.append(factRow('Unresolved layer references', String(preview.counts.unresolved)))
+      block.append(factRow('Unmapped sections / app chrome', `${preview.counts.unmappedSections} / ${preview.counts.unmappedAppChrome}`))
+      if (preview.conflicts.length > 0) {
+        block.append(note(`${preview.conflicts.length} conflict(s): choose which version to keep for each stable ID.`))
+        for (const conflict of preview.conflicts) {
+          const row = document.createElement('div')
+          row.className = 'annotation-entry'
+          row.append(note(conflictText(conflict)))
+          const keepCurrent = button('pick-ui-factory-import', 'Keep current')
+          keepCurrent.dataset.conflictKey = conflict.key
+          keepCurrent.dataset.side = 'left'
+          const useImported = button('pick-ui-factory-import', 'Use imported')
+          useImported.dataset.conflictKey = conflict.key
+          useImported.dataset.side = 'right'
+          if (preview.picks[conflict.key] === 'left') keepCurrent.classList.add('is-selected')
+          if (preview.picks[conflict.key] === 'right') useImported.classList.add('is-selected')
+          row.append(keepCurrent, useImported)
+          block.append(row)
+        }
+      } else {
+        block.append(note('No conflicts. Existing local-only records will be preserved.'))
+      }
+      if (preview.warnings.length > 0) {
+        const warningDetails = document.createElement('details')
+        const summary = document.createElement('summary')
+        summary.textContent = `Import warnings (${preview.warnings.length})`
+        const warningList = document.createElement('ul')
+        for (const warning of preview.warnings) {
+          const item = document.createElement('li')
+          item.textContent = warning
+          warningList.append(item)
+        }
+        warningDetails.append(summary, warningList)
+        block.append(warningDetails)
+      }
+      const apply = button('apply-ui-factory-import', 'Apply merge')
+      apply.disabled = preview.conflicts.some((conflict) => !preview.picks[conflict.key])
+      block.append(apply, button('cancel-annotation-import', 'Cancel import'))
+    }
     return block
   }
 
@@ -920,7 +971,18 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
       if (file.size > 10 * 1024 * 1024) throw new Error('Annotation packages must be smaller than 10 MB.')
       const value: unknown = JSON.parse(await file.text())
       if (epoch !== projectEpoch) return
-      importPreview = importPortableAnnotations(value, spec).project
+      if (isUiFactoryBundle(value)) {
+        const imported = importUiFactoryBundle(value, spec, host.file() ?? undefined)
+        imported.project.plan = structuredClone(spec.plan)
+        if (spec.roleSource) imported.project.roleSource = structuredClone(spec.roleSource)
+        const conflicts = annotationMergeConflicts(spec, imported.project)
+        if ('error' in conflicts) throw new Error(conflicts.error)
+        importPreview = null
+        uiFactoryImportPreview = { ...imported, conflicts, picks: {} }
+      } else {
+        importPreview = importPortableAnnotations(value, spec).project
+        uiFactoryImportPreview = null
+      }
       panel = 'handoff'
       paint()
     } catch (error) {
@@ -1535,12 +1597,28 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     if (action === 'export-annotations' || action === 'export-handoff' || action === 'export-diagnostics') { downloadAnnotations(action === 'export-annotations' ? 'annotations' : action === 'export-handoff' ? 'handoff' : 'diagnostics'); return }
     if (action === 'import-annotations') { annotationInput.click(); return }
     if (action === 'handoff-node' && target.dataset.nodeId) { host.onSelectNode?.(target.dataset.nodeId); return }
-    if (action === 'cancel-annotation-import') { importPreview = null; paint(); return }
+    if (action === 'pick-ui-factory-import' && uiFactoryImportPreview && target.dataset.conflictKey && (target.dataset.side === 'left' || target.dataset.side === 'right')) {
+      uiFactoryImportPreview.picks[target.dataset.conflictKey] = target.dataset.side
+      paint()
+      return
+    }
+    if (action === 'cancel-annotation-import') { importPreview = null; uiFactoryImportPreview = null; paint(); return }
     if (action === 'apply-annotation-import' && importPreview) {
       spec = { ...importPreview, revision: spec.revision }
       importPreview = null
       annotationDrafts.clear()
       void persist(elements.behaviorForm)
+      paint()
+      return
+    }
+    if (action === 'apply-ui-factory-import' && uiFactoryImportPreview) {
+      const counts = uiFactoryImportPreview.counts
+      const merged = applyAnnotationMerge(spec, uiFactoryImportPreview.project, uiFactoryImportPreview.picks, 'left')
+      if ('error' in merged) { host.setStatus(merged.error); return }
+      spec = { ...merged.project, revision: spec.revision }
+      uiFactoryImportPreview = null
+      annotationDrafts.clear()
+      void persist(elements.behaviorForm, true, `UI Factory merge saved. Preview contained ${counts.annotations} annotations and ${counts.bindings} layer bindings; ${counts.unresolved} layer references need attention.`)
       paint()
       return
     }
@@ -2063,7 +2141,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     }
   }
 
-  async function persist(form: HTMLFormElement, record = true): Promise<void> {
+  async function persist(form: HTMLFormElement, record = true, successMessage?: string): Promise<void> {
     if (record) history = recordAnnotationChange(history, spec)
     const undo = elements.behaviorForm.querySelector<HTMLButtonElement>('[data-action="undo-annotation"]')
     const redo = elements.behaviorForm.querySelector<HTMLButtonElement>('[data-action="redo-annotation"]')
@@ -2099,6 +2177,7 @@ export function mountAnnotations(elements: AnnotationElements, host: AnnotationH
     saveError = null
     if (retry) retry.hidden = true
     setStatus(form, '')
+    if (successMessage) host.setStatus(successMessage)
     host.onChange()
     renderOperations()
   }
