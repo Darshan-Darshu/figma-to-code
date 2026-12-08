@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { compileDesignContract, contractNodeText, contractPrompt, contractQuery, sectionClassOf } from './design-contract.ts'
+import { compileDesignContract, contractNodeText, contractPrompt, contractQuery, sectionClassOf, tokenPage } from './design-contract.ts'
 import type { DesignNode } from '../design.ts'
 
 describe('compileDesignContract', () => {
@@ -128,6 +128,50 @@ describe('compileDesignContract', () => {
     assert.doesNotMatch(queried, /Empty wrapper/)
     assert.match(contractNodeText(contract, 'vec') ?? '', /Icon vector/)
     assert.match(contractPrompt(contract), /Icon vector/)
+  })
+
+  it('reads one level and cites token ids instead of the color list', () => {
+    const nodes = loginNodes()
+    const email = nodes['2:2']
+    assert.ok(email)
+    email.childIds = ['2:2a']
+    email.fill = '#112233'
+    nodes['2:2a'] = node({ id: '2:2a', name: 'Label', parentId: '2:2', text: 'Work', fill: '#112233', childIds: ['2:2b'], bounds: { x: 24, y: 120, width: 100, height: 20 } })
+    nodes['2:2b'] = node({ id: '2:2b', name: 'Hint', parentId: '2:2a', text: 'Grandchild hint', bounds: { x: 24, y: 140, width: 80, height: 12 } })
+    const contract = compileDesignContract(nodes, '2:1', 'screen-login')
+    assert.ok(contract)
+    const queried = contractQuery(contract, '2:2')
+    assert.ok(queried)
+    assert.match(queried, /Work/)
+    assert.match(queried, /next=2:2a/)
+    assert.match(queried, /fill color:0/)
+    assert.doesNotMatch(queried, /Grandchild hint/)
+    assert.doesNotMatch(queried, /#112233/)
+    assert.doesNotMatch(queried, /Colors:/)
+    const page = tokenPage(contract, 'colors', 0)
+    assert.ok(page)
+    assert.match(page, /color:0 #112233/)
+  })
+
+  it('pages token values', () => {
+    const nodes = loginNodes()
+    const root = nodes['2:1']
+    assert.ok(root)
+    for (let index = 0; index < 45; index += 1) {
+      const id = `c:${index}`
+      root.childIds.push(id)
+      nodes[id] = node({ id, name: `Swatch ${index}`, parentId: '2:1', fill: `#${(index + 1).toString(16).padStart(6, '0')}`, bounds: { x: index, y: 0, width: 4, height: 4 } })
+    }
+    const contract = compileDesignContract(nodes, '2:1', 'screen-login')
+    assert.ok(contract)
+    const page = tokenPage(contract, 'colors', 0)
+    assert.ok(page)
+    assert.match(page, /color:0 /)
+    assert.match(page, /offset 40/)
+    const next = tokenPage(contract, 'colors', 40)
+    assert.ok(next)
+    assert.match(next, /color:40 /)
+    assert.doesNotMatch(next, /offset/)
   })
 })
 

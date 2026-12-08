@@ -151,7 +151,7 @@ describe('planning harness', () => {
         workers += 1
         if (workers === 1) {
           const brief = messages.find((message) => message.name === 'planning_brief')
-          assert.match(brief?.content ?? '', /Screen screen-login\nRoute \/login\nSections:\n- 2:2 Email/)
+          assert.match(brief?.content ?? '', /Screen screen-login\nRoute \/login\nBatch 1 of 1\nSections:\n- 2:2 Email 352x44 text="UNIQUE_NODE_TEXT" children=0 tokens=type:0/)
           assert.equal(brief?.content.includes('agent-screen-dashboard'), false)
           return turn([call('read_nodes', { screenId: 'screen-login', parentId: '2:2' })])
         }
@@ -174,7 +174,7 @@ describe('planning harness', () => {
         assert.equal(isLead(tools), true)
         leads += 1
         if (leads === 1) return turn([call('run_phase', { stage: 'architecture', brief: 'too soon' })])
-        assert.match(messages.map((message) => message.content).join('\n'), /Run evidence:screen-login next/)
+        assert.match(messages.map((message) => message.content).join('\n'), /Run evidence:screen-login:1 next/)
         return { content: '', toolCalls: [], failed: true, message: 'rejected stage' }
       }
     })
@@ -212,6 +212,128 @@ describe('planning harness', () => {
     assert.equal(leads, 2)
     assert.match(result.message, /The phase budget was spent/)
     assert.equal(result.events.some((event) => event.stage === 'gaps'), false)
+  })
+
+  it('splits a large screen into more than one evidence batch', async () => {
+    const input = prepared()
+    const design = input.design
+    assert.ok(design)
+    const root = design.nodes['2:1']
+    const template = design.nodes['2:2']
+    assert.ok(root && template)
+    for (let index = 0; index < 800; index += 1) {
+      const id = `bulk:${index}`
+      root.childIds.push(id)
+      design.nodes[id] = { ...template, id, name: `Layer ${index} ${'N'.repeat(60)}`, parentId: root.id, childIds: [], text: 'T'.repeat(80) }
+    }
+    const stages: string[] = []
+    const result = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (isLead(tools)) {
+          if (stages.filter((stage) => stage.startsWith('evidence:screen-login:')).length >= 2) {
+            return { content: '', toolCalls: [], failed: true, message: 'saw batches' }
+          }
+          const next = [...messages].reverse().find((message) => message.role === 'user')?.content.match(/Next stage: (\S+)/)?.[1] ?? ''
+          stages.push(next)
+          return leadTurn(messages)
+        }
+        const brief = messages.find((message) => message.name === 'planning_brief')?.content ?? ''
+        assert.match(brief, /Batch \d+ of \d+/)
+        assert.ok(brief.length < 80_000, `Brief used ${brief.length} characters.`)
+        return report({})
+      }
+    })
+    assert.ok(stages.filter((stage) => stage.startsWith('evidence:screen-login:')).length >= 2)
+    assert.match(result.message, /saw batches/)
+  })
+
+  it('keeps recorded evidence findings when the phase budget ends', async () => {
+    const input = prepared()
+    let reads = 0
+    let reachedGaps = false
+    const result = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (isLead(tools)) {
+          const next = [...messages].reverse().find((message) => message.role === 'user')?.content.match(/Next stage: (\S+)/)?.[1] ?? ''
+          if (next === 'gaps') reachedGaps = true
+          if (next === 'gaps') return { content: '', toolCalls: [], failed: true, message: 'reached gaps' }
+          return leadTurn(messages)
+        }
+        const brief = messages.find((message) => message.name === 'planning_brief')?.content ?? ''
+        if (phaseOf(messages) !== 'evidence' || !brief.includes('Screen screen-login\n')) return succeed(messages)
+        reads += 1
+        if (reads === 1) return turn([call('read_screen', { screenId: 'screen-login' })])
+        return turn([call('record_finding', { text: 'Email is visible.', sources: 'screen:screen-login' }, `find-${reads}`)])
+      }
+    })
+    assert.equal(reachedGaps, true)
+    assert.match(result.message, /reached gaps/)
+    assert.equal(result.session.planningEvidence?.some((item) => item.findings.includes('Email is visible.')), true)
+  })
+
+  it('plans through the agent when one design row exceeds the old fact limit', async () => {
+    const input = prepared()
+    const node = input.design?.nodes['2:2']
+    assert.ok(node)
+    node.text = 'N'.repeat(130_000)
+    let evidence = 0
+    const result = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (isLead(tools)) return leadTurn(messages)
+        if (phaseOf(messages) === 'evidence') {
+          evidence += 1
+          const brief = messages.find((message) => message.name === 'planning_brief')?.content ?? ''
+          assert.ok(brief.length < 80_000)
+          assert.equal(brief.includes('N'.repeat(1000)), false)
+        }
+        return succeed(messages)
+      }
+    })
+    assert.ok(evidence > 0)
+    assert.equal(result.code, 0, result.message)
+  })
+
+  it('treats evidence saved without a batch id as a finished screen', async () => {
+    const input = prepared()
+    const first = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (isLead(tools)) return leadTurn(messages)
+        if (phaseOf(messages) === 'evidence') return report({})
+        return { content: '', toolCalls: [], failed: true, message: 'stop after evidence' }
+      }
+    })
+    const legacy = {
+      ...first.session,
+      planningEvidence: (first.session.planningEvidence ?? []).map((item) => ({ screenId: item.screenId, note: item.note, findings: item.findings }))
+    }
+    let evidence = 0
+    const second = await runPlanning({
+      input,
+      session: legacy,
+      action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (phaseOf(messages) === 'evidence') evidence += 1
+        if (isLead(tools)) {
+          assert.match(messages.map((message) => message.content).join('\n'), /Next stage: gaps/)
+          return { content: '', toolCalls: [], failed: true, message: 'resumed at gaps' }
+        }
+        return succeed(messages)
+      }
+    })
+    assert.equal(evidence, 0)
+    assert.match(second.message, /resumed at gaps/)
   })
 
   it('accepts the selected framework and rejects a different one', async () => {
@@ -393,6 +515,10 @@ describe('planning harness', () => {
     assert.match(long.text, /Untrusted evidence/)
     assert.match(long.text, /Call read_nodes or read_document for a smaller piece/)
     assert.ok(long.text.length < 13_000)
+    const tokens = executePlanningTool(planningToolState(input, undefined, 'gaps'), 'read_tokens', { screenId: 'screen-login', kind: 'colors', offset: '0' })
+    assert.match(tokens.text, /color:0 /)
+    const unknown = executePlanningTool(planningToolState(input, undefined, 'gaps'), 'read_tokens', { screenId: 'screen-login', kind: 'motion', offset: '0' })
+    assert.match(unknown.text, /Unknown token kind/)
     const question = executePlanningTool(state, 'ask_person', {})
     assert.equal(question.text, 'A model-invented question is rejected.')
     const marker = 'KEEP_ARGUMENT'

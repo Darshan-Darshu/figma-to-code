@@ -20,7 +20,7 @@ export const CHARS_PER_TOKEN = 4
 export const SEARCH_SCATTER = 6
 export const REPEAT_ISSUE = 3
 
-export const READ_ONLY_TOOLS = new Set(['grep_repo', 'read_file', 'list_dir', 'glob_files', 'get_screen', 'get_nodes', 'read_region'])
+export const READ_ONLY_TOOLS = new Set(['grep_repo', 'read_file', 'list_dir', 'glob_files', 'get_screen', 'get_nodes', 'get_tokens', 'read_region'])
 
 export interface AgentToolCall {
   id: string
@@ -69,10 +69,15 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   tool('get_screen', 'Read one screen: its visible text, frame size, fields, actions, and section ids.', {
     screenId: stringParam('Screen id from the design brief.')
   }, ['screenId']),
-  tool('get_nodes', 'Read the text, auto-layout, and positioned nodes in one section. Omit parentId to list the top sections. Vectors and empty wrappers stay on read_region.', {
+  tool('get_nodes', 'Read one level of a screen. Omit parentId to list the top sections. Pass a child id to read that child\'s direct children. Vectors and empty wrappers stay on read_region.', {
     screenId: stringParam('Screen id from the design brief.'),
-    parentId: stringParam('Section node id or class. Leave empty for the top sections.')
+    parentId: stringParam('Node id from the previous read. Leave empty for the top sections.')
   }, ['screenId']),
+  tool('get_tokens', 'Read one page of design token values. Node lines cite color:N, type:N, space:N, radius:N, and shadow:N.', {
+    screenId: stringParam('Screen id from the design brief.'),
+    kind: stringParam('colors, type, space, radii, or shadows.'),
+    offset: stringParam('Zero-based offset. Use the next offset when the page says more remain.')
+  }, ['screenId', 'kind']),
   tool('read_region', 'Read one design node and its latest measurement issue.', {
     screenId: stringParam('Screen id from the design brief.'),
     nodeId: stringParam('Node id from get_nodes.')

@@ -2,7 +2,7 @@ import type { CompileInput } from '../annotation/compile.js'
 import { annotationsForScreen } from '../annotation/entries.js'
 import type { CatalogOperation } from '../annotation/types.js'
 import { summarizeCodebase, type CodebaseSnapshot } from './codebase.js'
-import { compileDesignContract, contractQuery, type DesignContract } from './design-contract.js'
+import { compileDesignContract, contractLevel, levelNodeIds, tokenPage, type DesignContract } from './design-contract.js'
 import { compileProjectSpec } from './spec.js'
 import type { SpecScreen } from './types.js'
 import { RESULT_CHAR_LIMIT, type ToolDefinition } from './agent-tools.js'
@@ -21,10 +21,15 @@ export const PLANNING_TOOLS: ToolDefinition[] = [
   tool('read_screen', 'Read one screen: visible text, fields, actions, and section ids. This does not return the node tree.', {
     screenId: stringParam('Screen id from list_screens.')
   }, ['screenId']),
-  tool('read_nodes', 'Read one section in the same shape the generation agent uses. Omit parentId to list the top sections.', {
+  tool('read_nodes', 'Read one level of a screen. Omit parentId to list the top sections. Pass a child id to read that child\'s direct children. This does not return the whole subtree.', {
     screenId: stringParam('Screen id.'),
-    parentId: stringParam('Section node id. Leave empty for the top sections.')
+    parentId: stringParam('Node id from the previous read. Leave empty for the top sections.')
   }, ['screenId']),
+  tool('read_tokens', 'Read one page of design token values. Node lines cite color:N, type:N, space:N, radius:N, and shadow:N.', {
+    screenId: stringParam('Screen id.'),
+    kind: stringParam('colors, type, space, radii, or shadows.'),
+    offset: stringParam('Zero-based offset. Use the next offset when the page says more remain.')
+  }, ['screenId', 'kind']),
   tool('read_operation', 'Read one linked API operation by id.', {
     operationId: stringParam('Operation id returned by a screen read.')
   }, ['operationId']),
@@ -92,6 +97,7 @@ export function executePlanningTool(state: PlanningToolState, name: string, args
   if (name === 'list_screens') return done(state, listScreens(state))
   if (name === 'read_screen') return done(state, readScreen(state, args.screenId ?? ''))
   if (name === 'read_nodes') return done(state, readNodes(state, args.screenId ?? '', args.parentId ?? ''))
+  if (name === 'read_tokens') return done(state, readTokens(state, args.screenId ?? '', args.kind ?? '', args.offset ?? ''))
   if (name === 'read_operation') return done(state, readOperation(state, args.operationId ?? ''))
   if (name === 'read_annotation') return done(state, readAnnotation(state, args.screenId ?? ''))
   if (name === 'read_document') return done(state, readDocument(state, args.documentId ?? ''))
@@ -118,7 +124,7 @@ function evidenceRefusal(state: PlanningToolState, name: string, args: Record<st
   if (state.phase !== 'evidence') return null
   if (name === 'read_document' || name === 'read_codebase') return `This phase reads ${state.screenId}, its sections, its operations, and its annotation.`
   const screenId = args.screenId ?? ''
-  if ((name === 'read_screen' || name === 'read_nodes' || name === 'read_annotation') && screenId && screenId !== state.screenId) {
+  if ((name === 'read_screen' || name === 'read_nodes' || name === 'read_tokens' || name === 'read_annotation') && screenId && screenId !== state.screenId) {
     return `This phase reads ${state.screenId}.`
   }
   if (name === 'read_operation') {
@@ -171,9 +177,21 @@ function readNodes(state: PlanningToolState, screenId: string, parentId: string)
   if (!screen) return { text: `Unknown screen ${screenId}. Read ${readable(state)}.`, sources: [] }
   const contract = contractFor(state.input, screenId)
   if (!contract) return { text: `Screen ${screenId} has no design contract.`, sources: [`screen:${screenId}`] }
-  const text = contractQuery(contract, parentId)
+  const text = contractLevel(contract, parentId)
   if (!text) return { text: `Unknown section ${parentId}.`, sources: [`screen:${screenId}`] }
-  return { text, sources: [`screen:${screenId}`, ...sectionNodeIds(contract, parentId).map((id) => `node:${id}`)] }
+  const ids = levelNodeIds(contract, parentId) ?? []
+  return { text, sources: [`screen:${screenId}`, ...ids.map((id) => `node:${id}`)] }
+}
+
+function readTokens(state: PlanningToolState, screenId: string, kind: string, offset: string): { text: string; sources: string[] } {
+  const screen = state.input.project.screens.find((item) => item.id === screenId)
+  if (!screen) return { text: `Unknown screen ${screenId}. Read ${readable(state)}.`, sources: [] }
+  const contract = contractFor(state.input, screenId)
+  if (!contract) return { text: `Screen ${screenId} has no design contract.`, sources: [`screen:${screenId}`] }
+  const page = tokenPage(contract, kind, Number(offset))
+  if (!page) return { text: 'Unknown token kind. Use colors, type, space, radii, or shadows.', sources: [`screen:${screenId}`] }
+  const ids = page.split('\n').map((line) => line.split(' ')[0] ?? '').filter((id) => /^(color|type|space|radius|shadow):\d+$/.test(id))
+  return { text: page, sources: [`screen:${screenId}`, ...ids] }
 }
 
 function readOperation(state: PlanningToolState, operationId: string): { text: string; sources: string[] } {
@@ -250,24 +268,6 @@ function contractFor(input: CompileInput, screenId: string): DesignContract | nu
   const frame = screen?.frames[0]
   if (!frame) return null
   return compileDesignContract(input.design?.nodes, frame.nodeId, screenId, input.design?.styles ?? [])
-}
-
-function sectionNodeIds(contract: DesignContract, parentId: string): string[] {
-  if (!parentId) return contract.sections.map((section) => section.nodeId)
-  const root = contract.nodes.find((node) => node.nodeId === parentId || node.className === parentId)
-  if (!root) return []
-  const selected = new Set<string>([root.nodeId])
-  let grew = true
-  while (grew) {
-    grew = false
-    for (const node of contract.nodes) {
-      if (node.parentId && selected.has(node.parentId) && !selected.has(node.nodeId)) {
-        selected.add(node.nodeId)
-        grew = true
-      }
-    }
-  }
-  return [...selected]
 }
 
 function linkedOperationIds(state: PlanningToolState, screenId: string): string[] {

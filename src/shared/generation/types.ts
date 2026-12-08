@@ -459,6 +459,7 @@ export interface FailedStage {
 
 export interface PlanningEvidenceNote {
   screenId: string
+  batchId?: string
   note: string
   findings: string
 }

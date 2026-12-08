@@ -1,6 +1,6 @@
 import { commandText, frameworkAdapter, projectReady } from './adapter.js'
 import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
-import { contractNodeText, contractQuery, type DesignContract } from './design-contract.js'
+import { contractNodeText, contractLevel, tokenPage, type DesignContract } from './design-contract.js'
 import { screenPlanSection } from './documents.js'
 import { browserExpectMiss, browserScript, browserStepIssue, lineChange, screenshotGate, screenshotPath, visualVerdict, type ScreenshotIO } from './gates.js'
 import { generationAllowed } from './config.js'
@@ -604,7 +604,7 @@ async function executeCall(
     const sourceRead = call.name === 'read_file' && screenFiles.has(call.arguments.path ?? '')
     if (!sourceRead) return { ok: false, text: 'Repository exploration is paused. Read a task-owned screen source file or implement the screen.', code: 'rejected' }
   }
-  if (call.name === 'get_screen' || call.name === 'get_nodes' || call.name === 'read_region') return designRead(call, input.spec, state, io)
+  if (call.name === 'get_screen' || call.name === 'get_nodes' || call.name === 'get_tokens' || call.name === 'read_region') return designRead(call, input.spec, state, io)
   if (call.name === 'measure_screen') return measureTool(call, input, state, io)
   if (call.name === 'edit_file' || call.name === 'write_file') {
     const rejection = reviewAgentPath(call.arguments.path ?? '')
@@ -745,9 +745,14 @@ function designRead(call: AgentToolCall, spec: ProjectSpec, state: AgentState, i
   }
   if (!contract) return { ok: false, text: `${screen.name} has no design contract.`, code: 'rejected' }
   if (call.name === 'get_nodes') {
-    const text = contractQuery(contract, call.arguments.parentId ?? '')
+    const text = contractLevel(contract, call.arguments.parentId ?? '')
     if (!text) return { ok: false, text: `Unknown section ${call.arguments.parentId ?? ''}.`, code: 'rejected' }
     return { ok: true, text }
+  }
+  if (call.name === 'get_tokens') {
+    const page = tokenPage(contract, call.arguments.kind ?? '', Number(call.arguments.offset ?? ''))
+    if (!page) return { ok: false, text: 'Unknown token kind. Use colors, type, space, radii, or shadows.', code: 'rejected' }
+    return { ok: true, text: page }
   }
   const nodeId = call.arguments.nodeId ?? ''
   const line = contractNodeText(contract, nodeId)
@@ -971,7 +976,7 @@ function systemPrompt(): string {
     'You are a coding agent implementing one approved design.',
     'Paint every recorded text node on first load. A fetch may run, and it must not replace that text with a loading or error message.',
     'Set each node\'s position on its own data-node. The shared class is only for the repeated look. Do not paste a second :root token block into a screen file.',
-    'Use get_screen and get_nodes to read the design. Call get_nodes for the section you are editing.',
+    'Use get_screen and get_nodes to read the design. Call get_nodes for one level of the section you are editing. Call get_tokens to read a page of color, type, space, radius, or shadow values.',
     'Call read_region for one node and its latest measurement issue.',
     'Call measure_screen to check a screen before attempt_completion.',
     'Call report_phase to end this screen. The harness measures the screen and keeps that verdict.',
@@ -990,8 +995,8 @@ function toolLine(call: AgentToolCall): string {
   if (call.name === 'run_command') return call.arguments.command ?? 'run_command'
   if (call.name === 'attempt_completion') return 'attempt_completion'
   if (call.name === 'diagnostics') return `diagnostics ${call.arguments.paths ?? ''}`.trim()
-  if (call.name === 'get_screen' || call.name === 'get_nodes' || call.name === 'measure_screen' || call.name === 'read_region') {
-    return `${call.name} ${call.arguments.screenId ?? ''} ${call.arguments.parentId ?? call.arguments.nodeId ?? ''}`.trim()
+  if (call.name === 'get_screen' || call.name === 'get_nodes' || call.name === 'get_tokens' || call.name === 'measure_screen' || call.name === 'read_region') {
+    return `${call.name} ${call.arguments.screenId ?? ''} ${call.arguments.parentId ?? call.arguments.nodeId ?? call.arguments.kind ?? ''}`.trim()
   }
   return `${call.name} ${call.arguments.path ?? ''}`.trim()
 }

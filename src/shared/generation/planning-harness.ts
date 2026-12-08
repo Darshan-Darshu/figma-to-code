@@ -6,7 +6,7 @@ import { gapAnswer } from './knowledge.js'
 import { CHARS_PER_TOKEN, COMPACT_INPUT_TOKENS, KEEP_RECENT_TOOLS, estimate, type AgentMessage, type AgentTurn, type ToolDefinition } from './agent-tools.js'
 import type { ArchitectureSlice } from './planning-batches.js'
 import { namesUnrecordedStructure } from './plan-draft.js'
-import { compileDesignContract } from './design-contract.js'
+import { compileDesignContract, sectionTokenRefs } from './design-contract.js'
 import { PLANNING_LEAD_TOOLS, PLANNING_TOOLS, executePlanningTool, planningToolState, type PlanningPhaseKind, type PlanningToolState } from './planning-tools.js'
 import { moveSession, rememberStage } from './session.js'
 import { questionsFor } from './questions.js'
@@ -16,12 +16,13 @@ export const PLANNING_PHASE_CALLS = 25
 export const PLANNING_PHASE_TOKENS = 300_000
 const BUDGET_NOTE = 'The phase budget was spent.'
 const BRIEF_TOO_LARGE = 'The planning brief is too large.'
+const BRIEF_BUDGET = COMPACT_INPUT_TOKENS * CHARS_PER_TOKEN - 4_000
 const ENRICHMENT_EXAMPLE = 'Return {"summary":[{"text":"...","kind":"fact","sources":["screen:..."]}],"objectives":[],"journeys":[],"nonFunctional":[]}.'
 
 const LEAD_SYSTEM = 'You are the planning lead. Call run_phase for the next stage only. Workers read evidence and return a short note. Do not edit files, run commands, or browse.'
 
 const PHASE_PROMPTS: Record<PlanningPhaseKind, string> = {
-  evidence: 'Planning phase: evidence. The brief lists this screen and its sections. Record cited facts with record_finding. Call report_phase from that index. Call read_nodes only for a section you must cite. Do not edit the project.',
+  evidence: 'Planning phase: evidence. The brief is this batch. Call report_phase from these cards. Call read_nodes for one child level only when a card is not enough. Record cited facts with record_finding. Do not edit the project.',
   gaps: 'Planning phase: gaps. Return {"gaps":[]} or proposed gaps through report_phase. A gap evidence id must be an id a read tool returned in this phase. Do not invent a question.',
   understanding: 'Planning phase: understanding. Return the grounded enrichment JSON through report_phase. You may name the selected framework and its recorded folders. Do not name a different framework, an invented folder, or an unrecorded command.',
   architecture: 'Planning phase: architecture. Return architecture JSON through report_phase. Cite a screen source. Do not switch the framework or add a package.',
@@ -38,6 +39,7 @@ interface Stage {
   id: string
   kind: PlanningPhaseKind
   screenId: string
+  brief?: string
 }
 
 type PhaseSuccess = {
@@ -72,7 +74,7 @@ export async function runPlanningHarness(input: {
 }): Promise<PlanningHarnessResult> {
   let session = input.session
   const framework = input.compileInput.project.plan.framework ?? ''
-  const evidence = new Map((session.planningEvidence ?? []).map((item) => [item.screenId, item]))
+  const evidence = new Map((session.planningEvidence ?? []).map((item) => [item.batchId ?? `legacy:${item.screenId}`, item]))
   const stages = stageList(input.compileInput, evidence)
   const leadMessages: AgentMessage[] = [
     { role: 'system', content: LEAD_SYSTEM },
@@ -136,7 +138,7 @@ export async function runPlanningHarness(input: {
     leadMessages.push({ role: 'tool', name: 'run_phase', toolCallId: call.id, content: phase.note })
     if (stage.kind === 'evidence') {
       const note = phase.note
-      evidence.set(stage.screenId, { screenId: stage.screenId, note, findings: phase.findings })
+      evidence.set(stage.id, { screenId: stage.screenId, batchId: stage.id, note, findings: phase.findings })
       session = { ...session, planningEvidence: [...evidence.values()] }
       input.onPhase?.({ stage: 'evidence', detail: stage.screenId, usage: phase.usage })
     }
@@ -210,7 +212,7 @@ async function runPhase(input: {
   const usage = emptyUsage()
   let parseFailures = 0
   for (let call = 0; call < PLANNING_PHASE_CALLS; call += 1) {
-    if (usage.prompt + usage.completion >= PLANNING_PHASE_TOKENS) return { ok: false, budget: true, message: BUDGET_NOTE, usage }
+    if (usage.prompt + usage.completion >= PLANNING_PHASE_TOKENS) return spentPhase(input.stage, state, usage)
     messages = planningCompact(messages)
     if (pinnedBriefTooLarge(messages)) return { ok: false, message: BRIEF_TOO_LARGE, usage }
     const turn = await input.completeAgent(messages, tools)
@@ -244,6 +246,14 @@ async function runPhase(input: {
       }
       return { ok: true, note: phaseNote(accepted.note), findings: state.findings.join('\n'), usage, ...accepted.value }
     }
+  }
+  return spentPhase(input.stage, state, usage)
+}
+
+function spentPhase(stage: Stage, state: PlanningToolState, usage: Usage): PhaseSuccess | PhaseFailure {
+  if (stage.kind === 'evidence' && state.findings.length > 0) {
+    const findings = state.findings.join('\n')
+    return { ok: true, note: phaseNote(findings), findings, usage }
   }
   return { ok: false, budget: true, message: BUDGET_NOTE, usage }
 }
@@ -326,9 +336,8 @@ function dropOldestReads(messages: AgentMessage[]): AgentMessage[] {
 }
 
 function stageList(input: CompileInput, evidence: Map<string, PlanningEvidenceNote>): Stage[] {
-  const screens = input.project.screens
-    .filter((screen) => !evidence.has(screen.id))
-    .map((screen) => ({ id: `evidence:${screen.id}`, kind: 'evidence' as const, screenId: screen.id }))
+  const notes = [...evidence.values()]
+  const screens = input.project.screens.flatMap((screen) => evidenceStages(input, screen.id, notes))
   return [
     ...screens,
     { id: 'gaps', kind: 'gaps', screenId: '' },
@@ -336,6 +345,72 @@ function stageList(input: CompileInput, evidence: Map<string, PlanningEvidenceNo
     { id: 'architecture', kind: 'architecture', screenId: '' },
     { id: 'review', kind: 'review', screenId: '' }
   ]
+}
+
+function evidenceStages(input: CompileInput, screenId: string, notes: PlanningEvidenceNote[]): Stage[] {
+  if (notes.some((item) => item.screenId === screenId && !item.batchId)) return []
+  return evidenceBatches(input, screenId).filter((stage) => !notes.some((item) => item.batchId === stage.id))
+}
+
+function evidenceBatches(input: CompileInput, screenId: string): Stage[] {
+  const screen = input.project.screens.find((item) => item.id === screenId)
+  const cards = sectionCards(input, screenId)
+  const groups = packCards(cards, BRIEF_BUDGET)
+  const count = groups.length
+  return groups.map((group, index) => {
+    const body = group.length > 0 ? group.join('\n') : 'none'
+    return {
+      id: `evidence:${screenId}:${index + 1}`,
+      kind: 'evidence' as const,
+      screenId,
+      brief: `Screen ${screenId}\nRoute ${screen?.route ?? ''}\nBatch ${index + 1} of ${count}\nSections:\n${body}`
+    }
+  })
+}
+
+function sectionCards(input: CompileInput, screenId: string): string[] {
+  const screen = input.project.screens.find((item) => item.id === screenId)
+  const frame = screen?.frames[0]
+  const contract = frame ? compileDesignContract(input.design?.nodes, frame.nodeId, screenId, input.design?.styles ?? []) : null
+  if (!contract || contract.sections.length === 0) return []
+  return contract.sections.map((section) => {
+    const name = section.name.replace(/\s+/g, ' ').slice(0, 80)
+    const text = (section.text ?? '').replace(/\s+/g, ' ').slice(0, 80)
+    const tokens = sectionTokenRefs(contract, section)
+    return `- ${section.nodeId} ${name} ${section.box.width}x${section.box.height}${text ? ` text=${JSON.stringify(text)}` : ''} children=${section.childIds?.length ?? 0}${tokens ? ` tokens=${tokens}` : ''}`
+  })
+}
+
+function packCards(cards: string[], budget: number): string[][] {
+  if (cards.length === 0) return [[]]
+  const groups: string[][] = []
+  let current: string[] = []
+  const size = (items: string[]) => items.join('\n').length
+  for (const card of cards) {
+    if (current.length > 0 && size([...current, card]) > budget) {
+      groups.push(current)
+      current = []
+    }
+    current.push(card)
+  }
+  if (current.length > 0) groups.push(current)
+  return groups
+}
+
+function cappedNotes(notes: PlanningEvidenceNote[]): string {
+  const parts: string[] = []
+  let size = 0
+  for (const item of notes) {
+    const text = item.findings || item.note
+    if (!text) continue
+    if (size + text.length > BRIEF_BUDGET) {
+      parts.push('Further evidence omitted. Call read_screen.')
+      break
+    }
+    parts.push(text)
+    size += text.length + 2
+  }
+  return parts.join('\n\n') || 'No findings.'
 }
 
 function briefFor(
@@ -349,11 +424,8 @@ function briefFor(
   framework: string,
   reviewOverride: string
 ): string {
-  if (stage.kind === 'evidence') {
-    const screen = input.compileInput.project.screens.find((item) => item.id === stage.screenId)
-    return `Screen ${stage.screenId}\nRoute ${screen?.route ?? ''}\n${sectionIndex(input.compileInput, stage.screenId)}`
-  }
-  const notes = [...evidence.values()].map((item) => item.findings || item.note).filter(Boolean).join('\n\n') || 'No findings.'
+  if (stage.kind === 'evidence') return stage.brief ?? `Screen ${stage.screenId}`
+  const notes = cappedNotes([...evidence.values()])
   if (stage.kind === 'gaps') {
     const deterministic = analyzeGaps(input.compileInput, input.model, input.knowledge).map((gap) => ({
       id: gap.id,
@@ -372,14 +444,6 @@ function briefFor(
   for (const item of enrichment?.summary ?? []) lines.push(`- ${item.text}`)
   for (const decision of architecture?.decisions ?? []) lines.push(`- ${decision.topic}: ${decision.choice}`)
   return lines.join('\n')
-}
-
-function sectionIndex(input: CompileInput, screenId: string): string {
-  const screen = input.project.screens.find((item) => item.id === screenId)
-  const frame = screen?.frames[0]
-  const contract = frame ? compileDesignContract(input.design?.nodes, frame.nodeId, screenId, input.design?.styles ?? []) : null
-  if (!contract || contract.sections.length === 0) return 'Sections: none'
-  return `Sections:\n${contract.sections.map((section) => `- ${section.nodeId} ${section.name}`).join('\n')}`
 }
 
 function pinnedBriefTooLarge(messages: AgentMessage[]): boolean {

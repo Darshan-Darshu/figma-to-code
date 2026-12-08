@@ -117,7 +117,14 @@ function readFailure(value: unknown): PlanningSession['failedStage'] {
 
 function readEvidence(value: unknown): PlanningSession['planningEvidence'] {
   if (!Array.isArray(value)) return []
-  return value.filter((item): item is NonNullable<PlanningSession['planningEvidence']>[number] => isRecord(item) && typeof item.screenId === 'string' && typeof item.note === 'string' && typeof item.findings === 'string')
+  const notes: NonNullable<PlanningSession['planningEvidence']> = []
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.screenId !== 'string' || typeof item.note !== 'string' || typeof item.findings !== 'string') continue
+    const note: NonNullable<PlanningSession['planningEvidence']>[number] = { screenId: item.screenId, note: item.note, findings: item.findings }
+    if (typeof item.batchId === 'string' && item.batchId) note.batchId = item.batchId
+    notes.push(note)
+  }
+  return notes
 }
 
 function readUsage(value: unknown): PlanningSession['usage'] {

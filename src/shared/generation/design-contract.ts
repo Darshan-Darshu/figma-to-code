@@ -130,34 +130,147 @@ function affectsScreen(node: ContractNode): boolean {
   return node.positioned
 }
 
+function shownChild(contract: DesignContract, node: ContractNode): boolean {
+  if (affectsScreen(node)) return true
+  return hasAffectedDescendant(contract, node)
+}
+
+function hasAffectedDescendant(contract: DesignContract, node: ContractNode): boolean {
+  for (const child of contract.nodes) {
+    if (child.parentId !== node.nodeId) continue
+    if (affectsScreen(child) || hasAffectedDescendant(contract, child)) return true
+  }
+  return false
+}
+
+function levelText(contract: DesignContract, root: ContractNode | null, children: ContractNode[]): string {
+  const lines = [
+    `Frame ${contract.frame.width}x${contract.frame.height}.`,
+    'Token values are paged. Call read_tokens or get_tokens with kind colors, type, space, radii, or shadows.'
+  ]
+  if (root) lines.push(levelLine(contract, root))
+  for (const child of children) lines.push(levelLine(contract, child))
+  lines.push('This is one level. Call again with a child id to read its children.')
+  lines.push('Set position with [data-node="the node id"]. Use the shared class only for the repeated look.')
+  return lines.join('\n')
+}
+
+function levelLine(contract: DesignContract, node: ContractNode): string {
+  const layout = node.layout
+    ? ` layout ${node.layout.direction} gap ${spaceRef(contract, node.layout.gap)} padding ${spaceRef(contract, node.layout.paddingTop)} ${spaceRef(contract, node.layout.paddingRight)} ${spaceRef(contract, node.layout.paddingBottom)} ${spaceRef(contract, node.layout.paddingLeft)} primaryAlign=${node.layout.primaryAlign} counterAlign=${node.layout.counterAlign}`
+    : ''
+  const placed = node.positioned ? ' positioned' : ''
+  const type = node.typeStyle ? ` typography ${typeRef(contract, node.typeStyle)}` : ''
+  const fill = node.fill ? ` fill ${colorRef(contract, node.fill)}` : ''
+  const parent = node.parentId ? ` parent=${JSON.stringify(node.parentId)}` : ''
+  const text = node.text != null ? ` text=${JSON.stringify(node.text)}` : ''
+  const component = node.componentName ? ` component=${JSON.stringify(node.componentName)} variants=${JSON.stringify(node.variants)}` : ''
+  const radius = node.radius != null && node.radius > 0 ? ` radius=${radiusRef(contract, node.radius)}` : ''
+  const shadows = node.shadows.length > 0 ? ` shadows=${node.shadows.map((shadow) => shadowRef(contract, shadow)).join(',')}` : ''
+  const next = (node.childIds?.length ?? 0) > 0 ? ` next=${node.nodeId}` : ''
+  return `${node.className} ${node.kind} ${JSON.stringify(node.name)} data-node="${node.nodeId}"${parent} ${node.box.width}x${node.box.height} at ${node.box.x},${node.box.y}${text}${fill}${type}${layout}${component}${radius}${shadows}${placed}${next}.`
+}
+
+function tokenValues(contract: DesignContract, kind: string): string[] | null {
+  if (kind === 'colors') return contract.tokens.colors
+  if (kind === 'type') return contract.tokens.type.map((style) => JSON.stringify(style))
+  if (kind === 'space') return contract.tokens.space.map((value) => String(value))
+  if (kind === 'radii') return contract.tokens.radii.map((value) => String(value))
+  if (kind === 'shadows') return contract.tokens.shadows
+  return null
+}
+
+function tokenLabel(kind: string, index: number): string {
+  const prefix = kind === 'colors' ? 'color' : kind === 'type' ? 'type' : kind === 'space' ? 'space' : kind === 'radii' ? 'radius' : 'shadow'
+  return `${prefix}:${index}`
+}
+
+function tokenRefs(contract: DesignContract, node: ContractNode): string[] {
+  const refs: string[] = []
+  if (node.fill) refs.push(colorRef(contract, node.fill))
+  if (node.typeStyle) refs.push(typeRef(contract, node.typeStyle))
+  if (node.layout) {
+    for (const value of [node.layout.gap, node.layout.paddingTop, node.layout.paddingRight, node.layout.paddingBottom, node.layout.paddingLeft]) {
+      if (value > 0) refs.push(spaceRef(contract, value))
+    }
+  }
+  if (node.radius != null && node.radius > 0) refs.push(radiusRef(contract, node.radius))
+  for (const shadow of node.shadows) refs.push(shadowRef(contract, shadow))
+  return [...new Set(refs)]
+}
+
+function colorRef(contract: DesignContract, fill: string): string {
+  const index = contract.tokens.colors.indexOf(fill.toLowerCase())
+  return index >= 0 ? tokenLabel('colors', index) : fill
+}
+
+function typeRef(contract: DesignContract, style: ContractType): string {
+  const index = contract.tokens.type.findIndex((item) => typeKey(item) === typeKey(style))
+  return index >= 0 ? tokenLabel('type', index) : JSON.stringify(style)
+}
+
+function spaceRef(contract: DesignContract, value: number): string {
+  const index = contract.tokens.space.indexOf(value)
+  return index >= 0 ? tokenLabel('space', index) : String(value)
+}
+
+function radiusRef(contract: DesignContract, value: number): string {
+  const index = contract.tokens.radii.indexOf(value)
+  return index >= 0 ? tokenLabel('radii', index) : String(value)
+}
+
+function shadowRef(contract: DesignContract, value: string): string {
+  const index = contract.tokens.shadows.indexOf(value)
+  return index >= 0 ? tokenLabel('shadows', index) : value
+}
+
 export function contractNodeText(contract: DesignContract, nodeId: string): string | null {
   const node = contract.nodes.find((item) => item.nodeId === nodeId || item.className === nodeId)
   if (!node) return null
   return nodeLine(node)
 }
 
+export const TOKEN_PAGE_SIZE = 40
+
 export function contractQuery(contract: DesignContract, parentId = ''): string | null {
+  return contractLevel(contract, parentId)
+}
+
+export function contractLevel(contract: DesignContract, parentId = ''): string | null {
   if (!parentId) {
     const sections = contract.sections.length > 0 ? contract.sections : contract.nodes.filter((node) => !node.parentId)
-    return contractPrompt({ ...contract, nodes: sections, sections: contract.sections.length > 0 ? contract.sections : sections }, '', 'agent')
+    return levelText(contract, null, sections)
   }
   const root = contract.nodes.find((node) => node.nodeId === parentId || node.className === parentId)
   if (!root) return null
-  const section = contract.sections.find((node) => node.nodeId === root.nodeId || node.className === parentId)
-  if (section) return contractPrompt(contract, parentId, 'agent')
-  const selected = new Set<string>([root.nodeId])
-  let grew = true
-  while (grew) {
-    grew = false
-    for (const node of contract.nodes) {
-      if (node.parentId && selected.has(node.parentId) && !selected.has(node.nodeId)) {
-        selected.add(node.nodeId)
-        grew = true
-      }
-    }
+  const children = contract.nodes.filter((node) => node.parentId === root.nodeId && shownChild(contract, node))
+  return levelText(contract, root, children)
+}
+
+export function levelNodeIds(contract: DesignContract, parentId = ''): string[] | null {
+  if (!parentId) {
+    const sections = contract.sections.length > 0 ? contract.sections : contract.nodes.filter((node) => !node.parentId)
+    return sections.map((section) => section.nodeId)
   }
-  const nodes = contract.nodes.filter((node) => selected.has(node.nodeId))
-  return contractPrompt({ ...contract, sections: [root], nodes }, root.nodeId, 'agent')
+  const root = contract.nodes.find((node) => node.nodeId === parentId || node.className === parentId)
+  if (!root) return null
+  const children = contract.nodes.filter((node) => node.parentId === root.nodeId && shownChild(contract, node))
+  return [root.nodeId, ...children.map((node) => node.nodeId)]
+}
+
+export function tokenPage(contract: DesignContract, kind: string, offset: number): string | null {
+  const values = tokenValues(contract, kind)
+  if (!values) return null
+  const start = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0
+  const page = values.slice(start, start + TOKEN_PAGE_SIZE)
+  const lines = page.map((value, index) => `${tokenLabel(kind, start + index)} ${value}`)
+  const next = start + page.length
+  const more = next < values.length ? `\nMore ${kind}. Call again with offset ${next}.` : ''
+  return `${kind} ${start} to ${next} of ${values.length}\n${lines.join('\n')}${more}`
+}
+
+export function sectionTokenRefs(contract: DesignContract, node: ContractNode): string {
+  return tokenRefs(contract, node).join(',')
 }
 
 export function sectionClassOf(taskId: string): string {

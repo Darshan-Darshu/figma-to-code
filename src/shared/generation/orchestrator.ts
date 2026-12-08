@@ -136,11 +136,11 @@ export async function runPlanning(request: {
     return finish(1, 'The plan model is not configured.', null, false)
   }
   const allowed = new Set([...allowedEvidence(input), ...knowledge.entries.filter((entry) => entry.approved).map(answerSource)])
-  const planning = planningFacts(input, compiled, knowledge, request.codebase)
-  const split = splitPlanningFacts(planning.facts, planning.summary, PLANNING_FACT_LIMIT)
+  const legacy = request.completeAgent ? null : planningFacts(input, compiled, knowledge, request.codebase)
+  const split = legacy ? splitPlanningFacts(legacy.facts, legacy.summary, PLANNING_FACT_LIMIT) : { ok: true as const, parts: [] }
   if (!split.ok) {
-    const { name, size } = planning.largestSource
-    const message = `Planning context is too large (${planning.text.length} characters; limit ${PLANNING_FACT_LIMIT}). Largest source: ${name} (${size} characters). ${planningContextRemedy(name)} No evidence was removed.`
+    const { name, size } = legacy!.largestSource
+    const message = `Planning context is too large (${legacy!.text.length} characters; limit ${PLANNING_FACT_LIMIT}). Largest source: ${name} (${size} characters). ${planningContextRemedy(name)} No evidence was removed.`
     return failRun(session, 'architecture', message, (next) => { session = next; return finish(1, message, null, false) })
   }
   session = must(moveSession(session, 'planning_architecture'))
