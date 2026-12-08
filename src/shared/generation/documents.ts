@@ -153,6 +153,37 @@ function structureText(model: PlanModel): string {
   return adapter.directories.map((dir) => `- ${dir}`).join('\n')
 }
 
+export function screenPlanSection(screen: SpecScreen): string {
+  const lines = [`### ${screen.name}`, '', `- Screen ID: ${screen.id}`, `- Route: ${screen.route ?? 'none'}`]
+  const labels = screen.visibleText.map((label) => label.text).filter(Boolean)
+  if (labels.length > 0) lines.push('', '#### Visible text', ...labels.map((text) => `- ${text}`))
+  lines.push('', '#### Elements')
+  if (screen.frames.length === 0 && screen.fields.length === 0) lines.push(NONE)
+  for (const frame of screen.frames) {
+    const size = frame.bounds && frame.bounds.width > 0 ? ` ${frame.bounds.width}x${frame.bounds.height}` : ''
+    lines.push(`- ${frame.role} ${frame.name} (${frame.nodeId})${size}`)
+  }
+  for (const field of screen.fields) {
+    const required = field.required ? ' required' : ''
+    const format = field.format ? ` format ${field.format}` : ''
+    lines.push(`- ${field.name} (${field.nodeId})${required}${format} path ${field.path}`)
+  }
+  lines.push('', '#### Queries')
+  if (screen.queries.length === 0) lines.push(NONE)
+  for (const query of screen.queries) {
+    lines.push(`- ${query.name} ${query.method} ${query.path} (${query.operationId})`)
+    for (const map of query.requestMap) lines.push(`  - ${map.from} -> ${map.to}`)
+  }
+  lines.push('', '#### Actions')
+  if (screen.actions.length === 0) lines.push(NONE)
+  for (const action of screen.actions) {
+    const call = action.call ? `${action.call.method} ${action.call.path}` : 'no call'
+    lines.push(`- ${action.name} ${action.event ?? 'event'} ${call}`)
+    for (const map of action.call?.requestMap ?? []) lines.push(`  - ${map.from} -> ${map.to}`)
+  }
+  return lines.join('\n')
+}
+
 function screenText(model: PlanModel): string {
   if (model.spec.screens.length === 0) return 'No screen is ready for generation.'
   return model.spec.screens.map((screen) => renderScreen(model, screen)).join('\n')

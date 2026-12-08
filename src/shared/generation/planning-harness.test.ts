@@ -151,7 +151,7 @@ describe('planning harness', () => {
         workers += 1
         if (workers === 1) {
           const brief = messages.find((message) => message.name === 'planning_brief')
-          assert.equal(brief?.content, 'Screen screen-login\nRoute /login')
+          assert.match(brief?.content ?? '', /Screen screen-login\nRoute \/login\nSections:\n- 2:2 Email/)
           assert.equal(brief?.content.includes('agent-screen-dashboard'), false)
           return turn([call('read_nodes', { screenId: 'screen-login', parentId: '2:2' })])
         }
@@ -182,7 +182,7 @@ describe('planning harness', () => {
     assert.match(result.message, /rejected stage/)
   })
 
-  it('ends the phase on the 12th model call', async () => {
+  it('ends the phase on the 25th model call and retries that stage once', async () => {
     const input = prepared()
     let workers = 0
     let leads = 0
@@ -208,10 +208,56 @@ describe('planning harness', () => {
         return turn([call('read_screen', { screenId: 'screen-login' }, `read-${workers}`)])
       }
     })
-    assert.equal(workers, 12)
-    assert.equal(leads, 1)
+    assert.equal(workers, 50)
+    assert.equal(leads, 2)
     assert.match(result.message, /The phase budget was spent/)
     assert.equal(result.events.some((event) => event.stage === 'gaps'), false)
+  })
+
+  it('accepts the selected framework and rejects a different one', async () => {
+    const input = prepared()
+    let understanding = 0
+    const result = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (isLead(tools)) return leadTurn(messages)
+        if (phaseOf(messages) !== 'understanding') return succeed(messages)
+        understanding += 1
+        if (understanding === 1) {
+          return report({ summary: [{ text: 'Use Vue for the login screen.', kind: 'fact', sources: ['screen:screen-login'] }] })
+        }
+        const joined = messages.map((message) => message.content).join('\n')
+        assert.match(joined, /different framework/)
+        return report({ summary: [{ text: 'The React login collects an email.', kind: 'fact', sources: ['screen:screen-login'] }] })
+      }
+    })
+    assert.equal(understanding, 2)
+    assert.equal(result.code, 0, result.message)
+    assert.match(result.model?.enrichment?.summary.map((item) => item.text).join('\n') ?? '', /The React login collects an email/)
+  })
+
+  it('shows the enrichment example when a section is not a list', async () => {
+    const input = prepared()
+    let understanding = 0
+    const result = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (isLead(tools)) return leadTurn(messages)
+        if (phaseOf(messages) !== 'understanding') return succeed(messages)
+        understanding += 1
+        if (understanding === 1) return report({ summary: 'Login collects an email.' })
+        const joined = messages.map((message) => message.content).join('\n')
+        assert.match(joined, /A plan section was not a list/)
+        assert.match(joined, /"objectives":\[\]/)
+        return report(enrichmentBody())
+      }
+    })
+    assert.equal(understanding, 2)
+    assert.equal(result.code, 0, result.message)
   })
 
   it('retries one review contradiction and does not start a third review', async () => {
@@ -305,7 +351,8 @@ describe('planning harness', () => {
       async completeAgent(messages, tools) {
         const names = tools.map((tool) => tool.function.name)
         if (names.includes('run_phase') && !names.includes('read_file')) {
-          const next = messages.map((message) => message.content).join('\n').match(/Next screen: (\S+)/)?.[1] ?? 'screen-login'
+          const matches = [...messages.map((message) => message.content).join('\n').matchAll(/Next screen: (\S+)/g)]
+          const next = matches.at(-1)?.[1] ?? 'screen-login'
           return { content: '', toolCalls: [{ id: 'run_phase', name: 'run_phase', arguments: { screenId: next, brief: 'Implement the screen from the approved design.' } }] }
         }
         opening = messages.map((message) => message.content).join('\n')
@@ -329,9 +376,11 @@ describe('planning harness', () => {
       state: { ...emptyAgentState(), emptyBuild: true },
       io
     })
-    assert.match(opening, /Implement this approved Figma plan/)
-    assert.match(opening, /Reviewed planning artifact:/)
-    assert.match(opening, new RegExp(SUMMARY))
+    assert.match(opening, /screen-login/)
+    assert.match(opening, /docs\/PROJECT_SPEC\.md/)
+    assert.match(opening, /docs\/planning\/implementation-plan\.md/)
+    assert.match(opening, /docs\/generation\/generation-rules\.md/)
+    assert.equal(opening.includes('Reviewed planning artifact:'), false)
   })
 
   it('cuts a long read and compacts older reads without rewriting kept calls', () => {

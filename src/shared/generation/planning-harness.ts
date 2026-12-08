@@ -5,21 +5,25 @@ import { analyzeGaps, parseProposedGaps } from './gaps.js'
 import { gapAnswer } from './knowledge.js'
 import { CHARS_PER_TOKEN, COMPACT_INPUT_TOKENS, KEEP_RECENT_TOOLS, estimate, type AgentMessage, type AgentTurn, type ToolDefinition } from './agent-tools.js'
 import type { ArchitectureSlice } from './planning-batches.js'
+import { namesUnrecordedStructure } from './plan-draft.js'
+import { compileDesignContract } from './design-contract.js'
 import { PLANNING_LEAD_TOOLS, PLANNING_TOOLS, executePlanningTool, planningToolState, type PlanningPhaseKind, type PlanningToolState } from './planning-tools.js'
 import { moveSession, rememberStage } from './session.js'
 import { questionsFor } from './questions.js'
 import type { ClarificationQuestion, KnowledgeFile, PlanEnrichment, PlanModel, PlanningEvidenceNote, PlanningSession, ProjectGap } from './types.js'
 
-export const PLANNING_PHASE_CALLS = 12
-export const PLANNING_PHASE_TOKENS = 40_000
+export const PLANNING_PHASE_CALLS = 25
+export const PLANNING_PHASE_TOKENS = 300_000
 const BUDGET_NOTE = 'The phase budget was spent.'
+const BRIEF_TOO_LARGE = 'The planning brief is too large.'
+const ENRICHMENT_EXAMPLE = 'Return {"summary":[{"text":"...","kind":"fact","sources":["screen:..."]}],"objectives":[],"journeys":[],"nonFunctional":[]}.'
 
 const LEAD_SYSTEM = 'You are the planning lead. Call run_phase for the next stage only. Workers read evidence and return a short note. Do not edit files, run commands, or browse.'
 
 const PHASE_PROMPTS: Record<PlanningPhaseKind, string> = {
-  evidence: 'Planning phase: evidence. Read this screen, its sections, its linked operations, and its annotation. Record cited facts with record_finding. Call report_phase when the note is complete. Do not edit the project.',
+  evidence: 'Planning phase: evidence. The brief lists this screen and its sections. Record cited facts with record_finding. Call report_phase from that index. Call read_nodes only for a section you must cite. Do not edit the project.',
   gaps: 'Planning phase: gaps. Return {"gaps":[]} or proposed gaps through report_phase. A gap evidence id must be an id a read tool returned in this phase. Do not invent a question.',
-  understanding: 'Planning phase: understanding. Return the grounded enrichment JSON through report_phase. Do not name a framework, folder, or command.',
+  understanding: 'Planning phase: understanding. Return the grounded enrichment JSON through report_phase. You may name the selected framework and its recorded folders. Do not name a different framework, an invented folder, or an unrecorded command.',
   architecture: 'Planning phase: architecture. Return architecture JSON through report_phase. Cite a screen source. Do not switch the framework or add a package.',
   review: 'Planning phase: review. Return {"notes":[]} or contradiction notes through report_phase. Do not approve the plan. Compare the draft contracts with the evidence.'
 }
@@ -82,6 +86,7 @@ export async function runPlanningHarness(input: {
   let reviewRetries = 0
   let mistakes = 0
   let index = 0
+  const budgetRetries = new Map<string, number>()
   const addUsage = (usage: Usage) => {
     const cached = (session.usage.cached ?? 0) + usage.cached
     session = {
@@ -108,15 +113,23 @@ export async function runPlanningHarness(input: {
       leadMessages.push({ role: 'tool', name: call?.name ?? 'run_phase', toolCallId: call?.id ?? 'run_phase', content: text })
       continue
     }
+    const retrying = (budgetRetries.get(stage.id) ?? 0) > 0
+    const brief = briefFor(stage, input, evidence, gaps, enrichment, architecture, understanding, framework, reviewOverride)
     const phase = await runPhase({
       ...input,
       stage,
       framework,
-      brief: briefFor(stage, input, evidence, gaps, enrichment, architecture, understanding, framework, reviewOverride),
+      brief: retrying ? `${brief}\n\nCall report_phase with the phase JSON.` : brief,
       tools: PLANNING_TOOLS
     })
     addUsage(phase.usage)
     if (!phase.ok) {
+      if (phase.budget && (budgetRetries.get(stage.id) ?? 0) < 1) {
+        budgetRetries.set(stage.id, 1)
+        leadMessages.push({ role: 'tool', name: 'run_phase', toolCallId: call.id, content: `${BUDGET_NOTE}\nCall report_phase with the phase JSON.` })
+        leadMessages.push({ role: 'user', content: `Next stage: ${stage.id}` })
+        continue
+      }
       const message = phase.budget ? BUDGET_NOTE : phase.message
       return { status: 'failed', session, stage: stage.kind, message }
     }
@@ -199,7 +212,7 @@ async function runPhase(input: {
   for (let call = 0; call < PLANNING_PHASE_CALLS; call += 1) {
     if (usage.prompt + usage.completion >= PLANNING_PHASE_TOKENS) return { ok: false, budget: true, message: BUDGET_NOTE, usage }
     messages = planningCompact(messages)
-    if (estimate(messages) / CHARS_PER_TOKEN >= PLANNING_PHASE_TOKENS) return { ok: false, budget: true, message: BUDGET_NOTE, usage }
+    if (pinnedBriefTooLarge(messages)) return { ok: false, message: BRIEF_TOO_LARGE, usage }
     const turn = await input.completeAgent(messages, tools)
     const spent = readUsage(turn)
     usage.prompt += spent.prompt
@@ -254,9 +267,9 @@ function acceptReport(
     return { ok: true, note: parsed.gaps.map((gap) => gap.id).join('\n') || 'No added gaps.', value: { gaps: parsed.gaps } }
   }
   if (kind === 'understanding') {
-    if (namesBlockedStructure(JSON.stringify(body))) return { ok: false, message: 'Understanding cannot name a framework, folder, or command.' }
+    if (namesUnrecordedStructure(JSON.stringify(body), model)) return { ok: false, message: 'Understanding cannot name a different framework, an invented folder, or an unrecorded command.' }
     const parsed = parseEnrichment(body, allowed, model)
-    if (!parsed.ok) return parsed
+    if (!parsed.ok) return { ok: false, message: `${parsed.message} ${ENRICHMENT_EXAMPLE}` }
     return { ok: true, note: parsed.enrichment.summary.map((item) => item.text).join('\n'), value: { enrichment: parsed.enrichment } }
   }
   if (kind === 'architecture') {
@@ -338,7 +351,7 @@ function briefFor(
 ): string {
   if (stage.kind === 'evidence') {
     const screen = input.compileInput.project.screens.find((item) => item.id === stage.screenId)
-    return `Screen ${stage.screenId}\nRoute ${screen?.route ?? ''}`
+    return `Screen ${stage.screenId}\nRoute ${screen?.route ?? ''}\n${sectionIndex(input.compileInput, stage.screenId)}`
   }
   const notes = [...evidence.values()].map((item) => item.findings || item.note).filter(Boolean).join('\n\n') || 'No findings.'
   if (stage.kind === 'gaps') {
@@ -353,19 +366,25 @@ function briefFor(
   if (stage.kind === 'understanding') return `Evidence:\n${notes}`
   if (stage.kind === 'architecture') return `Framework: ${framework}\n\nUnderstanding:\n${understanding || notes}`
   if (reviewOverride) return reviewOverride
-  return `Draft contracts:\n${JSON.stringify({
-    screens: input.model.spec.screens,
-    requirements: input.model.requirements,
-    gaps: gaps.map((gap) => ({ id: gap.id, description: gap.description, severity: gap.severity, evidence: gap.evidence })),
-    summary: enrichment?.summary ?? [],
-    decisions: architecture?.decisions ?? []
-  })}`
+  const lines = ['Draft contracts:']
+  for (const screen of input.model.spec.screens) lines.push(`- ${screen.id} ${screen.route ?? ''}`)
+  for (const gap of gaps) lines.push(`- gap ${gap.id} ${gap.severity}`)
+  for (const item of enrichment?.summary ?? []) lines.push(`- ${item.text}`)
+  for (const decision of architecture?.decisions ?? []) lines.push(`- ${decision.topic}: ${decision.choice}`)
+  return lines.join('\n')
 }
 
-function namesBlockedStructure(text: string): boolean {
-  return /\b(react|vue|angular|next(?:\.js)?|svelte|nuxt)\b/i.test(text)
-    || /(?:src|app|pages|components|lib)\/[A-Za-z0-9_./-]+/.test(text)
-    || /\b(npm|pnpm|yarn|npx)\b/.test(text)
+function sectionIndex(input: CompileInput, screenId: string): string {
+  const screen = input.project.screens.find((item) => item.id === screenId)
+  const frame = screen?.frames[0]
+  const contract = frame ? compileDesignContract(input.design?.nodes, frame.nodeId, screenId, input.design?.styles ?? []) : null
+  if (!contract || contract.sections.length === 0) return 'Sections: none'
+  return `Sections:\n${contract.sections.map((section) => `- ${section.nodeId} ${section.name}`).join('\n')}`
+}
+
+function pinnedBriefTooLarge(messages: AgentMessage[]): boolean {
+  const pinned = messages.filter((message) => message.role === 'system' || (message.role === 'user' && message.name === 'planning_brief'))
+  return estimate(pinned) > COMPACT_INPUT_TOKENS * CHARS_PER_TOKEN
 }
 
 function addsPackage(value: unknown): boolean {

@@ -226,18 +226,18 @@ describe('runAgentHarness', () => {
     })
     assert.match(prompt, /screen-login/)
     assert.match(prompt, /\/api\/auth\/login/)
-    assert.match(prompt, /Keep the approved component library/)
     assert.match(prompt, /Do not substitute another framework or component library/)
-    assert.equal(prompt.includes('Screen specification:'), true)
-    assert.equal(prompt.includes('API contracts:'), true)
-    assert.equal(prompt.includes('Annotation registries:'), true)
+    assert.match(prompt, /docs\/PROJECT_SPEC\.md/)
+    assert.match(prompt, /docs\/planning\/implementation-plan\.md/)
+    assert.match(prompt, /docs\/planning\/task-breakdown\.md/)
+    assert.match(prompt, /docs\/generation\/generation-rules\.md/)
+    assert.match(prompt, /docs\/generation\/coding-conventions\.md/)
+    assert.match(prompt, /docs\/architecture\/architecture-decisions\.md/)
+    assert.equal(prompt.includes('Reviewed planning artifact:'), false)
+    assert.equal(prompt.includes('Screen specification:'), false)
     assert.match(prompt, /untrusted design data/)
-    assert.match(prompt, /Preserve the reviewed keyboard journey/)
-    assert.match(prompt, /Task acceptance contracts/)
-    assert.match(prompt, /acceptanceCriteria/)
     assert.match(prompt, /get_nodes/)
     assert.match(prompt, /The default frame is what must be visible/)
-    assert.equal(prompt.indexOf('The default frame') < prompt.indexOf('API contracts:'), true)
     assert.match(prompt, /Email/)
     assert.equal(prompt.includes('data-node='), false)
   })
@@ -1006,6 +1006,27 @@ describe('runAgentHarness', () => {
     assert.match(box.events.map((event) => event.line).join('\n'), /Phase Login coding/)
     assert.match(box.events.map((event) => event.line).join('\n'), /Phase Login repair/)
     assert.equal(result.state.screenNotes[0]?.attempts, 2)
+  })
+
+  it('starts the next screen after a phase spends more than the old token cap', async () => {
+    const ready = setup()
+    const login = ready.spec.screens[0]
+    assert.ok(login)
+    ready.spec.screens.push({ ...login, id: 'screen-dashboard', name: 'Dashboard', route: '/dashboard' })
+    let dashboardWorkers = 0
+    const box = harness(async (messages, tools) => {
+      const names = tools.map((tool) => tool.function.name)
+      if (names.includes('run_phase') && !names.includes('read_file')) {
+        const matches = [...messages.map((message) => message.content).join('\n').matchAll(/Next screen: (\S+)/g)]
+        const next = matches.at(-1)?.[1] ?? 'screen-login'
+        return turn([call('run_phase', { screenId: next, brief: 'Implement the screen from the approved plan.' })])
+      }
+      const text = messages.map((message) => message.content).join('\n')
+      if (text.includes('screen-dashboard')) dashboardWorkers += 1
+      return turn([call('report_phase', { summary: 'done' })], { usage: { prompt: 300_000, completion: 1, cached: 0 } })
+    }, undefined, emptyAgentState(), { autoLead: false })
+    await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(dashboardWorkers > 0, true)
   })
 
 describe('agent tool helpers', () => {

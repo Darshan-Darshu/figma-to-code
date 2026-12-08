@@ -25,7 +25,9 @@ class PlanPanel {
     this.constraintOpen = false
     this.assumptionsOpen = false
     this.running = false
+    this.checking = false
     this.stages = null
+    this.activity = null
     this.status = null
     this.error = ''
   }
@@ -56,6 +58,12 @@ class PlanPanel {
     if (message.command === 'restore-view') return
     if (message.command === 'open-question') {
       this.openQuestion = typeof message.question === 'string' ? message.question : ''
+      this.render()
+      return
+    }
+    if (message.command === 'view-plan') {
+      this.selected = 'PROJECT_SPEC.md'
+      this.host.openDoc('docs/PROJECT_SPEC.md', 1)
       this.render()
       return
     }
@@ -92,11 +100,17 @@ class PlanPanel {
       return this.finish(result, 'The plan could not be updated.')
     }
     if (message.command === 'answer') {
+      const before = this.status
       const answerArgs = ['answer', ...args, '--question', String(message.question || '')]
       if (message.notDecided) answerArgs.push('--not-decided')
       else answerArgs.push('--value', String(message.value || ''))
-      return this.finish(this.host.runPlan(answerArgs), 'The answer could not be saved.')
+      const saved = this.host.runPlan(answerArgs)
+      if (saved.code !== 0) return this.finish(saved, 'The answer could not be saved.')
+      this.render()
+      if (this.shouldContinue(before)) return this.runAgent({ command: 'continue' }, args, folder)
+      return
     }
+    if (message.command === 'build') return this.build(args, folder)
     if (message.command === 'accept-decision') {
       return this.finish(this.host.runPlan([
         'accept-decision',
@@ -127,21 +141,63 @@ class PlanPanel {
     this.render()
   }
 
+  sameFolder(left, right) {
+    if (!left || !right) return false
+    return this.host.path.resolve(left) === this.host.path.resolve(right)
+  }
+
+  shouldContinue(before) {
+    if (before?.sessionStatus !== 'awaiting_clarification') return false
+    if (this.hasOpenQuestion()) return false
+    const after = this.status?.sessionStatus
+    return after !== 'approved' && after !== 'awaiting_approval' && after !== 'failed'
+  }
+
+  hasOpenQuestion() {
+    const status = this.status
+    if (!status || status.sessionStatus !== 'awaiting_clarification') return false
+    const answered = new Set((status.answers || []).map((answer) => answer.questionId))
+    return (status.questions || []).some((question) => !answered.has(question.id))
+  }
+
+  build(args, folder) {
+    const approvedHere = this.status?.approved && this.sameFolder(folder, this.status.approvedFolder)
+    if (!approvedHere) {
+      if (!this.host.planWritten(folder)) {
+        this.host.vscode.window.showErrorMessage('Plan with the agent before approving the plan.')
+        this.render()
+        return
+      }
+      const result = this.host.runPlan(['approve', ...args])
+      if (result.code !== 0) return this.finish(result, 'The plan could not be approved.')
+      this.render()
+    }
+    this.host.runGenerate()
+  }
+
   async runAgent(message, args, folder) {
     if (this.running) return
-    if (message.command === 'continue' && message.question && String(message.value || '').trim()) {
+    if (message.command === 'continue' && message.question) {
+      const before = this.status
       const saved = this.host.runPlan(['answer', ...args, '--question', String(message.question), '--value', String(message.value || '')])
       if (saved.code !== 0) return this.finish(saved, 'The answer could not be saved.')
+      this.render()
+      if (this.hasOpenQuestion() || !this.shouldContinue(before)) return
     }
     const flag = message.command === 'continue' ? '--continue' : message.command === 'retry' ? '--retry' : message.command === 'replan' ? '--replan' : ''
     const planArgs = ['plan', ...args]
     if (flag) planArgs.push(flag)
     this.running = true
-    this.stages = STAGES.map(([id, label]) => ({ id, label, state: 'waiting', detail: '' }))
+    this.checking = message.command === 'continue'
+    if (message.command !== 'continue' || !Array.isArray(this.stages)) {
+      this.stages = STAGES.map(([id, label]) => ({ id, label, state: 'waiting', detail: '' }))
+    }
+    this.activity = this.stages
     this.error = ''
     this.render()
     const result = await this.host.runPlanLive(planArgs, (line) => this.onPlanLine(line))
     this.running = false
+    this.checking = false
     if (result.code !== 0) {
       this.error = result.stderr.trim()
       this.host.vscode.window.showErrorMessage(this.error || 'The plan could not be written.')
@@ -170,6 +226,7 @@ class PlanPanel {
       if (!seen && stage.state !== 'failed') return { ...stage, state: 'done' }
       return stage
     })
+    this.activity = this.stages
     this.render()
   }
 
@@ -203,6 +260,9 @@ class PlanPanel {
       running: this.running,
       planned: folder ? this.host.planWritten(folder) : false,
       stages: this.running ? this.stages : null,
+      activity: this.activity,
+      checking: this.checking,
+      planTitle: folder ? this.host.path.basename(folder) : '',
       error,
       selected,
       openQuestion: this.openQuestion,

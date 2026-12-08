@@ -73,9 +73,8 @@ function body(state, mode) {
   const notice = state.error && mode !== 'running' && mode !== 'missing' ? `<p class="err">${escapeHtml(state.error)}</p>` : ''
   if (mode === 'empty') return '<p>Select the project folder in the Figma app, then open the editor.</p>'
   if (mode === 'missing') return `<p>${escapeHtml(state.error || 'Open this project from the Figma app.')}</p>`
-  if (mode === 'running' || mode === 'failed') return notice + stages(state)
-  if (mode === 'questions') return notice + questions(state.status, state.openQuestion)
-  if (mode === 'review' || mode === 'approved') return notice + review(state)
+  if (mode === 'running' || mode === 'failed' || mode === 'questions') return notice + activity(state) + failure(state)
+  if (mode === 'review' || mode === 'approved') return notice + activity(state) + planCard(state, mode) + review(state, mode)
   return notice + briefing(state)
 }
 
@@ -95,35 +94,59 @@ function briefing(state) {
     ${constraint}`
 }
 
-function stages(state) {
-  const rows = (state.stages || state.status?.stages || []).map((stage) => {
-    const mark = stage.state === 'done' ? '✓' : stage.state === 'active' ? '●' : stage.state === 'failed' ? '!' : '○'
-    const detail = stage.detail ? `<span class="meta">${escapeHtml(stage.detail)}</span>` : ''
-    return `<li class="${escapeHtml(stage.state)}"><span class="mark">${mark}</span><span>${escapeHtml(stage.label)}</span>${detail}</li>`
-  }).join('')
-  const failed = (state.stages || state.status?.stages || []).find((stage) => stage.state === 'failed')
-  const failure = !failed?.detail && state.status?.sessionStatus === 'failed' ? `<p class="err">${escapeHtml(state.status.message)}</p>` : ''
-  return `<ol class="stages">${rows}</ol>${failure}`
+function activityRows(state) {
+  if (Array.isArray(state.activity) && state.activity.length > 0) return state.activity
+  if (Array.isArray(state.stages) && state.stages.length > 0) return state.stages
+  return state.status?.stages || []
 }
 
-function questions(status, openId) {
-  const answered = new Map(status.answers.map((answer) => [answer.questionId, answer.value]))
+function activity(state) {
+  const rows = activityRows(state).filter((stage) => stage.state === 'done' || stage.state === 'active' || stage.state === 'failed')
+  if (rows.length === 0) return ''
+  return `<ol class="activity">${rows.map((stage) => {
+    const mark = stage.state === 'done' ? '✓' : stage.state === 'failed' ? '!' : '●'
+    const detail = stage.detail ? `<span class="meta">${escapeHtml(stage.detail)}</span>` : ''
+    return `<li class="${escapeHtml(stage.state)}"><span class="mark">${mark}</span><span>${escapeHtml(stage.label)}</span>${detail}</li>`
+  }).join('')}</ol>`
+}
+
+function failure(state) {
+  const failed = activityRows(state).find((stage) => stage.state === 'failed')
+  if (failed?.detail || state.status?.sessionStatus !== 'failed') return ''
+  return `<p class="err">${escapeHtml(state.status.message)}</p>`
+}
+
+function showPlanCard(state, mode) {
+  if (mode === 'approved') return true
+  if (mode !== 'review' || !state.status) return false
+  return state.status.sessionStatus === 'awaiting_approval' && state.status.ok
+}
+
+function planCard(state, mode) {
+  if (!showPlanCard(state, mode)) return ''
+  const title = state.planTitle || (state.folder ? path.basename(state.folder) : 'Plan')
+  const summary = state.status.summary || 'The plan is ready to build.'
+  return `<article class="plan-card">
+    <p class="eyebrow">Created Plan</p>
+    <h2 class="plan-title">${escapeHtml(title)}</h2>
+    <p class="summary">${escapeHtml(summary)}</p>
+    <div class="plan-actions">
+      <button type="button" class="view-plan" data-action="view-plan">View Plan</button>
+      <button type="button" class="primary build" data-action="build">Build</button>
+    </div>
+  </article>`
+}
+
+function questionCard(status, openId) {
   const open = focusedQuestion(status, openId)
-  let later = false
-  return status.questions.map((question) => {
-    const divider = !later && question.severity !== 'critical' ? '<h2>Can decide later</h2>' : ''
-    if (question.severity !== 'critical') later = true
-    const value = answered.get(question.id)
-    if (!open || question.id !== open.id) {
-      return `${divider}<button type="button" class="row question" data-open="${escapeHtml(question.id)}"><span>${escapeHtml(question.title)}</span><span class="meta">${escapeHtml(shownAnswer(question, value))}</span></button>`
-    }
-    return `${divider}<article class="card" data-id="${escapeHtml(question.id)}" data-mandatory="${question.mandatory ? 'true' : 'false'}">
-      <h2>${escapeHtml(question.title)}</h2>
-      <p>${escapeHtml(question.why)}</p>
-      ${chips(question)}
-      ${control(question, value)}
-    </article>`
-  }).join('')
+  if (!open) return ''
+  const answered = new Map(status.answers.map((answer) => [answer.questionId, answer.value]))
+  return `<article class="card ask" data-id="${escapeHtml(open.id)}" data-mandatory="${open.mandatory ? 'true' : 'false'}">
+    <h2>${escapeHtml(open.title)}</h2>
+    <p>${escapeHtml(open.why)}</p>
+    ${chips(open)}
+    ${control(open, answered.get(open.id))}
+  </article>`
 }
 
 function focusedQuestion(status, openId) {
@@ -132,13 +155,6 @@ function focusedQuestion(status, openId) {
     || status.questions.find((question) => question.mandatory && !answered.has(question.id))
     || status.questions.find((question) => !answered.has(question.id))
     || status.questions[0]
-}
-
-function shownAnswer(question, value) {
-  if (!value || value === 'not_decided') return value === 'not_decided' ? 'Not decided yet' : 'Unanswered'
-  const picked = String(value).split(',').map((item) => item.trim())
-  const labels = question.options.filter((option) => picked.includes(option.id) || picked.includes(option.label)).map((option) => option.label)
-  return labels.length > 0 ? labels.join(', ') : value
 }
 
 function chips(question) {
@@ -168,9 +184,9 @@ function control(question, value) {
   return `<div class="options">${options}</div>`
 }
 
-function review(state) {
+function review(state, mode) {
   const status = state.status
-  const summary = status.summary ? `<p class="summary">${escapeHtml(status.summary)}</p>` : ''
+  const summary = showPlanCard(state, mode) || !status.summary ? '' : `<p class="summary">${escapeHtml(status.summary)}</p>`
   const stat = status.sessionStatus === 'needs_revision' || !status.ok
     ? `<p class="err">${escapeHtml(status.validationMessage)}</p>`
     : `<p class="meta">${status.inventory.screens} screens · ${status.taskCount} tasks · ${status.assumptions.length} assumptions · ${status.ok ? 'Valid' : escapeHtml(status.validationMessage)}</p>`
@@ -207,22 +223,20 @@ function footer(state, mode) {
   const blocking = blockingQuestion(status)
   if (mode === 'empty') return primary('Select project folder', 'select-folder')
   if (mode === 'missing') return ''
-  if (mode === 'running') return ''
+  if (mode === 'running') return state.checking ? '<p class="meta" id="checking">Checking the answer…</p>' : ''
   if (mode === 'stale') return primary('Replan', 'replan')
   if (mode === 'failed') return primary('Retry', 'retry')
   if (mode === 'questions') {
     const open = focusedQuestion(status, state.openQuestion)
     const later = open && !open.mandatory ? '<button type="button" class="quiet" id="not-decided">Not decided yet</button>' : ''
-    const hint = blocking ? `<p class="meta">${escapeHtml(blocking.title)}</p>` : ''
-    return `${hint}${later}${primary('Continue', 'continue', Boolean(blocking))}`
+    const submit = open && (open.type === 'text' || open.type === 'multiple') ? primary('Continue', 'continue', Boolean(blocking && blocking.id !== open.id)) : ''
+    return `${questionCard(status, state.openQuestion)}${later}${submit}`
   }
-  if (mode === 'approved') return primary('Generate', 'generate')
+  if (mode === 'approved') return '<button type="button" class="quiet" id="undo">Undo plan</button>'
   if (mode === 'review') {
     const retry = status.sessionStatus === 'needs_revision' || !status.ok
-    const label = retry ? 'Retry' : 'Approve plan'
-    const action = retry ? 'retry' : 'approve'
-    const disabled = !retry && status.sessionStatus !== 'awaiting_approval'
-    return `<button type="button" class="quiet" id="undo">Undo plan</button>${primary(label, action, disabled)}`
+    const again = retry ? primary('Retry', 'retry') : ''
+    return `<button type="button" class="quiet" id="undo">Undo plan</button>${again}`
   }
   const disabled = !FRAMEWORKS.some(([value]) => value === status.framework)
   return `<button type="button" class="quiet" id="constraint-toggle">Add a constraint</button>${primary('Plan', 'plan', disabled)}`
@@ -254,9 +268,6 @@ function clientScript() {
     const field = card?.querySelector('textarea.answer')
     if (field && saved.draftQuestion === card.dataset.id && saved.draft && !field.value) field.value = saved.draft
     field?.addEventListener('input', () => vscode.setState({ ...(vscode.getState() || {}), draft: field.value, draftQuestion: card.dataset.id }))
-    field?.addEventListener('change', () => {
-      if (field.value.trim()) send('answer', { question: card.dataset.id, value: field.value })
-    })
     document.getElementById('inventory')?.addEventListener('click', () => send('toggle-inventory'))
     document.getElementById('framework')?.addEventListener('change', (event) => {
       if (event.target.value) send('update', { kind: 'framework', value: event.target.value })
@@ -274,13 +285,12 @@ function clientScript() {
     document.querySelectorAll('[data-open]').forEach((button) => button.addEventListener('click', () => send('open-question', { question: button.dataset.open })))
     document.querySelectorAll('[data-file]').forEach((button) => button.addEventListener('click', () => send('open-doc', { file: button.dataset.file, line: Number(button.dataset.line || 0) })))
     document.querySelectorAll('.accept').forEach((button) => button.addEventListener('click', () => send('accept-decision', { topic: button.dataset.topic, value: button.dataset.choice, sources: button.dataset.sources })))
+    document.querySelectorAll('[data-action]').forEach((button) => {
+      if (button.id === 'primary') return
+      button.addEventListener('click', () => send(button.dataset.action))
+    })
     document.querySelectorAll('input[type=radio]').forEach((input) => input.addEventListener('change', () => {
       if (card) send('answer', { question: card.dataset.id, value: input.value })
-    }))
-    document.querySelectorAll('input[type=checkbox]').forEach((input) => input.addEventListener('change', () => {
-      if (!card) return
-      const values = [...card.querySelectorAll('input[type=checkbox]:checked')].map((item) => item.value)
-      send('answer', { question: card.dataset.id, value: values.join(',') })
     }))
     document.querySelectorAll('.choice').forEach((button) => button.addEventListener('click', () => {
       if (card) send('answer', { question: card.dataset.id, value: button.dataset.value })
@@ -289,6 +299,8 @@ function clientScript() {
     function currentAnswer() {
       if (!card) return {}
       const field = card.querySelector('textarea.answer')
+      const checks = [...card.querySelectorAll('input[type=checkbox]')]
+      if (checks.length > 0) return { question: card.dataset.id, value: checks.filter((item) => item.checked).map((item) => item.value).join(',') }
       const selected = card.querySelector('input[type=radio]:checked')
       return { question: card.dataset.id, value: field ? field.value : (selected ? selected.value : '') }
     }
@@ -327,19 +339,25 @@ function layout(body) {
   .row { width: 100%; border-bottom: 1px solid var(--vscode-widget-border); padding: 6px 2px; }
   .row:hover, .inventory:hover { background: var(--vscode-list-hoverBackground); }
   .selected { background: var(--vscode-list-hoverBackground); }
-  .card { border: 1px solid var(--vscode-widget-border); border-radius: 6px; padding: 10px; margin: 8px 0; }
+  .card { border: 1px solid var(--vscode-widget-border); border-radius: 6px; padding: 10px; margin: 0; }
+  .plan-card { border: 1px solid var(--vscode-widget-border); border-radius: 8px; padding: 12px; margin: 8px 0; }
+  .eyebrow { margin: 0 0 4px; font-size: 11px; color: var(--vscode-descriptionForeground); }
+  .plan-title { margin: 0 0 6px; font-size: 13px; font-weight: 650; color: var(--vscode-foreground); }
+  .plan-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 8px; }
+  .view-plan { border: 0; background: transparent; cursor: pointer; padding: 6px 8px; }
   .option { display: flex; gap: 6px; align-items: flex-start; padding: 6px; margin-top: 6px; }
   .yesno { margin-top: 8px; }
   .choice, .primary { border: 1px solid var(--vscode-focusBorder); border-radius: 4px; padding: 6px 10px; cursor: pointer; }
   .primary { width: 100%; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+  .primary.build { width: auto; }
   .chips { display: flex; flex-wrap: wrap; gap: 4px; }
   .chip { font-size: 11px; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-widget-border); border-radius: 999px; padding: 1px 6px; }
   .primary:disabled, .choice:disabled { opacity: 0.45; cursor: default; }
   .quiet { color: var(--vscode-foreground); width: auto; }
-  .stages { list-style: none; padding: 0; }
-  .stages li { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
-  .stages .waiting { color: var(--vscode-descriptionForeground); }
-  .stages .failed { color: var(--vscode-editorError-foreground); }
+  .activity { list-style: none; padding: 0; margin: 0 0 12px; }
+  .activity li { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
+  .activity .done { color: var(--vscode-descriptionForeground); }
+  .activity .failed { color: var(--vscode-editorError-foreground); }
   .mark { width: 14px; }
   .level-2 { padding-left: 10px; }
   .level-3 { padding-left: 18px; }
