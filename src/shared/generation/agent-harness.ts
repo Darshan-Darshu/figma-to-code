@@ -16,8 +16,11 @@ import {
   EXPLORE_STREAK,
   IMPLEMENTATION_STALLED_TEXT,
   IMPLEMENTATION_TURN_LIMIT,
+  CHARS_PER_TOKEN,
   MAX_ITERATIONS,
   NO_EDIT_TEXT,
+  PHASE_STEP_LIMIT,
+  PHASE_TOKEN_BUDGET,
   READ_ONLY_TOOLS,
   REPEAT_ISSUE,
   REPEAT_ISSUE_TEXT,
@@ -27,9 +30,12 @@ import {
   agentTools,
   closureOnly,
   compactMessages,
+  estimate,
   explorationStreak,
   iterationNudge,
   latestCheckFailed,
+  leadTools,
+  repairTools,
   searchScatter,
   splitCommand,
   stationarityAction,
@@ -57,11 +63,20 @@ export interface AgentIO extends ScreenshotIO {
   cancelled(): boolean
 }
 
+export interface ScreenNote {
+  screenId: string
+  status: 'pass' | 'fail'
+  note: string
+  attempts: number
+}
+
 export interface AgentState {
   emptyBuild: boolean
   scaffoldSteps: string[]
   blocked: { taskId: string; reason: string } | null
   messages: AgentMessage[]
+  leadMessages: AgentMessage[]
+  screenNotes: ScreenNote[]
   iteration: number
   edits: number
   screenEdits: number
@@ -72,10 +87,37 @@ export interface AgentState {
   createdFiles: string[]
   lastVerdict: string
   verdictRepeats: number
+  usage: { prompt: number; completion: number; cached: number }
+    phaseKind: '' | 'coding' | 'repair'
+  activeScreen: string
+  phaseFiles: string[]
+  finalRepair: boolean
 }
 
 export function emptyAgentState(): AgentState {
-  return { emptyBuild: false, scaffoldSteps: [], blocked: null, messages: [], iteration: 0, edits: 0, screenEdits: 0, implementationTurns: 0, builtEdits: 0, matched: false, implementationRequired: false, createdFiles: [], lastVerdict: '', verdictRepeats: 0 }
+  return {
+    emptyBuild: false,
+    scaffoldSteps: [],
+    blocked: null,
+    messages: [],
+    leadMessages: [],
+    screenNotes: [],
+    iteration: 0,
+    edits: 0,
+    screenEdits: 0,
+    implementationTurns: 0,
+    builtEdits: 0,
+    matched: false,
+    implementationRequired: false,
+    createdFiles: [],
+    lastVerdict: '',
+    verdictRepeats: 0,
+    usage: { prompt: 0, completion: 0, cached: 0 },
+    phaseKind: '',
+    activeScreen: '',
+    phaseFiles: [],
+    finalRepair: false
+  }
 }
 
 export function readAgentState(value: unknown): AgentState {
@@ -98,7 +140,14 @@ export function readAgentState(value: unknown): AgentState {
     implementationRequired: record.implementationRequired === true || (screenEdits === 0 && iteration >= EXPLORE_STREAK),
     createdFiles: strings(record.agentCreatedFiles),
     lastVerdict: typeof record.agentLastVerdict === 'string' ? record.agentLastVerdict : '',
-    verdictRepeats: typeof record.agentVerdictRepeats === 'number' ? record.agentVerdictRepeats : 0
+    verdictRepeats: typeof record.agentVerdictRepeats === 'number' ? record.agentVerdictRepeats : 0,
+    leadMessages: readMessages(record.agentLeadMessages),
+    screenNotes: readScreenNotes(record.agentScreenNotes),
+    usage: readTokenUsage(record.agentUsage),
+    phaseKind: record.agentPhaseKind === 'coding' || record.agentPhaseKind === 'repair' ? record.agentPhaseKind : '',
+    activeScreen: typeof record.agentActiveScreen === 'string' ? record.agentActiveScreen : '',
+    phaseFiles: strings(record.agentPhaseFiles),
+    finalRepair: record.agentFinalRepair === true
   }
 }
 
@@ -138,7 +187,14 @@ export function agentStateText(state: AgentState): string {
     implementationRequired: state.implementationRequired,
     agentCreatedFiles: state.createdFiles,
     agentLastVerdict: state.lastVerdict,
-    agentVerdictRepeats: state.verdictRepeats
+    agentVerdictRepeats: state.verdictRepeats,
+    agentLeadMessages: state.leadMessages,
+    agentScreenNotes: state.screenNotes,
+    agentUsage: state.usage,
+    agentPhaseKind: state.phaseKind,
+    agentActiveScreen: state.activeScreen,
+    agentPhaseFiles: state.phaseFiles,
+    agentFinalRepair: state.finalRepair
   }, null, 2)}\n`
 }
 
@@ -200,12 +256,13 @@ export async function runAgentHarness(input: {
   await save()
 
   const opening = openingMessages(input.spec, input.graph, input.config, input.contexts, io, input.planning)
-  if (state.messages.length === 0) state.messages = opening
-  else {
+  const hadTranscript = state.messages.length > 0
+  if (hadTranscript) {
     const index = state.messages.findIndex((message) => message.role === 'user' && message.name === 'design_context')
     if (index >= 0) state.messages[index] = opening[1]!
     else state.messages.push(opening[1]!)
   }
+  let stale = ''
   if (state.matched) {
     state.matched = false
     io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
@@ -215,24 +272,36 @@ export async function runAgentHarness(input: {
       return finish(0, 'The screens match the current design.', 'verified', 'Matched')
     }
     io.emit({ kind: 'feed', tone: 'measure', line: checked.issue })
-    state.messages.push({ role: 'user', content: `The saved visual match is no longer valid:\n${checked.issue}` })
+    stale = `The saved visual match is no longer valid:\n${checked.issue}`
+    state.messages.push({ role: 'user', content: stale })
     state.iteration = 0
     state.builtEdits = 0
   }
+  const rememberUsage = (turn: AgentTurn) => {
+    if (!turn.usage) return
+    state.usage.prompt += turn.usage.prompt
+    state.usage.completion += turn.usage.completion
+    state.usage.cached += turn.usage.cached ?? 0
+    if (turn.usage.prompt || turn.usage.completion || turn.usage.cached) {
+      io.emit({ kind: 'feed', tone: 'note', line: `Tokens prompt ${turn.usage.prompt} cached ${turn.usage.cached ?? 0} completion ${turn.usage.completion}` })
+    }
+  }
+  const runWorker = async (stepLimit: number): Promise<{ kind: 'exit'; result: { code: number; message: string; state: AgentState } } | { kind: 'phase'; status: 'pass' | 'fail'; budget: boolean }> => {
   io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
   const streak: string[] = []
   const names: string[] = []
 
-  for (let iteration = state.iteration + 1; iteration <= MAX_ITERATIONS; iteration += 1) {
-    if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
+  for (let iteration = state.iteration + 1; iteration <= stepLimit; iteration += 1) {
+    if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
     if (state.implementationRequired && state.implementationTurns >= IMPLEMENTATION_TURN_LIMIT) {
       state.blocked = { taskId: 'agent', reason: IMPLEMENTATION_STALLED_TEXT }
-      return finish(1, IMPLEMENTATION_STALLED_TEXT, 'blocked', 'Blocked')
+      return { kind: 'exit', result: await finish(1, IMPLEMENTATION_STALLED_TEXT, 'blocked', 'Blocked') }
     }
+    if (state.phaseKind && phaseOverBudget(state)) return { kind: 'phase', status: 'fail', budget: true }
     const stationarity = stationarityAction(streak)
     if (stationarity === 'stop') {
       state.blocked = { taskId: 'agent', reason: 'The same tool call was repeated.' }
-      return finish(1, state.blocked.reason, 'blocked', 'Blocked')
+      return { kind: 'exit', result: await finish(1, state.blocked.reason, 'blocked', 'Blocked') }
     }
     const checkFailed = latestCheckFailed(state.messages)
     state.implementationRequired ||= state.screenEdits === 0 && (state.iteration >= EXPLORE_STREAK || explorationStreak(names))
@@ -240,32 +309,35 @@ export async function runAgentHarness(input: {
       stationarity === 'nudge' ? STATIONARITY_NUDGE_TEXT : '',
       !checkFailed && explorationStreak(names) ? EXPLORE_NUDGE_TEXT : '',
       !checkFailed && searchScatter(names, streak) ? SEARCH_SCATTER_TEXT : '',
-      checkFailed ? BUILD_FAILED_TEXT : (iterationNudge(iteration) ?? '')
+      checkFailed ? BUILD_FAILED_TEXT : (iterationNudge(iteration, stepLimit === PHASE_STEP_LIMIT ? PHASE_STEP_LIMIT : MAX_ITERATIONS) ?? '')
     ].filter(Boolean)
     for (const note of notes) state.messages.push({ role: 'user', content: note })
     const closure = closureOnly(iteration) && state.builtEdits === state.edits && state.screenEdits > 0
-    const tools = agentTools(closure, state.implementationRequired)
+    const tools = state.phaseKind === 'repair' ? repairTools() : agentTools(closure, state.implementationRequired)
     state.messages = compactMessages(state.messages)
     await save()
     let turn = await completeAgentWithProgress(io, state.messages, tools)
+    rememberUsage(turn)
     if (turn.timedOut) {
       io.emit({ kind: 'feed', tone: 'note', line: TIMEOUT_TEXT })
       state.messages = compactMessages(state.messages)
       await save()
       turn = await completeAgentWithProgress(io, state.messages, tools)
+      rememberUsage(turn)
     } else if (turn.failed) {
       turn = await completeAgentWithProgress(io, state.messages, tools)
+      rememberUsage(turn)
     }
-    if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
+    if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
     if (turn.timedOut) {
       io.emit({ kind: 'feed', tone: 'note', line: TIMEOUT_TEXT })
       state.blocked = { taskId: 'agent', reason: TIMEOUT_TEXT }
-      return finish(1, TIMEOUT_TEXT, 'blocked', 'Blocked')
+      return { kind: 'exit', result: await finish(1, TIMEOUT_TEXT, 'blocked', 'Blocked') }
     }
     if (turn.failed) {
       const message = turn.message || 'The model did not answer.'
       state.blocked = { taskId: 'agent', reason: message }
-      return finish(1, message, 'blocked', 'Blocked')
+      return { kind: 'exit', result: await finish(1, message, 'blocked', 'Blocked') }
     }
     io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
     if (turn.content.trim()) io.emit({ kind: 'feed', tone: 'thinking', line: turn.content.trim() })
@@ -281,10 +353,121 @@ export async function runAgentHarness(input: {
     state.iteration = iteration
     if (state.implementationRequired) state.implementationTurns += 1
     await save()
-    if (outcome.done) return outcome.result
+    if ('phase' in outcome && outcome.phase === 'fail') return { kind: 'phase', status: 'fail', budget: false }
+    if (outcome.done && 'result' in outcome) return { kind: 'exit', result: outcome.result }
   }
+  if (stepLimit === PHASE_STEP_LIMIT) return { kind: 'phase', status: 'fail', budget: true }
   state.blocked = { taskId: 'agent', reason: 'The iteration budget was used.' }
-  return finish(1, state.blocked.reason, 'blocked', 'Blocked')
+  return { kind: 'exit', result: await finish(1, state.blocked.reason, 'blocked', 'Blocked') }
+  }
+
+  if (!hadTranscript) return runLead()
+  const resumed = await runWorker(MAX_ITERATIONS)
+  return resumed.kind === 'exit' ? resumed.result : finish(1, 'The screen phase ended.', 'blocked', 'Blocked')
+
+  async function runLead(): Promise<{ code: number; message: string; state: AgentState }> {
+    if (state.leadMessages.length === 0) {
+      const screens = input.spec.screens.map((screen) => `${screen.id} ${screen.name} ${screen.route ?? ''}`).join('\n')
+      state.leadMessages = [
+        { role: 'system', content: 'You coordinate screen phases. Call run_phase for the next screen only. The harness runs one repair phase after a failed measurement.' },
+        { role: 'user', content: `Screens:\n${screens}` }
+      ]
+    }
+    const maxLead = Math.max(4, input.spec.screens.length * 2 + 4)
+    for (let step = 0; step < maxLead; step += 1) {
+      if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
+      const next = nextUnfinishedScreen(input.spec.screens, state.screenNotes)
+      if (!next) return finishAll()
+      state.leadMessages.push({ role: 'user', content: `Next screen: ${next.id}` })
+      state.leadMessages = compactMessages(state.leadMessages)
+      await save()
+      let turn = await completeAgentWithProgress(io, state.leadMessages, leadTools())
+      rememberUsage(turn)
+      if (turn.timedOut || turn.failed) {
+        turn = await completeAgentWithProgress(io, state.leadMessages, leadTools())
+        rememberUsage(turn)
+      }
+      if (turn.timedOut) {
+        state.blocked = { taskId: 'agent', reason: TIMEOUT_TEXT }
+        return finish(1, TIMEOUT_TEXT, 'blocked', 'Blocked')
+      }
+      if (turn.failed) {
+        const message = turn.message || 'The model did not answer.'
+        state.blocked = { taskId: 'agent', reason: message }
+        return finish(1, message, 'blocked', 'Blocked')
+      }
+      const calls = turn.toolCalls ?? []
+      const requested = calls.find((call) => call?.name === 'run_phase') ?? calls[0]
+      state.leadMessages.push({ role: 'assistant', content: turn.content, toolCalls: turn.toolCalls })
+      if (!requested || requested.name !== 'run_phase') {
+        state.leadMessages.push({ role: 'tool', name: requested?.name ?? 'unknown', toolCallId: requested?.id ?? 'missing', content: 'Unknown tool. Call run_phase for the next screen.' })
+        continue
+      }
+      if (requested.arguments.screenId !== next.id) {
+        state.leadMessages.push({ role: 'tool', name: 'run_phase', toolCallId: requested.id, content: `Run ${next.id} next.` })
+        continue
+      }
+      const prior = state.screenNotes.find((note) => note.screenId === next.id)
+      state.phaseKind = prior?.status === 'fail' ? 'repair' : 'coding'
+      state.activeScreen = next.id
+      state.phaseFiles = []
+      state.iteration = 0
+      state.implementationTurns = 0
+      state.implementationRequired = false
+      state.messages = workerOpening(opening, requested.arguments.brief ?? '', stale, prior?.note ?? '')
+      io.emit({ kind: 'feed', tone: 'note', line: `Phase ${next.name} ${state.phaseKind}` })
+      const stopped = await runWorker(PHASE_STEP_LIMIT)
+      if (stopped.kind === 'exit') return stopped.result
+      const issue = stopped.budget ? `The phase budget was spent.\n${state.lastVerdict}`.trim() : state.lastVerdict
+      const note = phaseNote(next.name, stopped.status, state.phaseFiles, issue)
+      const attempts = (prior?.attempts ?? 0) + 1
+      state.screenNotes = [...state.screenNotes.filter((item) => item.screenId !== next.id), { screenId: next.id, status: stopped.status, note, attempts }]
+      state.leadMessages.push({ role: 'tool', name: 'run_phase', toolCallId: requested.id, content: note })
+      io.emit({ kind: 'feed', tone: 'note', line: note })
+      await save()
+    }
+    state.blocked = { taskId: 'agent', reason: 'The lead budget was used.' }
+    return finish(1, state.blocked.reason, 'blocked', 'Blocked')
+  }
+
+  async function finishAll(): Promise<{ code: number; message: string; state: AgentState }> {
+    io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
+    const measured = await measureScreens(input.spec, input.config, io, state.builtEdits === state.edits && state.edits > 0, state)
+    if (measured.ok) {
+      state.matched = true
+      state.blocked = null
+      return finish(0, 'The screens match the design.', 'verified', 'Matched')
+    }
+    const passed = state.screenNotes.length > 0 && state.screenNotes.every((note) => note.status === 'pass')
+    if (passed && !state.finalRepair) {
+      const screen = input.spec.screens.find((item) => measured.issue.includes(item.name)) ?? input.spec.screens[0]
+      if (screen) {
+        state.finalRepair = true
+        state.phaseKind = 'repair'
+        state.activeScreen = screen.id
+        state.phaseFiles = []
+        state.iteration = 0
+        state.implementationTurns = 0
+        state.messages = workerOpening(opening, 'Repair the regression from the full measurement.', measured.issue, '')
+        io.emit({ kind: 'feed', tone: 'note', line: `Phase ${screen.name} repair` })
+        const stopped = await runWorker(PHASE_STEP_LIMIT)
+        if (stopped.kind === 'exit') return stopped.result
+        const note = phaseNote(screen.name, stopped.status, state.phaseFiles, state.lastVerdict || measured.issue)
+        state.screenNotes = [...state.screenNotes.filter((item) => item.screenId !== screen.id), { screenId: screen.id, status: stopped.status, note, attempts: 2 }]
+        state.leadMessages.push({ role: 'user', content: note })
+        const again = await measureScreens(input.spec, input.config, io, false, state)
+        if (again.ok) {
+          state.matched = true
+          state.blocked = null
+          return finish(0, 'The screens match the design.', 'verified', 'Matched')
+        }
+        state.blocked = { taskId: 'agent', reason: again.issue }
+        return finish(1, again.issue, 'blocked', 'Blocked')
+      }
+    }
+    state.blocked = { taskId: 'agent', reason: measured.issue }
+    return finish(1, measured.issue, 'blocked', 'Blocked')
+  }
 }
 
 async function completeAgentWithProgress(io: AgentIO, messages: AgentMessage[], tools: ToolDefinition[]): Promise<AgentTurn> {
@@ -310,7 +493,7 @@ async function applyCalls(
   streak: string[],
   names: string[],
   screenFiles: ReadonlySet<string>
-): Promise<{ done: true; result: { code: number; message: string; state: AgentState } } | { done: false }> {
+): Promise<{ done: true; result: { code: number; message: string; state: AgentState } } | { done: true; phase: 'fail' } | { done: false }> {
   const calls = turn.toolCalls
   state.messages.push({ role: 'assistant', content: turn.content, toolCalls: calls })
   const readResults = new Map<number, ToolResult>()
@@ -323,11 +506,12 @@ async function applyCalls(
       remember(state, call, readResults.get(index) ?? { ok: false, text: 'The tool failed.' })
       continue
     }
-    if (call.name === 'attempt_completion') {
-      streak.push('attempt_completion')
+    if (call.name === 'attempt_completion' || call.name === 'report_phase') {
+      streak.push(call.name)
       names.push(call.name)
       const result = await completeAttempt(call, input, state, io)
       if (result) return { done: true, result }
+      if (call.name === 'report_phase') return { done: true, phase: 'fail' }
       continue
     }
     if (call.name === 'measure_screen') {
@@ -383,13 +567,22 @@ async function executeCall(
   names: string[],
   screenFiles: ReadonlySet<string>
 ): Promise<ToolResult> {
-  if (closure && call.name !== 'attempt_completion') {
+  if (closure && call.name !== 'attempt_completion' && call.name !== 'report_phase') {
     return { ok: false, text: CLOSURE_TEXT, code: 'rejected' }
+  }
+  if (call.name.startsWith('browser_') && state.phaseKind !== 'repair') {
+    return { ok: false, text: 'Browser tools are available on a repair phase.', code: 'rejected' }
+  }
+  if (state.phaseKind === 'repair' && !REPAIR_TOOL_NAMES.has(call.name)) {
+    return { ok: false, text: 'Unknown tool.', code: 'rejected' }
   }
   const fingerprint = toolFingerprint(call)
   streak.push(fingerprint)
   names.push(call.name)
   io.emit({ kind: 'feed', tone: 'tool', line: toolLine(call) })
+  if (call.name === 'browser_open' || call.name === 'browser_text' || call.name === 'browser_click' || call.name === 'browser_fill') {
+    return browserTool(call, input.spec, state, io)
+  }
   if (state.implementationRequired && READ_ONLY_TOOLS.has(call.name)) {
     const sourceRead = call.name === 'read_file' && screenFiles.has(call.arguments.path ?? '')
     if (!sourceRead) return { ok: false, text: 'Repository exploration is paused. Read a task-owned screen source file or implement the screen.', code: 'rejected' }
@@ -411,6 +604,8 @@ async function executeCall(
         state.implementationRequired = false
         state.implementationTurns = 0
       }
+      const editedPath = call.arguments.path ?? ''
+      if (editedPath && !state.phaseFiles.includes(editedPath)) state.phaseFiles.push(editedPath)
       io.emit({ kind: 'feed', tone: 'edit', line: call.arguments.path ?? '', path: call.arguments.path ?? '', added: change.added, removed: change.removed })
       return result
     }
@@ -777,6 +972,7 @@ function systemPrompt(): string {
     'Use get_screen and get_nodes to read the design. Call get_nodes for the section you are editing.',
     'Call read_region for one node and its latest measurement issue.',
     'Call measure_screen to check a screen before attempt_completion.',
+    'Call report_phase to end this screen. The harness measures the screen and keeps that verdict.',
     'Use diagnostics while editing. Completion still runs the full build.',
     'A read_file result prefixes each line with its file line number and a pipe. Do not copy that prefix into old_string or new_string.',
     'edit_file replaces one exact snippet and fails when that snippet is missing or appears more than once.',
@@ -849,7 +1045,9 @@ function copyState(state: AgentState): AgentState {
     emptyBuild: state.emptyBuild,
     scaffoldSteps: [...state.scaffoldSteps],
     blocked: state.blocked ? { ...state.blocked } : null,
-    messages: state.messages.map((message) => ({ ...message, toolCalls: message.toolCalls?.map((call) => ({ ...call, arguments: { ...call.arguments } })) })),
+    messages: state.messages.map(copyMessage),
+    leadMessages: (state.leadMessages ?? []).map(copyMessage),
+    screenNotes: (state.screenNotes ?? []).map((note) => ({ ...note })),
     iteration: state.iteration,
     edits: state.edits,
     screenEdits: state.screenEdits,
@@ -859,8 +1057,88 @@ function copyState(state: AgentState): AgentState {
     implementationRequired: state.implementationRequired,
     createdFiles: [...state.createdFiles],
     lastVerdict: state.lastVerdict,
-    verdictRepeats: state.verdictRepeats
+    verdictRepeats: state.verdictRepeats,
+    usage: { prompt: state.usage?.prompt ?? 0, completion: state.usage?.completion ?? 0, cached: state.usage?.cached ?? 0 },
+    phaseKind: state.phaseKind ?? '',
+    activeScreen: state.activeScreen ?? '',
+    phaseFiles: [...(state.phaseFiles ?? [])],
+    finalRepair: state.finalRepair === true
   }
+}
+
+function copyMessage(message: AgentMessage): AgentMessage {
+  return { ...message, toolCalls: message.toolCalls?.map((call) => ({ ...call, arguments: { ...call.arguments } })) }
+}
+
+const REPAIR_TOOL_NAMES = new Set(['read_file', 'edit_file', 'read_region', 'measure_screen', 'report_phase', 'attempt_completion', 'browser_open', 'browser_text', 'browser_click', 'browser_fill'])
+
+function phaseOverBudget(state: AgentState): boolean {
+  const spent = state.usage.prompt + state.usage.completion
+  if (spent >= PHASE_TOKEN_BUDGET) return true
+  return Math.ceil(estimate(state.messages) / CHARS_PER_TOKEN) >= PHASE_TOKEN_BUDGET
+}
+
+function nextUnfinishedScreen(screens: ProjectSpec['screens'], notes: ScreenNote[]): ProjectSpec['screens'][number] | null {
+  for (const screen of screens) {
+    const note = notes.find((item) => item.screenId === screen.id)
+    if (!note || (note.status === 'fail' && note.attempts < 2)) return screen
+  }
+  return null
+}
+
+function workerOpening(opening: AgentMessage[], brief: string, stale: string, priorNote: string): AgentMessage[] {
+  const messages = opening.map(copyMessage)
+  const extra = [brief ? `Phase brief:\n${brief}` : '', priorNote ? `Previous phase note:\n${priorNote}` : '', stale].filter(Boolean).join('\n\n')
+  if (extra) messages.push({ role: 'user', content: extra })
+  return messages
+}
+
+function phaseNote(screenName: string, status: 'pass' | 'fail', files: string[], issue: string): string {
+  return [
+    `${screenName} ${status === 'pass' ? 'passed' : 'failed'} measurement`,
+    `Files: ${files.slice(0, 3).join(', ') || 'none'}`,
+    ...issue.split('\n').map((line) => line.trim()).filter(Boolean).slice(0, 3)
+  ].slice(0, 5).join('\n')
+}
+
+function readScreenNotes(value: unknown): ScreenNote[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    if (!item || typeof item !== 'object') return []
+    const record = item as Record<string, unknown>
+    if (typeof record.screenId !== 'string' || (record.status !== 'pass' && record.status !== 'fail') || typeof record.note !== 'string') return []
+    return [{ screenId: record.screenId, status: record.status, note: record.note, attempts: typeof record.attempts === 'number' ? record.attempts : 1 }]
+  })
+}
+
+function readTokenUsage(value: unknown): AgentState['usage'] {
+  const record = value && typeof value === 'object' ? value as Record<string, unknown> : {}
+  return {
+    prompt: typeof record.prompt === 'number' ? record.prompt : 0,
+    completion: typeof record.completion === 'number' ? record.completion : 0,
+    cached: typeof record.cached === 'number' ? record.cached : 0
+  }
+}
+
+async function browserTool(call: AgentToolCall, spec: ProjectSpec, state: AgentState, io: AgentIO): Promise<ToolResult> {
+  const screen = spec.screens.find((item) => item.id === (state.activeScreen || call.arguments.screenId))
+  if (!screen) return { ok: false, text: 'Unknown screen.', code: 'rejected' }
+  if (call.name === 'browser_open' || call.name === 'browser_text') {
+    if (call.arguments.screenId && call.arguments.screenId !== screen.id) return { ok: false, text: `Rejected ${call.arguments.screenId}.`, code: 'rejected' }
+  }
+  if (call.name === 'browser_open') {
+    const route = screen.route?.startsWith('/') ? screen.route : `/${screen.route ?? ''}`
+    const url = `http://127.0.0.1:5173${route === '/' ? '' : route}`
+    return io.call('browser', { action: 'open', url })
+  }
+  if (call.name === 'browser_text') {
+    const result = await io.call('browser', { action: 'text' })
+    return { ...result, text: truncateToolResult('browser_text', result.text) }
+  }
+  const selector = call.arguments.selector ?? ''
+  const pattern = call.name === 'browser_click' ? /^\[data-action="[^"]+"\]$/ : /^\[data-field="[^"]+"\]$/
+  if (!pattern.test(selector)) return { ok: false, text: `Rejected ${selector}.`, code: 'rejected' }
+  return io.call('browser', { action: call.name === 'browser_click' ? 'click' : 'fill', selector, value: call.arguments.value ?? '' })
 }
 
 function countSuccessfulScreenEdits(messages: AgentMessage[], screenFiles: ReadonlySet<string>): number {

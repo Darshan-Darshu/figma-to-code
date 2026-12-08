@@ -27,6 +27,7 @@ import { artifactFiles, createArtifact, readArtifact, sourceFingerprint, type Pl
 import { effectiveDesign } from '../../shared/generation/effective-design.js'
 import { taskContext } from '../../shared/generation/context.js'
 import { scopedInput } from '../../shared/generation/scope.js'
+import type { AgentMessage, AgentTurn, ToolDefinition } from '../../shared/generation/agent-tools.js'
 import type { CodebaseSnapshot } from '../../shared/generation/codebase.js'
 import type { DesignFile } from '../../shared/design.js'
 import type { CompileInput, CompleteTurn, GenerationConfig, KnowledgeFile, PlanningSession, ProjectSpec, RunCommand, TaskContext, TaskGraph } from '../../shared/generation/types.js'
@@ -35,6 +36,7 @@ interface CliDeps {
   run?: RunCommand
   complete?: CompleteTurn
   completePlan?: CompleteJson
+  completePlanAgent?: (messages: AgentMessage[], tools: ToolDefinition[]) => Promise<AgentTurn>
   sessionIo?: SessionIO & AgentIO
 }
 
@@ -59,7 +61,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   }
   if (command === 'context') return writeContext(blueprint, target)
   if (command === 'undo') return undoCommand(blueprint, target)
-  if (command === 'plan') return runPlanCommand(blueprint, target, flags, deps.completePlan ?? completeJson)
+  if (command === 'plan') {
+    const completeAgent = deps.completePlan ? undefined : deps.completePlanAgent ?? completeAgentTurn
+    return runPlanCommand(blueprint, target, flags, deps.completePlan ?? completeJson, completeAgent)
+  }
   if (command === 'answer') return answerCommand(blueprint, flags)
   if (command === 'accept-decision') return decisionCommand(blueprint, flags)
   if (command === 'status' || command === 'update' || command === 'approve') return planCommand(command, blueprint, flags)
@@ -203,7 +208,7 @@ async function writeContext(blueprint: string, target: string): Promise<number> 
   return 0
 }
 
-async function runPlanCommand(blueprint: string, target: string, flags: Record<string, string>, complete: CompleteJson): Promise<number> {
+async function runPlanCommand(blueprint: string, target: string, flags: Record<string, string>, complete: CompleteJson, completeAgent?: (messages: AgentMessage[], tools: ToolDefinition[]) => Promise<AgentTurn>): Promise<number> {
   const loaded = await readCompileInput(blueprint)
   if (!loaded) {
     process.stderr.write('The generation plan could not be read.\n')
@@ -229,6 +234,7 @@ async function runPlanCommand(blueprint: string, target: string, flags: Record<s
     action,
     codebase: await readCodebase(target),
     complete,
+    completeAgent,
     onEvent(event) {
       if (event.event === 'done') return
       process.stdout.write(`${JSON.stringify(event)}\n`)

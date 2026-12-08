@@ -19,6 +19,8 @@ import { applyPlanUpdate } from './snapshot.js'
 import { scopedInput, scopeError } from './scope.js'
 import { sourceFingerprint } from './artifact.js'
 import { mergeArchitecture, mergeEnrichment, mergeNotes, mergeProposedGaps, PLANNING_FACT_LIMIT, planningPayload, splitPlanningFacts, type ArchitectureSlice } from './planning-batches.js'
+import { runPlanningHarness } from './planning-harness.js'
+import type { AgentMessage, AgentTurn, ToolDefinition } from './agent-tools.js'
 
 export interface CompleteJson {
   (messages: { role: 'system' | 'user' | 'assistant'; content: string }[]): Promise<
@@ -32,6 +34,7 @@ export interface PlanEvent {
   status: PlanningStatus
   detail?: string
   message?: string
+  usage?: { prompt: number; completion: number; cached?: number }
 }
 
 export interface PlanningResult {
@@ -53,6 +56,7 @@ export async function runPlanning(request: {
   action: 'start' | 'continue' | 'retry' | 'replan'
   codebase?: CodebaseSnapshot
   complete?: CompleteJson
+  completeAgent?: (messages: AgentMessage[], tools: ToolDefinition[]) => Promise<AgentTurn>
   onEvent?: (event: PlanEvent) => void
 }): Promise<PlanningResult> {
   const events: PlanEvent[] = []
@@ -88,7 +92,8 @@ export async function runPlanning(request: {
       approval: 'pending',
       completedStages: [],
       failedStage: undefined,
-      proposedGaps: []
+      proposedGaps: [],
+      planningEvidence: []
     }
   }
   if (request.action === 'start' && session.status === 'awaiting_clarification' && session.pendingQuestions.length > 0) {
@@ -125,12 +130,11 @@ export async function runPlanning(request: {
     return finish(0, critical[0]?.description ?? questions[0]?.title ?? 'Answer the open questions.', null, false)
   }
 
-  if (!request.complete) {
+  if (!request.complete && !request.completeAgent) {
     const failed = failSession(session, 'architecture', 'The plan model is not configured.')
     if ('session' in failed) session = failed.session
     return finish(1, 'The plan model is not configured.', null, false)
   }
-  const complete = request.complete
   const allowed = new Set([...allowedEvidence(input), ...knowledge.entries.filter((entry) => entry.approved).map(answerSource)])
   const planning = planningFacts(input, compiled, knowledge, request.codebase)
   const split = splitPlanningFacts(planning.facts, planning.summary, PLANNING_FACT_LIMIT)
@@ -139,8 +143,40 @@ export async function runPlanning(request: {
     const message = `Planning context is too large (${planning.text.length} characters; limit ${PLANNING_FACT_LIMIT}). Largest source: ${name} (${size} characters). ${planningContextRemedy(name)} No evidence was removed.`
     return failRun(session, 'architecture', message, (next) => { session = next; return finish(1, message, null, false) })
   }
-  const parts = split.parts
   session = must(moveSession(session, 'planning_architecture'))
+  let enrichment: PlanEnrichment | null = null
+  let architecture: ArchitectureSlice | null = null
+  let notes: string[] = []
+  if (request.completeAgent) {
+    const outcome = await runPlanningHarness({
+      compileInput: input,
+      model: compiled,
+      knowledge,
+      session,
+      codebase: request.codebase,
+      allowed,
+      skipHigh,
+      completeAgent: request.completeAgent,
+      onPhase(phase) {
+        const usage = phase.usage.prompt || phase.usage.completion || phase.usage.cached
+          ? { prompt: phase.usage.prompt, completion: phase.usage.completion, ...(phase.usage.cached ? { cached: phase.usage.cached } : {}) }
+          : undefined
+        emit({ event: 'stage', stage: phase.stage, status: session.status, detail: phase.detail, usage })
+      }
+    })
+    session = outcome.session
+    if (outcome.status === 'pause') {
+      emit({ event: 'questions', status: session.status, message: outcome.questions[0]?.title })
+      return finish(0, outcome.questions[0]?.title ?? 'Answer the open questions.', null, false)
+    }
+    if (outcome.status === 'revision') return finish(1, `Resolve the plan review: ${outcome.notes.join(' ')}`, null, false)
+    if (outcome.status === 'failed') return failRun(session, outcome.stage, outcome.message, (next) => { session = next; return finish(1, outcome.message, null, false) })
+    enrichment = outcome.enrichment
+    architecture = outcome.architecture
+    gaps = outcome.gaps
+  } else {
+  const complete = request.complete!
+  const parts = split.parts
   emit({ event: 'stage', stage: 'gaps', status: session.status, detail: `${gaps.length} gaps` })
   let proposedGaps: ProjectGap[] = []
   for (const part of parts) {
@@ -165,7 +201,6 @@ export async function runPlanning(request: {
   const answerSources = knowledge.entries.filter((entry) => entry.approved).map(answerSource)
   const citeable = [...screenSources, ...answerSources, ...[...allowed].filter((id) => !id.startsWith('node:') && !id.startsWith('screen:') && !id.startsWith('answer:')).sort()]
   if (parts.length === 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: 'React' })
-  let enrichment: PlanEnrichment | null = null
   for (const part of parts) {
     if (part.count > 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: `part ${part.index} of ${part.count}` })
     const understood = await ask(complete, understandingMessages(part.text, understandingSources, part.count), (body) => parseEnrichment(body, allowed, compiled), session)
@@ -173,7 +208,6 @@ export async function runPlanning(request: {
     if (!understood.ok) return failRun(session, 'architecture', understood.message, (next) => { session = next; return finish(1, understood.message, null, false) })
     enrichment = mergeEnrichment(enrichment, understood.value.enrichment)
   }
-  let architecture: ArchitectureSlice | null = null
   for (const part of parts) {
     if (part.count > 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: `part ${part.index} of ${part.count}` })
     const decided = await ask(complete, architectureMessages(part.text, citeable, part.count), (body) => parseArchitecture(body, allowed, compiled), session)
@@ -187,9 +221,8 @@ export async function runPlanning(request: {
   }
   session = rememberStage(session, 'architecture')
   session = must(moveSession(session, 'generating_specifications'))
-  const draft = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: combine(enrichment, architecture, []) }
+  const draft = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: combine(enrichment!, architecture!, []) }
   const draftText = JSON.stringify(draft)
-  let notes: string[] = []
   for (const part of parts) {
     const reviewed = await ask(complete, reviewMessages(part.text, draftText, part.count), (body) => parseReview(body, compiled), session)
     session = reviewed.session
@@ -199,6 +232,11 @@ export async function runPlanning(request: {
   if (notes.length > 0) {
     session = { ...session, status: 'needs_revision', reviewNotes: notes }
     return finish(1, `Resolve the plan review: ${notes.join(' ')}`, null, false)
+  }
+  }
+  if (!enrichment || !architecture) {
+    const message = 'The plan enrichment did not include a grounded summary.'
+    return failRun(session, 'architecture', message, (next) => { session = next; return finish(1, message, null, false) })
   }
   const reviewedEnrichment = combine(enrichment, architecture, notes)
   const codebaseSummary = summarizeCodebase(request.codebase ?? { entries: [] })
@@ -324,13 +362,15 @@ function failRun(session: PlanningSession, stage: string, message: string, finis
   return finish('session' in failed ? failed.session : session)
 }
 
-function addUsage(session: PlanningSession, usage: { prompt?: number; completion?: number } | undefined): PlanningSession {
+function addUsage(session: PlanningSession, usage: { prompt?: number; completion?: number; cached?: number } | undefined): PlanningSession {
   if (!usage) return session
+  const cached = (session.usage.cached ?? 0) + (usage.cached ?? 0)
   return {
     ...session,
     usage: {
       prompt: session.usage.prompt + (usage.prompt ?? 0),
-      completion: session.usage.completion + (usage.completion ?? 0)
+      completion: session.usage.completion + (usage.completion ?? 0),
+      ...(cached > 0 ? { cached } : {})
     }
   }
 }

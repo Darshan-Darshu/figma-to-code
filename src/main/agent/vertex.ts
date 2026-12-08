@@ -122,8 +122,17 @@ export async function generateVertexAgentTurn(
 
   let content = ''
   const toolCalls: AgentToolCall[] = []
+  let usage: AgentTurn['usage']
   for await (const chunk of stream) {
     onChunk()
+    const meta = chunk.usageMetadata
+    if (meta && (typeof meta.promptTokenCount === 'number' || typeof meta.candidatesTokenCount === 'number' || typeof meta.cachedContentTokenCount === 'number')) {
+      usage = {
+        prompt: meta.promptTokenCount ?? usage?.prompt ?? 0,
+        completion: meta.candidatesTokenCount ?? usage?.completion ?? 0,
+        cached: meta.cachedContentTokenCount ?? usage?.cached ?? 0
+      }
+    }
     const parts = chunk.candidates?.[0]?.content?.parts ?? []
     for (const part of parts) {
       if (typeof part.text === 'string') content += part.text
@@ -147,7 +156,7 @@ export async function generateVertexAgentTurn(
       }
     }
   }
-  return { content, toolCalls }
+  return { content, toolCalls, ...(usage ? { usage } : {}) }
 }
 
 export async function embedVertexTexts(

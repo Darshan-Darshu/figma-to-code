@@ -58,7 +58,7 @@ describe('Vertex AI provider', () => {
       },
       generateContentStream: async function* (request) {
         requests.push(request)
-        yield { candidates: [{ content: { parts: [{ text: 'Reading the file.' }, { functionCall: { name: 'read_file', args: { path: 'src/App.tsx' } }, thoughtSignature: 'vertex-thought-signature' }] } }] }
+        yield { candidates: [{ content: { parts: [{ text: 'Reading the file.' }, { functionCall: { name: 'read_file', args: { path: 'src/App.tsx' } }, thoughtSignature: 'vertex-thought-signature' }] } }], usageMetadata: { promptTokenCount: 11, candidatesTokenCount: 4, cachedContentTokenCount: 2 } }
       }
     })
     const fetchImpl: typeof fetch = async () => {
@@ -76,6 +76,7 @@ describe('Vertex AI provider', () => {
     const agent = await completeAgentTurn(messages, tools, fetchImpl, { firstByteMs: 1_000, idleMs: 1_000, deadlineMs: 5_000 })
 
     assert.equal(agent.content, 'Reading the file.')
+    assert.deepEqual(agent.usage, { prompt: 11, completion: 4, cached: 2 })
     assert.deepEqual(agent.toolCalls[0], { id: 'vertex_call_1', name: 'read_file', arguments: { path: 'src/App.tsx' }, thoughtSignature: 'vertex-thought-signature' })
     assert.equal((requests[1]?.config as { tools?: unknown[] }).tools?.length, 1)
 

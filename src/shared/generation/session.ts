@@ -85,6 +85,7 @@ export function readSession(value: unknown): PlanningSession | null {
     id: value.id,
     sourceFingerprint: typeof value.sourceFingerprint === 'string' ? value.sourceFingerprint : undefined,
     proposedGaps: Array.isArray(value.proposedGaps) ? value.proposedGaps.filter((gap) => isRecord(gap) && typeof gap.id === 'string' && Array.isArray(gap.evidence)) as PlanningSession['proposedGaps'] : [],
+    planningEvidence: readEvidence(value.planningEvidence),
     status: value.status,
     completedStages: value.completedStages.filter((item): item is string => typeof item === 'string'),
     failedStage: readFailure(value.failedStage),
@@ -114,9 +115,16 @@ function readFailure(value: unknown): PlanningSession['failedStage'] {
   return { stage: value.stage, message: value.message, attempts: value.attempts }
 }
 
+function readEvidence(value: unknown): PlanningSession['planningEvidence'] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is NonNullable<PlanningSession['planningEvidence']>[number] => isRecord(item) && typeof item.screenId === 'string' && typeof item.note === 'string' && typeof item.findings === 'string')
+}
+
 function readUsage(value: unknown): PlanningSession['usage'] {
   if (!isRecord(value) || typeof value.prompt !== 'number' || typeof value.completion !== 'number') return { prompt: 0, completion: 0 }
-  return { prompt: value.prompt, completion: value.completion }
+  const usage: PlanningSession['usage'] = { prompt: value.prompt, completion: value.completion }
+  if (typeof value.cached === 'number') usage.cached = value.cached
+  return usage
 }
 
 function isQuestion(value: unknown): value is ClarificationQuestion {

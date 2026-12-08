@@ -404,12 +404,20 @@ async function readAgentStream(response: Response, signal: AbortSignal, onBytes:
   let buffer = ''
   let content = ''
   let toolCalls: AgentToolCall[] = []
+  let usage: AgentTurn['usage']
   const take = (line: string) => {
     const trimmed = line.trim()
     if (!trimmed) return
     try {
       const payload = JSON.parse(trimmed) as unknown
-      if (!isRecord(payload) || !isRecord(payload.message)) return
+      if (!isRecord(payload)) return
+      const prompt = typeof payload.prompt_eval_count === 'number' ? payload.prompt_eval_count : undefined
+      const completion = typeof payload.eval_count === 'number' ? payload.eval_count : undefined
+      const cached = typeof payload.prompt_cache_hit_tokens === 'number' ? payload.prompt_cache_hit_tokens : undefined
+      if (prompt !== undefined || completion !== undefined || cached !== undefined) {
+        usage = { prompt: prompt ?? usage?.prompt ?? 0, completion: completion ?? usage?.completion ?? 0, ...(cached !== undefined ? { cached } : {}) }
+      }
+      if (!isRecord(payload.message)) return
       if (typeof payload.message.content === 'string') content += payload.message.content
       const calls = parseAgentToolCalls(payload.message)
       if (calls.length > 0) toolCalls = calls
@@ -435,7 +443,7 @@ async function readAgentStream(response: Response, signal: AbortSignal, onBytes:
   buffer += decoder.decode()
   if (buffer.trim()) take(buffer)
   if (!content.trim() && toolCalls.length === 0) return null
-  return { content, toolCalls }
+  return { content, toolCalls, ...(usage ? { usage } : {}) }
 }
 
 export async function judgeScreenshot(

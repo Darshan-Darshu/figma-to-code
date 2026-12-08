@@ -329,6 +329,12 @@ describe('completeAgentTurn', () => {
     assert.equal(turn.content, 'Looking.')
     assert.equal(turn.toolCalls[0]?.name, 'read_file')
     assert.equal(turn.toolCalls[0]?.arguments.path, 'src/App.tsx')
+    const counted = await completeAgentTurn(
+      [{ role: 'user', content: 'Implement the login screen.' }],
+      [{ type: 'function', function: { name: 'read_file', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string', description: 'Path.' } }, required: ['path'] } } }],
+      async () => jsonResponse({ message: { content: 'Looking.', tool_calls: [{ function: { name: 'read_file', arguments: { path: 'src/App.tsx' } } }] }, prompt_eval_count: 40, eval_count: 3, prompt_cache_hit_tokens: 12 })
+    )
+    assert.deepEqual(counted.usage, { prompt: 40, completion: 3, cached: 12 })
     assert.equal(parseAgentToolCalls({ tool_calls: [{ function: { name: 'read_file', arguments: '{"path":"src/main.ts"}' } }] })[0]?.arguments.path, 'src/main.ts')
   })
 })

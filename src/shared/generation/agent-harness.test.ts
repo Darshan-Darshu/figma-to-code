@@ -49,7 +49,7 @@ function firstScreenFile(ready: ReturnType<typeof setup>): string {
   return ready.graph.tasks.find((task) => task.screenId)?.files[0] ?? 'src/App.tsx'
 }
 
-function harness(complete: AgentIO['completeAgent'], call?: (name: string, input: Record<string, string>) => ToolResult | null, state: AgentState = emptyAgentState()): { io: AgentIO; events: { kind?: string; tone?: string; line?: string; label?: string }[]; calls: number } {
+function harness(complete: AgentIO['completeAgent'], call?: (name: string, input: Record<string, string>) => ToolResult | null, state: AgentState = emptyAgentState(), options: { autoLead?: boolean } = {}): { io: AgentIO; events: { kind?: string; tone?: string; line?: string; label?: string }[]; calls: number } {
   const events: { kind?: string; tone?: string; line?: string; label?: string }[] = []
   let calls = 0
   const io: AgentIO = {
@@ -60,6 +60,11 @@ function harness(complete: AgentIO['completeAgent'], call?: (name: string, input
     pixels: async () => 0,
     completeAgent(messages, tools) {
       calls += 1
+      const names = tools.map((tool) => tool.function.name)
+      if (options.autoLead !== false && names.includes('run_phase') && !names.includes('read_file')) {
+        const next = messages.map((message) => message.content).join('\n').match(/Next screen: (\S+)/)?.[1] ?? 'screen-login'
+        return Promise.resolve({ content: '', toolCalls: [{ id: 'run_phase', name: 'run_phase', arguments: { screenId: next, brief: 'Implement the screen from the approved design.' } }] })
+      }
       return complete(messages, tools)
     },
     call(name, input) {
@@ -397,7 +402,7 @@ describe('runAgentHarness', () => {
     const ready = setup()
     const box = harness(async () => turn([call('read_file', { path: 'src/App.tsx' })]))
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 16)
+    assert.equal(box.calls, 17)
     assert.equal(result.code, 1)
     assert.match(result.message, /no screen-code edit/)
     assert.equal(result.state.blocked?.taskId, 'agent')
@@ -647,7 +652,7 @@ describe('runAgentHarness', () => {
     ]
     const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 4)
+    assert.equal(box.calls, 5)
     assert.equal(result.message, 'stop the script')
     assert.equal(box.events.filter((event) => event.line === TIMEOUT_TEXT).length, 1)
   })
@@ -657,7 +662,7 @@ describe('runAgentHarness', () => {
     const timeout: AgentTurn = { content: '', toolCalls: [], failed: true, timedOut: true, message: 'Ollama took too long to respond.' }
     const box = harness(async () => timeout)
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 2)
+    assert.equal(box.calls, 3)
     assert.equal(result.code, 1)
     assert.equal(result.message, TIMEOUT_TEXT)
     assert.equal(result.state.blocked?.reason, TIMEOUT_TEXT)
@@ -856,7 +861,7 @@ describe('runAgentHarness', () => {
       return null
     })
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true, edits: 1, screenEdits: 1 }, io: box.io })
-    assert.equal(box.calls, 16)
+    assert.equal(box.calls, 17)
     assert.equal(shells, 1)
     assert.equal(result.code, 1)
     assert.match(result.message, /repeated/)
@@ -888,6 +893,121 @@ describe('runAgentHarness', () => {
   })
 })
 
+  it('returns an unknown tool name to the model and keeps the phase going', async () => {
+    const ready = setup()
+    const script = [
+      turn([call('not_a_tool', {}, 'missing')]),
+      turn([call('read_file', { path: 'src/App.tsx' }, 'read')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(result.state.messages.find((message) => message.toolCallId === 'missing')?.content ?? '', /Unknown tool/)
+    assert.equal(result.state.messages.some((message) => message.toolCallId === 'read'), true)
+    assert.equal(result.message, 'stop the script')
+  })
+
+  it('returns a refused shell command as the tool result', async () => {
+    const ready = setup()
+    const script = [
+      turn([call('run_command', { command: 'rm -rf .' }, 'rm')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(result.state.messages.find((message) => message.toolCallId === 'rm')?.content ?? '', /Rejected command/)
+  })
+
+  it('cuts a long tool result and tells the model to read a smaller range', async () => {
+    const ready = setup()
+    const script = [
+      turn([call('read_file', { path: 'src/App.tsx' }, 'read')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name) => {
+      if (name === 'read_file' && !arguments.length) return null
+      return null
+    })
+    box.io.call = async (name) => name === 'read_file' ? { ok: true, text: 'x'.repeat(13_000) } : { ok: true, text: 'ok' }
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const text = result.state.messages.find((message) => message.toolCallId === 'read')?.content ?? ''
+    assert.equal(text.length < 13_000, true)
+    assert.match(text, /smaller start and end/)
+  })
+
+  it('keeps worker file reads out of the lead transcript', async () => {
+    const ready = setup()
+    const script = [
+      turn([call('read_file', { path: 'src/App.tsx' }, 'read')]),
+      { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    ]
+    const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' }, (name) => name === 'read_file' ? { ok: true, text: 'UNIQUE_FILE_BODY' } : null)
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /UNIQUE_FILE_BODY/)
+    assert.equal(result.state.leadMessages.map((message) => message.content).join('\n').includes('UNIQUE_FILE_BODY'), false)
+  })
+
+  it('rejects run_phase for a screen that is not next', async () => {
+    const ready = setup()
+    const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'stop the script' }), undefined, emptyAgentState(), { autoLead: false })
+    box.io.completeAgent = async (messages, tools) => {
+      const names = tools.map((tool) => tool.function.name)
+      if (names.includes('run_phase')) {
+        if (!messages.some((message) => message.role === 'tool')) return turn([call('run_phase', { screenId: 'screen-other', brief: 'skip' }, 'wrong')])
+        return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+      }
+      return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
+    }
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(result.state.leadMessages.map((message) => message.content).join('\n'), /Run screen-login next/)
+    assert.equal(result.message, 'stop the script')
+  })
+
+  it('runs one browser repair after a failed phase and does not start a third', async () => {
+    const ready = setup()
+    const source = firstScreenFile(ready)
+    let repairCalls = 0
+    let codingCalls = 0
+    const box = harness(async (_messages, tools) => {
+      const names = tools.map((tool) => tool.function.name)
+      if (names.includes('browser_open')) {
+        repairCalls += 1
+        if (repairCalls === 1) return turn([call('browser_click', { selector: 'button.login' }, 'bad-click')])
+        if (repairCalls === 2) return turn([call('report_phase', { summary: 'still wrong' }, 'repair-report')])
+        return { content: '', toolCalls: [], failed: true, message: 'third phase' }
+      }
+      codingCalls += 1
+      if (codingCalls === 1) return turn([call('write_file', { path: source, contents: 'export {}\n' }, 'write')])
+      if (codingCalls === 2) return turn([call('measure_screen', { screenId: 'screen-login' }, 'measure')])
+      return turn([call('report_phase', { summary: 'done' }, 'report')])
+    }, (name, input) => {
+      if (name === 'write_file') return { ok: true, text: `Wrote ${input.path}.` }
+      if (name === 'browser' && input.action === 'measure') return { ok: true, text: WIDE }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(repairCalls, 2)
+    assert.match(result.state.messages.find((message) => message.toolCallId === 'bad-click')?.content ?? '', /Rejected button\.login/)
+    assert.match(box.events.map((event) => event.line).join('\n'), /Phase Login repair/)
+    assert.equal(result.state.screenNotes.filter((note) => note.screenId === 'screen-login' && note.attempts === 2).length, 1)
+    assert.equal(result.state.matched, false)
+  })
+
+  it('ends a phase on the 25th model call with a budget note', async () => {
+    const ready = setup()
+    const source = firstScreenFile(ready)
+    let edits = 0
+    const box = harness(async () => {
+      edits += 1
+      return turn([call('edit_file', { path: source, old_string: `before-${edits}`, new_string: `after-${edits}` }, `edit-${edits}`)])
+    }, (name, input) => name === 'edit_file' ? { ok: true, text: `Wrote ${input.path}.` } : null)
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(result.state.leadMessages.map((message) => message.content).join('\n'), /The phase budget was spent/)
+    assert.match(box.events.map((event) => event.line).join('\n'), /Phase Login coding/)
+    assert.match(box.events.map((event) => event.line).join('\n'), /Phase Login repair/)
+    assert.equal(result.state.screenNotes[0]?.attempts, 2)
+  })
+
 describe('agent tool helpers', () => {
   it('preserves Vertex thought signatures when saved agent messages are restored', () => {
     const signature = 'vertex-thought-signature'
@@ -916,16 +1036,7 @@ describe('agent tool helpers', () => {
     assert.equal(stationarityAction([...prints, ...prints]), 'stop')
   })
 
-  it('shortens tool results older than the last six', () => {
-    const messages: AgentMessage[] = Array.from({ length: 8 }, () => ({ role: 'tool', name: 'read_file', content: 'x'.repeat(500) }))
-    const compacted = compactMessages(messages, 100)
-    assert.match(compacted[0]?.content ?? '', /truncated/)
-    assert.match(compacted[1]?.content ?? '', /truncated/)
-    assert.equal(compacted[2]?.content, 'x'.repeat(500))
-    assert.equal(compacted[7]?.content, 'x'.repeat(500))
-  })
-
-  it('shrinks edit and write arguments older than the last six', () => {
+  it('drops old turns and leaves the latest tool-call arguments unchanged', () => {
     const messages: AgentMessage[] = []
     for (let index = 0; index < 8; index += 1) {
       messages.push({
@@ -938,12 +1049,12 @@ describe('agent tool helpers', () => {
       })
     }
     const compacted = compactMessages(messages, 100)
-    assert.equal(compacted[4]?.toolCalls?.[0]?.arguments.note, 'Edited src/4.tsx.')
-    assert.equal(compacted[4]?.toolCalls?.[0]?.arguments.old_string, undefined)
-    assert.equal(compacted[4]?.toolCalls?.[1]?.arguments.note, 'Wrote src/new-4.tsx.')
-    assert.equal(compacted[5]?.toolCalls?.[0]?.arguments.old_string, 'before')
-    assert.match(compacted[5]?.toolCalls?.[1]?.arguments.contents ?? '', /^file/)
-    assert.equal(compacted.some((message) => message.content.includes('Earlier turns were compacted.')), false)
+    const latest = compacted.filter((message) => message.toolCalls?.length).at(-1)
+    assert.equal(latest?.toolCalls?.[0]?.arguments.old_string, 'before')
+    assert.equal(latest?.toolCalls?.[0]?.arguments.path, 'src/7.tsx')
+    assert.match(latest?.toolCalls?.[1]?.arguments.contents ?? '', /^file/)
+    assert.equal(compacted.some((message) => message.toolCalls?.some((toolCall) => toolCall.arguments.path === 'src/0.tsx')), false)
+    assert.match(compacted.map((message) => message.content).join('\n'), /Earlier turns were compacted/)
   })
 
   it('replaces the prefix with a transcript summary above 85% of the window', () => {
@@ -959,7 +1070,7 @@ describe('agent tool helpers', () => {
     assert.equal(compacted[0]?.role, 'system')
   })
 
-  it('keeps the latest build error whole', () => {
+  it('keeps the latest build error in the compaction note', () => {
     const error = `src/App.tsx(94,1): error TS1005: ';' expected.\n${'x'.repeat(800)}`
     const messages: AgentMessage[] = [
       ...Array.from({ length: 8 }, () => ({ role: 'tool' as const, name: 'read_file', content: 'y'.repeat(500) })),
@@ -967,8 +1078,11 @@ describe('agent tool helpers', () => {
       ...Array.from({ length: 6 }, () => ({ role: 'tool' as const, name: 'read_file', content: 'z'.repeat(500) }))
     ]
     const compacted = compactMessages(messages, 100)
-    assert.equal(compacted.find((message) => message.content.includes('error TS'))?.content, error)
-    assert.match(compacted[0]?.content ?? '', /truncated/)
+    const note = compacted.map((message) => message.content).join('\n')
+    assert.match(note, /error TS1005/)
+    assert.match(note, /Earlier turns were compacted/)
+    const kept = compacted.filter((message) => message.role === 'tool').at(-1)
+    assert.equal(kept?.content, 'z'.repeat(500))
   })
 })
 

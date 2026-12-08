@@ -9,7 +9,11 @@ export const COMPACT_RATIO = 0.7
 export const SUMMARY_RATIO = 0.85
 export const KEEP_RECENT_TOOLS = 6
 export const CLOSURE_ITERATIONS = 2
-export const READ_LIMIT = 16_000
+export const PHASE_STEP_LIMIT = 25
+export const PHASE_TOKEN_BUDGET = 80_000
+export const COMPACT_INPUT_TOKENS = 20_000
+export const RESULT_CHAR_LIMIT = 12_000
+export const READ_LIMIT = RESULT_CHAR_LIMIT
 export const GREP_LIMIT = 30
 export const CHARS_PER_TOKEN = 4
 
@@ -39,6 +43,7 @@ export interface AgentTurn {
   failed?: boolean
   timedOut?: boolean
   message?: string
+  usage?: { prompt: number; completion: number; cached?: number }
 }
 
 export interface ToolDefinition {
@@ -108,8 +113,40 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   }, ['command']),
   tool('attempt_completion', 'Finish after measure_screen passes. This runs the full build and measures every screen.', {
     summary: stringParam('What was implemented.')
+  }, ['summary']),
+  tool('report_phase', 'End this screen phase. The harness measures the screen and keeps the verdict.', {
+    summary: stringParam('What this phase changed.')
   }, ['summary'])
 ]
+
+export const BROWSER_TOOLS: ToolDefinition[] = [
+  tool('browser_open', 'Open this screen on the local app.', {
+    screenId: stringParam('Screen id from the phase brief.')
+  }, ['screenId']),
+  tool('browser_text', 'Read the visible text of the open screen.', {
+    screenId: stringParam('Screen id from the phase brief.')
+  }, ['screenId']),
+  tool('browser_click', 'Click one [data-action="…"] control on the open screen.', {
+    selector: stringParam('A selector of the form [data-action="id"].')
+  }, ['selector']),
+  tool('browser_fill', 'Fill one [data-field="…"] control on the open screen.', {
+    selector: stringParam('A selector of the form [data-field="id"].'),
+    value: stringParam('Value to enter.')
+  }, ['selector', 'value'])
+]
+
+const REPAIR_NAMES = new Set(['read_file', 'edit_file', 'read_region', 'measure_screen', 'report_phase', 'attempt_completion', 'browser_open', 'browser_text', 'browser_click', 'browser_fill'])
+
+export function repairTools(): ToolDefinition[] {
+  return [...AGENT_TOOLS, ...BROWSER_TOOLS].filter((item) => REPAIR_NAMES.has(item.function.name))
+}
+
+export function leadTools(): ToolDefinition[] {
+  return [tool('run_phase', 'Hand one screen to a fresh agent with an empty context. Pass the screen id and a self-contained brief.', {
+    screenId: stringParam('Screen id from the next-screen line.'),
+    brief: stringParam('What the screen agent needs to implement or repair.')
+  }, ['screenId', 'brief'])]
+}
 
 export function agentTools(closure: boolean, implementationRequired = false): ToolDefinition[] {
   if (closure) return AGENT_TOOLS.filter((item) => item.function.name === 'attempt_completion')
@@ -176,96 +213,53 @@ export function truncateToolResult(name: string, text: string): string {
   if (name === 'grep_repo') {
     const lines = text.split('\n').filter((line) => line.length > 0)
     if (lines.length <= GREP_LIMIT) return text
-    return `${lines.slice(0, GREP_LIMIT).join('\n')}\n${GREP_LIMIT} matches shown.`
+    return `${lines.slice(0, GREP_LIMIT).join('\n')}\n${GREP_LIMIT} matches shown. Call grep_repo with a glob or read the file you need.`
   }
-  if (text.length <= READ_LIMIT) return text
-  return `${text.slice(0, READ_LIMIT)}\n…truncated`
+  if (text.length <= RESULT_CHAR_LIMIT) return text
+  return `${text.slice(0, RESULT_CHAR_LIMIT)}\nResult truncated. Call read_file with a smaller start and end.`
 }
 
-export function compactMessages(messages: AgentMessage[], budget = contextBudget()): AgentMessage[] {
-  const shrunk = shrinkHistory(messages, budget)
-  if (estimate(shrunk) <= summaryBudget()) return shrunk
-  return summarizePrefix(shrunk)
+export function compactBudget(): number {
+  return COMPACT_INPUT_TOKENS * CHARS_PER_TOKEN
 }
 
-function shrinkHistory(messages: AgentMessage[], budget: number): AgentMessage[] {
-  if (estimate(messages) <= budget) return messages
-  const toolIndexes = messages.flatMap((message, index) => message.role === 'tool' ? [index] : [])
-  const keepTools = new Set(toolIndexes.slice(-KEEP_RECENT_TOOLS))
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (message?.role === 'tool' && message.content.includes('error TS')) {
-      keepTools.add(index)
-      break
-    }
+export function compactMessages(messages: AgentMessage[], budget = compactBudget()): AgentMessage[] {
+  let current = messages
+  for (let pass = 0; pass < 8; pass += 1) {
+    if (estimate(current) <= budget) return current
+    const next = dropOldestTurns(current)
+    if (next === current) return current
+    current = next
   }
-  const freshEdits = freshEditKeys(messages)
-  const keepEdits = new Set(freshEdits.slice(-KEEP_RECENT_TOOLS))
-  return messages.map((message, index) => {
-    let next = message
-    if (message.role === 'tool' && !keepTools.has(index) && message.content.length > 400 && !message.content.endsWith('\n…truncated')) {
-      next = { ...message, content: `${message.content.slice(0, 400)}\n…truncated` }
-    }
-    if (next.toolCalls?.some((call) => isFreshEdit(call))) {
-      next = {
-        ...next,
-        toolCalls: next.toolCalls.map((call, callIndex) => keepEdits.has(`${index}:${callIndex}`) ? call : shrinkCall(call))
-      }
-    }
-    return next
-  })
+  return current
 }
 
-function freshEditKeys(messages: AgentMessage[]): string[] {
-  const keys: string[] = []
-  messages.forEach((message, index) => {
-    message.toolCalls?.forEach((call, callIndex) => {
-      if (isFreshEdit(call)) keys.push(`${index}:${callIndex}`)
-    })
-  })
-  return keys
-}
-
-function isFreshEdit(call: AgentToolCall): boolean {
-  if (call.name === 'edit_file') return typeof call.arguments.old_string === 'string' || typeof call.arguments.new_string === 'string'
-  if (call.name === 'write_file') return typeof call.arguments.contents === 'string'
-  return false
-}
-
-function shrinkCall(call: AgentToolCall): AgentToolCall {
-  if (call.name === 'edit_file' && isFreshEdit(call)) {
-    const path = call.arguments.path ?? ''
-    return { ...call, arguments: { path, note: `Edited ${path || 'a file'}.` } }
-  }
-  if (call.name === 'write_file' && isFreshEdit(call)) {
-    const path = call.arguments.path ?? ''
-    return { ...call, arguments: { path, note: `Wrote ${path || 'a file'}.` } }
-  }
-  return call
-}
-
-function summarizePrefix(messages: AgentMessage[]): AgentMessage[] {
-  const start = tailStart(messages)
+function dropOldestTurns(messages: AgentMessage[]): AgentMessage[] {
+  const pinned = messages.filter((message) => message.role === 'system' || (message.role === 'user' && message.name === 'design_context'))
+  const pinnedSet = new Set(pinned)
+  const rest = messages.filter((message) => !pinnedSet.has(message))
+  const starts = turnStarts(rest)
+  if (starts.length <= 1) return messages
+  const keep = Math.min(KEEP_RECENT_TOOLS, starts.length - 1)
+  const start = starts[starts.length - keep] ?? 0
   if (start <= 0) return messages
-  const head = messages.slice(0, start)
-  const pinned = head.filter((message) => message.role === 'system' || (message.role === 'user' && message.name === 'design_context'))
-  const dropped = head.filter((message) => !pinned.includes(message))
+  const dropped = rest.slice(0, start)
   if (dropped.length === 0) return messages
-  return [...pinned, { role: 'user', content: summaryText(dropped, messages) }, ...messages.slice(start)]
+  return [...pinned, { role: 'user', content: summaryText(dropped, messages) }, ...rest.slice(start)]
 }
 
-function tailStart(messages: AgentMessage[]): number {
+function turnStarts(messages: AgentMessage[]): number[] {
   const starts: number[] = []
-  const toolIndexes = messages.flatMap((message, index) => message.role === 'tool' ? [index] : [])
-  if (toolIndexes.length > KEEP_RECENT_TOOLS) {
-    let start = toolIndexes[toolIndexes.length - KEEP_RECENT_TOOLS] ?? 0
-    if (start > 0 && messages[start - 1]?.role === 'assistant') start -= 1
-    starts.push(start)
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]
+    if (!message) continue
+    if (message.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0) {
+      starts.push(index)
+      continue
+    }
+    if (message.role === 'tool' && messages[index - 1]?.role !== 'assistant') starts.push(index)
   }
-  const editIndexes = messages.flatMap((message, index) => message.toolCalls?.some((call) => call.name === 'edit_file' || call.name === 'write_file') ? [index] : [])
-  if (editIndexes.length > KEEP_RECENT_TOOLS) starts.push(editIndexes[editIndexes.length - KEEP_RECENT_TOOLS] ?? 0)
-  if (starts.length === 0) return 0
-  return Math.min(...starts)
+  return starts
 }
 
 function summaryText(dropped: AgentMessage[], all: AgentMessage[]): string {
@@ -273,6 +267,12 @@ function summaryText(dropped: AgentMessage[], all: AgentMessage[]): string {
   for (const message of dropped) {
     for (const call of message.toolCalls ?? []) {
       if ((call.name === 'edit_file' || call.name === 'write_file') && call.arguments.path) files.push(call.arguments.path)
+    }
+    if (message.role === 'user') {
+      for (const line of message.content.split('\n')) {
+        const trimmed = line.trim()
+        if (trimmed && /[\w./-]+\.[a-z]+$/.test(trimmed)) files.push(trimmed)
+      }
     }
   }
   const error = latestError(all)
@@ -286,10 +286,10 @@ function summaryText(dropped: AgentMessage[], all: AgentMessage[]): string {
 function latestError(messages: AgentMessage[]): string {
   let found = ''
   for (const message of messages) {
-    if (message.role !== 'tool') continue
-    if (/error TS|error during build|lightningcss|expected .+actual|could not be measured|The project check failed|';' expected|Declaration or statement expected/i.test(message.content)) {
-      found = message.content
-    }
+    if (message.role !== 'tool' && message.role !== 'user') continue
+    if (!/error TS|error during build|lightningcss|expected .+actual|could not be measured|The project check failed|';' expected|Declaration or statement expected/i.test(message.content)) continue
+    const marked = message.content.split('Latest error:\n')
+    found = marked.length > 1 ? marked[marked.length - 1] ?? message.content : message.content
   }
   if (found.length <= 1500) return found
   const index = found.search(/error TS/i)

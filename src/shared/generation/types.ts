@@ -457,9 +457,16 @@ export interface FailedStage {
   attempts: number
 }
 
+export interface PlanningEvidenceNote {
+  screenId: string
+  note: string
+  findings: string
+}
+
 export interface PlanningSession {
   sourceFingerprint?: string
   proposedGaps?: ProjectGap[]
+  planningEvidence?: PlanningEvidenceNote[]
   schemaVersion: 1
   id: string
   fileKey: string
@@ -480,7 +487,7 @@ export interface PlanningSession {
   reviewNotes: string[]
   codebaseSummary: string | null
   enrichment: PlanEnrichment | null
-  usage: { prompt: number; completion: number }
+  usage: { prompt: number; completion: number; cached?: number }
 }
 
 export interface SourcedStatement {
