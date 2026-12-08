@@ -32,7 +32,7 @@ try {
   page.on('pageerror', (error) => errors.push(error.message))
   await page.addInitScript(() => {
     const state = window.fixture = {
-      calls: [], imports: [], imported: [], pending: [], savedEdits: [], imageStarts: [], cancelledImports: 0,
+      calls: [], imports: [], imported: [], pending: [], images: [], savedEdits: [], imageStarts: [], resumeCalls: [], cancelledImports: 0,
       session: 0, holdListing: false, holdImport: false, failure: null, empty: false,
       pages: [
         { id: 'A', name: 'Checkout' }, { id: 'B', name: 'Checkout' },
@@ -52,7 +52,7 @@ try {
       metadataVersion: 1, warnings: [], styles: [],
       pages: state.pages.filter((item) => state.imported.includes(item.id)).map((item) => ({ ...item, childIds: [`${item.id}-frame`] })),
       nodes: Object.fromEntries(state.imported.flatMap((id) => [
-        [`${id}-frame`, node(`${id}-frame`, id, 'FRAME', state.pending.includes(id) ? [] : [`${id}-text`])],
+        [`${id}-frame`, { ...node(`${id}-frame`, id, 'FRAME', state.pending.includes(id) ? [] : [`${id}-text`]), imageUrl: state.images.includes(id) ? '/fixture-image.svg' : null }],
         ...state.pending.includes(id) ? [] : [[`${id}-text`, node(`${id}-text`, `${id}-frame`, 'TEXT')]]
       ]))
     })
@@ -98,14 +98,25 @@ try {
       generationState: async () => ({ emptyBuild: true, verified: [] }),
       startImportImages: async (jobId) => {
         state.imageStarts.push({ jobId, editorVisible: !document.querySelector('.workspace').hidden, page: document.getElementById('page-select').value })
+        if (jobId === 'reopened-job') progress({ jobId, fileKey: 'FileKey', version: '42', phase: 'failed', requiresToken: true,
+          pageId: 'B', completedPages: 0, totalPages: 1, updates: [], message: 'A Figma token is required. Enter it here to continue loading.' })
         return true
+      },
+      resumeImportWithToken: async (jobId, token) => {
+        state.resumeCalls.push({ jobId, token })
+        if (token !== 'resume-fixture') return { ok: false, message: 'Figma rejected this token.' }
+        progress({ jobId, fileKey: 'FileKey', version: '42', phase: 'rendering', pageId: 'B', completedPages: 0, totalPages: 1, updates: [], message: 'Resuming content loading...' })
+        return { ok: true }
       },
       pauseImportImages: async () => {}, prioritizeImportPage: async () => {},
       renderNodes: async () => ({ ok: true, updates: [] })
     }
-    state.image = (jobId, pageId) => progress({ jobId, fileKey: 'FileKey', version: '42', phase: 'rendering', pageId,
-      completedPages: 0, totalPages: state.imported.length, message: 'Loading node details...',
-      updates: [{ nodeId: `${pageId}-frame`, imageUrl: '/fixture-image.svg' }] })
+    state.image = (jobId, pageId) => {
+      if (!state.images.includes(pageId)) state.images.push(pageId)
+      progress({ jobId, fileKey: 'FileKey', version: '42', phase: 'rendering', pageId,
+        completedPages: 0, totalPages: state.imported.length, message: 'Loading node details...',
+        updates: [{ nodeId: `${pageId}-frame`, imageUrl: '/fixture-image.svg' }] })
+    }
     state.complete = (jobId) => {
       for (const id of [...state.pending]) {
         state.pending = state.pending.filter((item) => item !== id)
@@ -170,9 +181,30 @@ try {
   await expect.poll(() => page.locator('#world img').evaluate((image) => image.complete && image.naturalWidth > 0)).toBe(true)
   await page.screenshot({ path: `${output}/inventory-early-image.png` })
   await page.locator('#layers [data-node-id="B-frame"]').click()
-  await page.evaluate(() => window.fixture.complete('job-1'))
+  await page.locator('#close-project').click()
+  await expect(page.locator('#home')).toBeVisible()
+  await page.locator('.recent-card').click()
+  await expect(page.locator('#resume-credentials')).toBeVisible()
+  await expect(page.locator('#image-status')).toContainText('Figma token is required')
+  assert.deepEqual(await page.evaluate(() => window.fixture.imageStarts[1]), { jobId: 'reopened-job', editorVisible: true, page: 'B' })
+  await expect(page.locator('#world img')).toHaveCount(1)
+  await page.screenshot({ path: `${output}/resume-token-desktop.png` })
+  await page.setViewportSize({ width: 390, height: 780 })
+  assert.equal(await page.locator('#resume-credentials').evaluate((element) => element.scrollWidth <= element.clientWidth), true)
+  await page.screenshot({ path: `${output}/resume-token-mobile.png` })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.locator('#resume-token').fill('bad-fixture')
+  await page.locator('#continue-loading').click()
+  await expect(page.locator('#image-status')).toHaveText('Figma rejected this token.')
+  await expect(page.locator('#resume-credentials')).toBeVisible()
+  await page.locator('#resume-token').fill('resume-fixture')
+  await page.locator('#continue-loading').click()
+  await expect(page.locator('#resume-credentials')).toBeHidden()
+  assert.deepEqual(await page.evaluate(() => window.fixture.resumeCalls), [
+    { jobId: 'reopened-job', token: 'bad-fixture' }, { jobId: 'reopened-job', token: 'resume-fixture' }
+  ])
+  await page.evaluate(() => window.fixture.complete('reopened-job'))
   await expect(page.locator('#import-activity')).toBeHidden()
-  await expect(page.locator('#layers [data-node-id="B-frame"]')).toHaveClass(/is-selected/)
   await page.locator('#layers [data-node-id="B-frame"] .chevron').click()
   await expect(page.locator('#layers [data-node-id="B-text"]')).toBeVisible()
   await expect(page.locator('#world img')).toHaveCount(1)
@@ -193,6 +225,7 @@ try {
   await expect(page.locator('#import-activity')).toBeHidden()
   await page.screenshot({ path: `${output}/imported-desktop.png` })
 
+  const cancelledBeforeListing = await page.evaluate(() => window.fixture.cancelledImports)
   await page.locator('#import-more-pages').click()
   await credentials()
   await page.evaluate(() => { window.fixture.holdListing = true })
@@ -200,7 +233,7 @@ try {
   await expect(page.locator('#import-status')).toHaveText('Loading page list...')
   await page.locator('#cancel-import').click()
   await expect(modal).toBeHidden()
-  assert.equal(await page.evaluate(() => window.fixture.cancelledImports), 0)
+  assert.equal(await page.evaluate(() => window.fixture.cancelledImports), cancelledBeforeListing)
   await page.evaluate(() => { window.fixture.holdListing = false; window.fixture.releaseListing() })
   await expect(modal).toBeHidden()
   await expect(page.locator('#page-select option')).toHaveCount(2)
@@ -265,7 +298,7 @@ try {
   await expect(page.locator('#page-select')).toHaveValue('B')
   assert.deepEqual(await page.evaluate(() => window.fixture.imports.at(-1).selectedPageIds), ['B'])
   assert.deepEqual(errors, [])
-  console.log(`Import UI smoke passed: shallow inventory, early image before details, live layer updates, preserved selection/edits, selected-only/additive, stale discovery, cancellation, retry, reopening, all-cached reimport, desktop/mobile. Screenshots: ${output}`)
+  console.log(`Import UI smoke passed: shallow inventory, early image, reopen in place, token validation and resume, selected-only/additive, stale discovery, cancellation, retry, all-cached reimport, desktop/mobile. Screenshots: ${output}`)
 } finally {
   await browser?.close()
   await new Promise((done) => server.close(done))

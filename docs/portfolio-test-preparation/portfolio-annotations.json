@@ -1,0 +1,1430 @@
+{
+  "formatVersion": 1,
+  "kind": "figma-to-code.annotations",
+  "project": {
+    "annotations": [
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Whole portfolio page; preserve the supplied design and section order."
+        },
+        "expanded": false,
+        "id": "portfolio-216-14-content",
+        "nodeId": "216:14",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Header and profile content."
+        },
+        "expanded": false,
+        "id": "portfolio-216-154-content",
+        "nodeId": "216:154",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Three case studies: Fintech, EdTech and Pharma."
+        },
+        "expanded": false,
+        "id": "portfolio-216-110-content",
+        "nodeId": "216:110",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Four client testimonials."
+        },
+        "expanded": false,
+        "id": "portfolio-216-68-content",
+        "nodeId": "216:68",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Two recent-work items."
+        },
+        "expanded": false,
+        "id": "portfolio-216-37-content",
+        "nodeId": "216:37",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Contact form with email, optional mobile and message."
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-content",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Section navigation, not separate routes."
+        },
+        "expanded": false,
+        "id": "portfolio-216-243-content",
+        "nodeId": "216:243",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Content",
+        "customFields": [],
+        "data": {
+          "description": "Social links; real destinations must be supplied before release."
+        },
+        "expanded": false,
+        "id": "portfolio-216-256-content",
+        "nodeId": "216:256",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "API",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY: getPortfolio. Use the catalog schema and synthetic examples; no live service is configured.",
+          "operationId": "getPortfolio"
+        },
+        "expanded": false,
+        "id": "portfolio-216-154-api",
+        "nodeId": "216:154",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Swagger",
+        "customFields": [],
+        "data": {
+          "mockData": "{\"name\":\"Test Portfolio\",\"intro\":\"Synthetic portfolio content\",\"avatarUrl\":\"https://example.invalid/avatar.png\"}",
+          "operationId": "getPortfolio",
+          "queryId": "getPortfolio"
+        },
+        "expanded": false,
+        "id": "portfolio-216-154-swagger",
+        "nodeId": "216:154",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "API",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY: listCaseStudies. Use the catalog schema and synthetic examples; no live service is configured.",
+          "operationId": "listCaseStudies"
+        },
+        "expanded": false,
+        "id": "portfolio-216-110-api",
+        "nodeId": "216:110",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Swagger",
+        "customFields": [],
+        "data": {
+          "mockData": "{\"items\":[{\"id\":\"case-1\",\"title\":\"Test Fintech project\",\"category\":\"Fintech\",\"summary\":\"Synthetic case study\",\"imageUrl\":\"https://example.invalid/case-1.png\",\"href\":\"https://example.invalid/case-1\"},{\"id\":\"case-2\",\"title\":\"Test EdTech project\",\"category\":\"EdTech\",\"summary\":\"Synthetic case study\",\"imageUrl\":\"https://example.invalid/case-2.png\",\"href\":\"https://example.invalid/case-2\"},{\"id\":\"case-3\",\"title\":\"Test Pharma project\",\"category\":\"Pharma\",\"summary\":\"Synthetic case study\",\"imageUrl\":\"https://example.invalid/case-3.png\",\"href\":\"https://example.invalid/case-3\"}]}",
+          "operationId": "listCaseStudies",
+          "queryId": "listCaseStudies"
+        },
+        "expanded": false,
+        "id": "portfolio-216-110-swagger",
+        "nodeId": "216:110",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "API",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY: listTestimonials. Use the catalog schema and synthetic examples; no live service is configured.",
+          "operationId": "listTestimonials"
+        },
+        "expanded": false,
+        "id": "portfolio-216-68-api",
+        "nodeId": "216:68",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Swagger",
+        "customFields": [],
+        "data": {
+          "mockData": "{\"items\":[{\"id\":\"client-1\",\"clientName\":\"Test Client 1\",\"quote\":\"Synthetic testimonial\",\"avatarUrl\":\"https://example.invalid/client-1.png\"},{\"id\":\"client-2\",\"clientName\":\"Test Client 2\",\"quote\":\"Synthetic testimonial\",\"avatarUrl\":\"https://example.invalid/client-2.png\"},{\"id\":\"client-3\",\"clientName\":\"Test Client 3\",\"quote\":\"Synthetic testimonial\",\"avatarUrl\":\"https://example.invalid/client-3.png\"},{\"id\":\"client-4\",\"clientName\":\"Test Client 4\",\"quote\":\"Synthetic testimonial\",\"avatarUrl\":\"https://example.invalid/client-4.png\"}]}",
+          "operationId": "listTestimonials",
+          "queryId": "listTestimonials"
+        },
+        "expanded": false,
+        "id": "portfolio-216-68-swagger",
+        "nodeId": "216:68",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "API",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY: listRecentWork. Use the catalog schema and synthetic examples; no live service is configured.",
+          "operationId": "listRecentWork"
+        },
+        "expanded": false,
+        "id": "portfolio-216-37-api",
+        "nodeId": "216:37",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Swagger",
+        "customFields": [],
+        "data": {
+          "mockData": "{\"items\":[{\"id\":\"work-1\",\"title\":\"Test Work 1\",\"summary\":\"Synthetic recent work\",\"imageUrl\":\"https://example.invalid/work-1.png\",\"href\":\"https://example.invalid/work-1\"},{\"id\":\"work-2\",\"title\":\"Test Work 2\",\"summary\":\"Synthetic recent work\",\"imageUrl\":\"https://example.invalid/work-2.png\",\"href\":\"https://example.invalid/work-2\"}]}",
+          "operationId": "listRecentWork",
+          "queryId": "listRecentWork"
+        },
+        "expanded": false,
+        "id": "portfolio-216-37-swagger",
+        "nodeId": "216:37",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "API",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY: submitContact. Use the catalog schema and synthetic examples; no live service is configured.",
+          "operationId": "submitContact"
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-api",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Swagger",
+        "customFields": [],
+        "data": {
+          "actionId": "submit-contact",
+          "mockData": "{\"id\":\"TEST-CONTACT-001\",\"status\":\"received\"}",
+          "operationId": "submitContact"
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-swagger",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Email",
+          "role": "textbox"
+        },
+        "expanded": false,
+        "id": "portfolio-216-33-accessibility",
+        "nodeId": "216:33",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Notes",
+        "customFields": [],
+        "data": {
+          "content": "TEST ONLY form field: email. Required email address."
+        },
+        "expanded": false,
+        "id": "portfolio-216-33-notes",
+        "nodeId": "216:33",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Mobile",
+          "role": "textbox"
+        },
+        "expanded": false,
+        "id": "portfolio-216-25-accessibility",
+        "nodeId": "216:25",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Notes",
+        "customFields": [],
+        "data": {
+          "content": "TEST ONLY form field: mobile. Optional telephone input, not a password."
+        },
+        "expanded": false,
+        "id": "portfolio-216-25-notes",
+        "nodeId": "216:25",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Message",
+          "role": "textbox"
+        },
+        "expanded": false,
+        "id": "portfolio-216-29-accessibility",
+        "nodeId": "216:29",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Notes",
+        "customFields": [],
+        "data": {
+          "content": "TEST ONLY form field: message. Required multiline text, 10-2000 characters, not a password."
+        },
+        "expanded": false,
+        "id": "portfolio-216-29-notes",
+        "nodeId": "216:29",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Interaction",
+        "customFields": [],
+        "data": {
+          "actionId": "submit-contact",
+          "clarifyingNote": "Submit validated contact data once. Remain on the page; pending, success and error are proposed inline states.",
+          "navigationType": "none",
+          "trigger": "click"
+        },
+        "expanded": false,
+        "id": "portfolio-216-18-interaction",
+        "nodeId": "216:18",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Submit contact enquiry",
+          "role": "button"
+        },
+        "expanded": false,
+        "id": "portfolio-216-18-accessibility",
+        "nodeId": "216:18",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Form",
+        "customFields": [],
+        "data": {
+          "fieldBindingIds": [
+            "portfolio-binding-216-33",
+            "portfolio-binding-216-25",
+            "portfolio-binding-216-29"
+          ],
+          "formId": "contact-form",
+          "submitActionId": "submit-contact",
+          "validationMode": "onSubmit"
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-form",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "State",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY inline contact state: idle. Editable fields; no request pending.",
+          "operationId": "submitContact",
+          "stateType": "idle"
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-state-idle",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "State",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY inline contact state: loading. Disable submit and announce pending request; restore controls on completion.",
+          "operationId": "submitContact",
+          "stateType": "loading"
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-state-loading",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "State",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY inline contact state: success. Announce that the enquiry was received.",
+          "operationId": "submitContact",
+          "stateType": "success"
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-state-success",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "State",
+        "customFields": [],
+        "data": {
+          "description": "TEST ONLY inline contact state: error. Retain entered values, announce failure and allow retry; show field errors for 422.",
+          "operationId": "submitContact",
+          "stateType": "error"
+        },
+        "expanded": false,
+        "id": "portfolio-216-16-state-error",
+        "nodeId": "216:16",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Interaction",
+        "customFields": [],
+        "data": {
+          "actionId": "section-216-244",
+          "clarifyingNote": "TEST ONLY section navigation: scroll to #home and update active-section state.",
+          "navigationType": "none",
+          "trigger": "click"
+        },
+        "expanded": false,
+        "id": "portfolio-216-244-interaction",
+        "nodeId": "216:244",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Go to home",
+          "role": "button"
+        },
+        "expanded": false,
+        "id": "portfolio-216-244-accessibility",
+        "nodeId": "216:244",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Interaction",
+        "customFields": [],
+        "data": {
+          "actionId": "section-216-246",
+          "clarifyingNote": "TEST ONLY section navigation: scroll to #case-studies and update active-section state.",
+          "navigationType": "none",
+          "trigger": "click"
+        },
+        "expanded": false,
+        "id": "portfolio-216-246-interaction",
+        "nodeId": "216:246",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Go to case studies",
+          "role": "button"
+        },
+        "expanded": false,
+        "id": "portfolio-216-246-accessibility",
+        "nodeId": "216:246",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Interaction",
+        "customFields": [],
+        "data": {
+          "actionId": "section-216-248",
+          "clarifyingNote": "TEST ONLY section navigation: scroll to #testimonials and update active-section state.",
+          "navigationType": "none",
+          "trigger": "click"
+        },
+        "expanded": false,
+        "id": "portfolio-216-248-interaction",
+        "nodeId": "216:248",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Go to testimonials",
+          "role": "button"
+        },
+        "expanded": false,
+        "id": "portfolio-216-248-accessibility",
+        "nodeId": "216:248",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Interaction",
+        "customFields": [],
+        "data": {
+          "actionId": "section-216-250",
+          "clarifyingNote": "TEST ONLY section navigation: scroll to #recent-work and update active-section state.",
+          "navigationType": "none",
+          "trigger": "click"
+        },
+        "expanded": false,
+        "id": "portfolio-216-250-interaction",
+        "nodeId": "216:250",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Go to recent work",
+          "role": "button"
+        },
+        "expanded": false,
+        "id": "portfolio-216-250-accessibility",
+        "nodeId": "216:250",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Interaction",
+        "customFields": [],
+        "data": {
+          "actionId": "section-216-252",
+          "clarifyingNote": "TEST ONLY section navigation: scroll to #contact and update active-section state.",
+          "navigationType": "none",
+          "trigger": "click"
+        },
+        "expanded": false,
+        "id": "portfolio-216-252-interaction",
+        "nodeId": "216:252",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Go to contact",
+          "role": "button"
+        },
+        "expanded": false,
+        "id": "portfolio-216-252-accessibility",
+        "nodeId": "216:252",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Interaction",
+        "customFields": [],
+        "data": {
+          "actionId": "section-216-163",
+          "clarifyingNote": "TEST ONLY section navigation: scroll to #contact and update active-section state.",
+          "navigationType": "none",
+          "trigger": "click"
+        },
+        "expanded": false,
+        "id": "portfolio-216-163-interaction",
+        "nodeId": "216:163",
+        "screenId": "portfolio",
+        "source": "manual"
+      },
+      {
+        "category": "Accessibility",
+        "customFields": [],
+        "data": {
+          "accessibleName": "Go to contact",
+          "role": "button"
+        },
+        "expanded": false,
+        "id": "portfolio-216-163-accessibility",
+        "nodeId": "216:163",
+        "screenId": "portfolio",
+        "source": "manual"
+      }
+    ],
+    "authProfiles": [],
+    "bindings": [
+      {
+        "id": "portfolio-binding-216-33",
+        "nodeId": "216:33",
+        "path": "form.email",
+        "role": "input",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": [
+          "contact-email-validation"
+        ]
+      },
+      {
+        "id": "portfolio-binding-216-25",
+        "nodeId": "216:25",
+        "path": "form.mobile",
+        "role": "input",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "id": "portfolio-binding-216-29",
+        "nodeId": "216:29",
+        "path": "form.message",
+        "role": "input",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": [
+          "contact-message-validation"
+        ]
+      },
+      {
+        "id": "portfolio-binding-216-16",
+        "nodeId": "216:16",
+        "role": "form",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "actionId": "submit-contact",
+        "event": "click",
+        "id": "portfolio-binding-216-18",
+        "nodeId": "216:18",
+        "role": "button",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "actionId": "section-216-244",
+        "event": "click",
+        "id": "portfolio-binding-216-244",
+        "nodeId": "216:244",
+        "note": "Scroll to #home; do not navigate away.",
+        "role": "button",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "actionId": "section-216-246",
+        "event": "click",
+        "id": "portfolio-binding-216-246",
+        "nodeId": "216:246",
+        "note": "Scroll to #case-studies; do not navigate away.",
+        "role": "button",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "actionId": "section-216-248",
+        "event": "click",
+        "id": "portfolio-binding-216-248",
+        "nodeId": "216:248",
+        "note": "Scroll to #testimonials; do not navigate away.",
+        "role": "button",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "actionId": "section-216-250",
+        "event": "click",
+        "id": "portfolio-binding-216-250",
+        "nodeId": "216:250",
+        "note": "Scroll to #recent-work; do not navigate away.",
+        "role": "button",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "actionId": "section-216-252",
+        "event": "click",
+        "id": "portfolio-binding-216-252",
+        "nodeId": "216:252",
+        "note": "Scroll to #contact; do not navigate away.",
+        "role": "button",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      },
+      {
+        "actionId": "section-216-163",
+        "event": "click",
+        "id": "portfolio-binding-216-163",
+        "nodeId": "216:163",
+        "note": "Scroll to #contact; do not navigate away.",
+        "role": "button",
+        "ruleOverrides": [],
+        "screenId": "portfolio",
+        "selectedRuleIds": []
+      }
+    ],
+    "components": [],
+    "documents": [
+      {
+        "id": "portfolio-test-contract",
+        "name": "TEST ONLY portfolio behavior contract",
+        "text": "Synthetic test fixture, not a production API export. API base URL: https://portfolio.example.invalid (reserved non-routable placeholder). Do not send live requests; intercept or mock all five operations. Preserve Figma visuals and local assets, not placeholder example.invalid image URLs. Contact validation and section-scroll behavior are proposed test requirements. Detail-page and social-link destinations remain unspecified. Inline response states are proposed behavior, not additional Figma frames. On GET failure show retry; empty lists show an inline empty state. Set contactStatus to loading for a pending POST and reset it on completion."
+      }
+    ],
+    "fileKey": "PvryE8ovMPqhc9MIoeL6Ro",
+    "migrationWarnings": [],
+    "operations": [
+      {
+        "availability": "active",
+        "errorResponses": [
+          {
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "500"
+          }
+        ],
+        "examples": [
+          {
+            "name": "TEST ONLY synthetic success",
+            "responseBody": {
+              "avatarUrl": "https://example.invalid/avatar.png",
+              "intro": "Synthetic portfolio content",
+              "name": "Test Portfolio"
+            },
+            "status": 200
+          }
+        ],
+        "id": "getPortfolio",
+        "method": "GET",
+        "name": "getPortfolio",
+        "operationId": "getPortfolio",
+        "parameters": [],
+        "path": "/api/portfolio",
+        "source": "manual",
+        "successResponses": [
+          {
+            "schema": {
+              "properties": {
+                "avatarUrl": {
+                  "type": "string"
+                },
+                "intro": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "200"
+          }
+        ],
+        "summary": "TEST ONLY: proposed mock contract, not an existing backend.",
+        "tags": [
+          "portfolio",
+          "test-only"
+        ]
+      },
+      {
+        "availability": "active",
+        "errorResponses": [
+          {
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "500"
+          }
+        ],
+        "examples": [
+          {
+            "name": "TEST ONLY synthetic success",
+            "responseBody": {
+              "items": [
+                {
+                  "category": "Fintech",
+                  "href": "https://example.invalid/case-1",
+                  "id": "case-1",
+                  "imageUrl": "https://example.invalid/case-1.png",
+                  "summary": "Synthetic case study",
+                  "title": "Test Fintech project"
+                },
+                {
+                  "category": "EdTech",
+                  "href": "https://example.invalid/case-2",
+                  "id": "case-2",
+                  "imageUrl": "https://example.invalid/case-2.png",
+                  "summary": "Synthetic case study",
+                  "title": "Test EdTech project"
+                },
+                {
+                  "category": "Pharma",
+                  "href": "https://example.invalid/case-3",
+                  "id": "case-3",
+                  "imageUrl": "https://example.invalid/case-3.png",
+                  "summary": "Synthetic case study",
+                  "title": "Test Pharma project"
+                }
+              ]
+            },
+            "status": 200
+          }
+        ],
+        "id": "listCaseStudies",
+        "method": "GET",
+        "name": "listCaseStudies",
+        "operationId": "listCaseStudies",
+        "parameters": [],
+        "path": "/api/case-studies",
+        "source": "manual",
+        "successResponses": [
+          {
+            "schema": {
+              "properties": {
+                "items": {
+                  "items": {
+                    "properties": {
+                      "category": {
+                        "type": "string"
+                      },
+                      "href": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "imageUrl": {
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "200"
+          }
+        ],
+        "summary": "TEST ONLY: proposed mock contract, not an existing backend.",
+        "tags": [
+          "portfolio",
+          "test-only"
+        ]
+      },
+      {
+        "availability": "active",
+        "errorResponses": [
+          {
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "500"
+          }
+        ],
+        "examples": [
+          {
+            "name": "TEST ONLY synthetic success",
+            "responseBody": {
+              "items": [
+                {
+                  "avatarUrl": "https://example.invalid/client-1.png",
+                  "clientName": "Test Client 1",
+                  "id": "client-1",
+                  "quote": "Synthetic testimonial"
+                },
+                {
+                  "avatarUrl": "https://example.invalid/client-2.png",
+                  "clientName": "Test Client 2",
+                  "id": "client-2",
+                  "quote": "Synthetic testimonial"
+                },
+                {
+                  "avatarUrl": "https://example.invalid/client-3.png",
+                  "clientName": "Test Client 3",
+                  "id": "client-3",
+                  "quote": "Synthetic testimonial"
+                },
+                {
+                  "avatarUrl": "https://example.invalid/client-4.png",
+                  "clientName": "Test Client 4",
+                  "id": "client-4",
+                  "quote": "Synthetic testimonial"
+                }
+              ]
+            },
+            "status": 200
+          }
+        ],
+        "id": "listTestimonials",
+        "method": "GET",
+        "name": "listTestimonials",
+        "operationId": "listTestimonials",
+        "parameters": [],
+        "path": "/api/testimonials",
+        "source": "manual",
+        "successResponses": [
+          {
+            "schema": {
+              "properties": {
+                "items": {
+                  "items": {
+                    "properties": {
+                      "avatarUrl": {
+                        "type": "string"
+                      },
+                      "clientName": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "quote": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "200"
+          }
+        ],
+        "summary": "TEST ONLY: proposed mock contract, not an existing backend.",
+        "tags": [
+          "portfolio",
+          "test-only"
+        ]
+      },
+      {
+        "availability": "active",
+        "errorResponses": [
+          {
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "500"
+          }
+        ],
+        "examples": [
+          {
+            "name": "TEST ONLY synthetic success",
+            "responseBody": {
+              "items": [
+                {
+                  "href": "https://example.invalid/work-1",
+                  "id": "work-1",
+                  "imageUrl": "https://example.invalid/work-1.png",
+                  "summary": "Synthetic recent work",
+                  "title": "Test Work 1"
+                },
+                {
+                  "href": "https://example.invalid/work-2",
+                  "id": "work-2",
+                  "imageUrl": "https://example.invalid/work-2.png",
+                  "summary": "Synthetic recent work",
+                  "title": "Test Work 2"
+                }
+              ]
+            },
+            "status": 200
+          }
+        ],
+        "id": "listRecentWork",
+        "method": "GET",
+        "name": "listRecentWork",
+        "operationId": "listRecentWork",
+        "parameters": [],
+        "path": "/api/works",
+        "source": "manual",
+        "successResponses": [
+          {
+            "schema": {
+              "properties": {
+                "items": {
+                  "items": {
+                    "properties": {
+                      "href": {
+                        "type": "string"
+                      },
+                      "id": {
+                        "type": "string"
+                      },
+                      "imageUrl": {
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "200"
+          }
+        ],
+        "summary": "TEST ONLY: proposed mock contract, not an existing backend.",
+        "tags": [
+          "portfolio",
+          "test-only"
+        ]
+      },
+      {
+        "availability": "active",
+        "errorResponses": [
+          {
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "422"
+          },
+          {
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "429"
+          },
+          {
+            "schema": {
+              "properties": {
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "500"
+          }
+        ],
+        "examples": [
+          {
+            "name": "TEST ONLY synthetic success",
+            "requestBody": {
+              "email": "tester@example.com",
+              "message": "Please discuss this test project.",
+              "mobile": "+15555550123"
+            },
+            "responseBody": {
+              "id": "TEST-CONTACT-001",
+              "status": "received"
+            },
+            "status": 201
+          }
+        ],
+        "id": "submitContact",
+        "method": "POST",
+        "name": "submitContact",
+        "operationId": "submitContact",
+        "parameters": [],
+        "path": "/api/contact",
+        "requestBody": {
+          "properties": {
+            "email": {
+              "format": "email",
+              "type": "string"
+            },
+            "message": {
+              "maxLength": 2000,
+              "minLength": 10,
+              "type": "string"
+            },
+            "mobile": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "email",
+            "message"
+          ],
+          "type": "object"
+        },
+        "source": "manual",
+        "successResponses": [
+          {
+            "schema": {
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "status": {
+                  "enumValues": [
+                    "received"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "type": "object"
+            },
+            "status": "201"
+          }
+        ],
+        "summary": "TEST ONLY: proposed mock contract, not an existing backend.",
+        "tags": [
+          "portfolio",
+          "test-only"
+        ]
+      }
+    ],
+    "permissionGates": [],
+    "plan": {
+      "assumptions": [
+        {
+          "id": "portfolio-test-only",
+          "text": "Mock APIs, validation thresholds, section scrolling and response states are test-only proposals. No production service or destination URL is verified."
+        }
+      ],
+      "extraCriteria": [],
+      "framework": null,
+      "links": []
+    },
+    "revision": 0,
+    "roles": [],
+    "rules": [
+      {
+        "category": "validation",
+        "description": "Proposed test requirements, not inferred production policy.",
+        "effect": {
+          "format": "email",
+          "kind": "validation",
+          "message": "Enter a valid email address.",
+          "required": true
+        },
+        "id": "contact-email-validation",
+        "selector": {
+          "bindingId": "portfolio-binding-216-33",
+          "kind": "binding"
+        },
+        "severity": "error",
+        "source": "manual",
+        "title": "TEST ONLY email validation"
+      },
+      {
+        "category": "validation",
+        "description": "Proposed test requirements, not inferred production policy.",
+        "effect": {
+          "kind": "validation",
+          "maxLength": 2000,
+          "message": "Enter a message between 10 and 2000 characters.",
+          "minLength": 10,
+          "required": true
+        },
+        "id": "contact-message-validation",
+        "selector": {
+          "bindingId": "portfolio-binding-216-29",
+          "kind": "binding"
+        },
+        "severity": "error",
+        "source": "manual",
+        "title": "TEST ONLY message validation"
+      }
+    ],
+    "schemaVersion": 3,
+    "screens": [
+      {
+        "actions": [
+          {
+            "id": "submit-contact",
+            "name": "Submit contact enquiry",
+            "onFailure": [
+              {
+                "target": "ui.contactStatus",
+                "type": "setState",
+                "value": "error"
+              }
+            ],
+            "onSuccess": [
+              {
+                "target": "ui.contactStatus",
+                "type": "setState",
+                "value": "success"
+              }
+            ],
+            "precondition": "Validate selected field rules; trim text; block duplicate requests while pending. TEST ONLY policy.",
+            "steps": [
+              {
+                "operationId": "submitContact",
+                "requestMap": [
+                  {
+                    "from": "form.email",
+                    "to": "body.email"
+                  },
+                  {
+                    "from": "form.mobile",
+                    "to": "body.mobile"
+                  },
+                  {
+                    "from": "form.message",
+                    "to": "body.message"
+                  }
+                ],
+                "type": "call"
+              }
+            ]
+          },
+          {
+            "id": "section-216-244",
+            "name": "Show home section",
+            "onFailure": [],
+            "onSuccess": [],
+            "steps": [
+              {
+                "target": "ui.activeSection",
+                "type": "setState",
+                "value": "home"
+              }
+            ]
+          },
+          {
+            "id": "section-216-246",
+            "name": "Show case-studies section",
+            "onFailure": [],
+            "onSuccess": [],
+            "steps": [
+              {
+                "target": "ui.activeSection",
+                "type": "setState",
+                "value": "case-studies"
+              }
+            ]
+          },
+          {
+            "id": "section-216-248",
+            "name": "Show testimonials section",
+            "onFailure": [],
+            "onSuccess": [],
+            "steps": [
+              {
+                "target": "ui.activeSection",
+                "type": "setState",
+                "value": "testimonials"
+              }
+            ]
+          },
+          {
+            "id": "section-216-250",
+            "name": "Show recent-work section",
+            "onFailure": [],
+            "onSuccess": [],
+            "steps": [
+              {
+                "target": "ui.activeSection",
+                "type": "setState",
+                "value": "recent-work"
+              }
+            ]
+          },
+          {
+            "id": "section-216-252",
+            "name": "Show contact section",
+            "onFailure": [],
+            "onSuccess": [],
+            "steps": [
+              {
+                "target": "ui.activeSection",
+                "type": "setState",
+                "value": "contact"
+              }
+            ]
+          },
+          {
+            "id": "section-216-163",
+            "name": "Show contact section",
+            "onFailure": [],
+            "onSuccess": [],
+            "steps": [
+              {
+                "target": "ui.activeSection",
+                "type": "setState",
+                "value": "contact"
+              }
+            ]
+          }
+        ],
+        "frames": [
+          {
+            "featureName": "portfolio",
+            "nodeId": "216:14",
+            "renderMode": "page",
+            "role": "default"
+          }
+        ],
+        "id": "portfolio",
+        "name": "Portfolio",
+        "queries": [
+          {
+            "cache": "reusable",
+            "id": "getPortfolio",
+            "name": "getPortfolio",
+            "operationId": "getPortfolio",
+            "requestMap": [],
+            "trigger": "enter"
+          },
+          {
+            "cache": "reusable",
+            "id": "listCaseStudies",
+            "name": "listCaseStudies",
+            "operationId": "listCaseStudies",
+            "requestMap": [],
+            "trigger": "enter"
+          },
+          {
+            "cache": "reusable",
+            "id": "listTestimonials",
+            "name": "listTestimonials",
+            "operationId": "listTestimonials",
+            "requestMap": [],
+            "trigger": "enter"
+          },
+          {
+            "cache": "reusable",
+            "id": "listRecentWork",
+            "name": "listRecentWork",
+            "operationId": "listRecentWork",
+            "requestMap": [],
+            "trigger": "enter"
+          }
+        ],
+        "route": "/",
+        "ruleOverrides": [],
+        "state": {
+          "computed": [],
+          "form": [
+            {
+              "id": "contact-email",
+              "name": "email",
+              "type": "string"
+            },
+            {
+              "id": "contact-mobile",
+              "name": "mobile",
+              "type": "string"
+            },
+            {
+              "id": "contact-message",
+              "name": "message",
+              "type": "string"
+            }
+          ],
+          "server": [],
+          "storeRefs": [],
+          "ui": [
+            {
+              "id": "contact-status",
+              "initial": "idle",
+              "name": "contactStatus",
+              "type": "string"
+            },
+            {
+              "id": "active-section",
+              "initial": "home",
+              "name": "activeSection",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    ],
+    "sources": [],
+    "stores": [],
+    "tags": []
+  }
+}

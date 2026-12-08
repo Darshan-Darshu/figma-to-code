@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DesignFile, ImportInput, ImportProgress } from '../../shared/design.js'
-import { FigmaApiError, withFigmaRequestContext, withFigmaRequestSignal } from './client.js'
-import { attachCachedImages, hydrateDesignStructure, loadDesignStructure, loadFileStyles, pageNeedsPaint, paintMissingPages, type ImportDesignOptions } from './import-file.js'
+import { FigmaApiError, fetchFigmaFile, withFigmaRequestContext, withFigmaRequestSignal } from './client.js'
+import { attachCachedImages, hydrateDesignStructure, loadDesignStructure, loadFileStyles, pageNeedsPaint, parseFileJson, paintMissingPages, type ImportDesignOptions } from './import-file.js'
 import { createDesignCheckpoint, readStoredDesign, rememberProject, saveDesignFile } from './recents.js'
 import { createLimiter } from './work-queue.js'
 import type { FigmaFileJson } from './model.js'
@@ -117,9 +117,11 @@ export class ImportJobManager {
     job.phase = 'rendering'
     job.task = this.context(job, async () => {
       let message = ''
+      let requiresToken = false
       try {
         if (!job.token && (job.file!.pendingNodeIds?.length || job.file!.pages.some((page) => pageNeedsPaint(job.file!, page.id)))) {
-          throw new Error('Import the file again to resume image loading with a Figma token.')
+          requiresToken = true
+          throw new Error('A Figma token is required. Enter it here to continue loading.')
         }
         const options: ImportDesignOptions = {
           url: job.url, token: job.token, fileKey: job.fileKey, cacheDir: this.cacheDir,
@@ -170,12 +172,25 @@ export class ImportJobManager {
           job.phase = 'failed'
           message = error instanceof Error ? error.message : 'The import checkpoint could not be saved.'
         }
-        this.publish(owner, job, this.progress(job, message))
+        this.publish(owner, job, { ...this.progress(job, message), ...(requiresToken ? { requiresToken: true } : {}) })
         this.timing(job, 'background-finished', performance.now() - job.started)
         console.info('[figma-import]', JSON.stringify({ jobId: job.id, phase: job.phase, timings: job.timings }))
       }
     })
     return true
+  }
+
+  async resumeWithToken(owner: number, jobId: string, token: string, persistToken: (token: string) => Promise<void>): Promise<boolean> {
+    const job = this.jobs.get(owner)
+    const credential = token.trim()
+    if (!job || job.id !== jobId || !job.file) throw new Error('This import is no longer available to resume.')
+    if (job.phase !== 'failed' && job.phase !== 'paused') throw new Error('Pause the current import before reconnecting.')
+    if (!credential) throw new Error('Enter your Figma personal access token to resume.')
+    const remote = parseFileJson(await fetchFigmaFile(job.fileKey, credential, this.fetchImpl, 1))
+    if (remote.version !== job.file.version) throw new Error('The Figma file changed since this checkpoint. Start a fresh import to load the new version.')
+    await persistToken(credential)
+    job.token = credential
+    return this.start(owner, jobId)
   }
 
   prioritize(owner: number, jobId: string, pageId: string): void {

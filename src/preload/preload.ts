@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron/renderer'
-import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesInput, RenderNodesResult, SelectedImportInput } from '../shared/design.js'
+import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesInput, RenderNodesResult, ResumeImportResult, SelectedImportInput } from '../shared/design.js'
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('api', {
   generationState: (fileKey: string): Promise<{ emptyBuild: boolean; verified: string[] }> => ipcRenderer.invoke('generation:state', fileKey),
   cancelImport: (jobId?: string): Promise<void> => ipcRenderer.invoke('figma:cancel-import', jobId),
   startImportImages: (jobId: string): Promise<boolean> => ipcRenderer.invoke('figma:start-images', jobId),
+  resumeImportWithToken: (jobId: string, token: string): Promise<ResumeImportResult> => ipcRenderer.invoke('figma:resume-with-token', jobId, token),
   pauseImportImages: (jobId: string): Promise<void> => ipcRenderer.invoke('figma:pause-images', jobId),
   prioritizeImportPage: (jobId: string, pageId: string): Promise<void> => ipcRenderer.invoke('figma:prioritize-page', jobId, pageId),
   onImportProgress: (callback: (progress: ImportProgress) => void): void => {
