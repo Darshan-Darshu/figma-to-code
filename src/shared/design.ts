@@ -151,6 +151,7 @@ export interface ImportProgress {
   pageName?: string
   completedFrames?: number
   totalFrames?: number
+  requiresToken?: boolean
   updates: ImageUpdate[]
   styles?: FileStyle[]
   nodeDetails?: {
@@ -173,6 +174,8 @@ export interface ImportFailure {
 }
 
 export type ImportResult = ImportSuccess | ImportFailure
+
+export type ResumeImportResult = { ok: true } | { ok: false; message: string }
 
 export interface ImportInput {
   url: string

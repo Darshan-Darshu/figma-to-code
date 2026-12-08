@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, webContents } from 'electron/main'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { ImportFailure, ImportInput, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesResult, SelectedImportInput } from '../shared/design.js'
+import type { DesignFile, ImportFailure, ImportInput, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesResult, ResumeImportResult, SelectedImportInput } from '../shared/design.js'
 import type { EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
@@ -75,6 +75,19 @@ export function registerFigmaIpc(userData: string): void {
   ipcMain.handle('figma:start-images', (event, jobId: unknown) =>
     typeof jobId === 'string' && jobs.start(event.sender.id, jobId))
 
+  ipcMain.handle('figma:resume-with-token', async (event, jobId: unknown, token: unknown): Promise<ResumeImportResult> => {
+    if (typeof jobId !== 'string' || typeof token !== 'string' || !token.trim()) {
+      return { ok: false, message: 'Enter your Figma personal access token to resume.' }
+    }
+    try {
+      const resumed = await jobs.resumeWithToken(event.sender.id, jobId, token, saveFigmaToken)
+      if (!resumed) return { ok: false, message: 'This import is no longer available to resume.' }
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'Could not reconnect to Figma.' }
+    }
+  })
+
   ipcMain.handle('figma:pause-images', (event, jobId: unknown) => {
     if (typeof jobId === 'string') return jobs.pause(event.sender.id, jobId)
   })
@@ -108,7 +121,8 @@ export function registerFigmaIpc(userData: string): void {
       const scope = discovery.take(event.sender.id, input)
       const request = nextRequest(event.sender.id)
       watch(event.sender.id)
-      const loaded = await jobs.load(event.sender.id, scope.fileKey, { url: input.url.trim(), token: input.token.trim() }, { ...scope, sessionId: input.sessionId })
+      const credentials = { url: input.url.trim(), token: input.token.trim() }
+      const loaded = await jobs.load(event.sender.id, scope.fileKey, credentials, { ...scope, sessionId: input.sessionId })
       if (viewRequests.get(event.sender.id) !== request) {
         await jobs.cancel(event.sender.id, loaded.jobId)
         return { ok: false, error: 'cancelled', message: 'Import cancelled.' }

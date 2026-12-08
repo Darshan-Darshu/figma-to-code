@@ -1,4 +1,4 @@
-import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesInput, RenderNodesResult, SelectedImportInput } from '../shared/design.js'
+import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageListResult, RecentProject, RenderNodesInput, RenderNodesResult, ResumeImportResult, SelectedImportInput } from '../shared/design.js'
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
@@ -35,6 +35,7 @@ declare global {
       generationState(fileKey: string): Promise<{ emptyBuild: boolean; verified: string[] }>
       cancelImport(jobId?: string): Promise<void>
       startImportImages(jobId: string): Promise<boolean>
+      resumeImportWithToken(jobId: string, token: string): Promise<ResumeImportResult>
       pauseImportImages(jobId: string): Promise<void>
       prioritizeImportPage(jobId: string, pageId: string): Promise<void>
       onImportProgress(callback: (progress: ImportProgress) => void): void

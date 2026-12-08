@@ -39,6 +39,9 @@ const importActivity = required<HTMLElement>('#import-activity')
 const imageStatus = required<HTMLElement>('#image-status')
 const pauseImages = required<HTMLButtonElement>('#pause-images')
 const resumeImages = required<HTMLButtonElement>('#resume-images')
+const resumeCredentials = required<HTMLFormElement>('#resume-credentials')
+const resumeToken = required<HTMLInputElement>('#resume-token')
+const continueLoading = required<HTMLButtonElement>('#continue-loading')
 const layers = required<HTMLElement>('#layers')
 const toolbar = required<HTMLElement>('#toolbar')
 const inspector = required<HTMLElement>('#inspector')
@@ -170,6 +173,8 @@ function clearImportView(): void {
   if (progressTimer !== null) clearTimeout(progressTimer)
   progressTimer = null
   importActivity.hidden = true
+  resumeCredentials.hidden = true
+  resumeToken.value = ''
 }
 
 pauseImages.addEventListener('click', () => {
@@ -189,6 +194,11 @@ resumeImages.addEventListener('click', () => {
     imageStatus.textContent = error instanceof Error ? error.message : 'Could not resume image loading.'
     resumeImages.hidden = false
   })
+})
+
+resumeCredentials.addEventListener('submit', (event) => {
+  event.preventDefault()
+  void resumeCurrentImport()
 })
 
 window.api.onRateLimit((message) => {
@@ -504,6 +514,8 @@ async function showFile(file: DesignFile, source: 'import' | 'recent', jobId?: s
     importActivity.hidden = false
     pauseImages.hidden = false
     resumeImages.hidden = true
+    resumeCredentials.hidden = true
+    resumeToken.value = ''
     imageStatus.textContent = file.pendingNodeIds?.length ? 'Loading node details and page images...' : 'Loading page images...'
     const started = await window.api.startImportImages(jobId)
     if (!started && currentJob?.jobId === jobId) {
@@ -520,12 +532,47 @@ function showProgress(progress: ImportProgress): void {
   const warningText = warnings > 0 ? ` ${warnings} layers had no render.` : ''
   const terminal = progress.phase === 'complete'
   const stopped = progress.phase === 'paused' || progress.phase === 'failed' || progress.phase === 'cancelled'
+  const requiresToken = progress.requiresToken === true
   importActivity.hidden = terminal
-  pauseImages.hidden = stopped || terminal
-  resumeImages.hidden = !stopped
+  resumeCredentials.hidden = !requiresToken
+  pauseImages.hidden = stopped || terminal || requiresToken
+  resumeImages.hidden = !stopped || requiresToken
+  if (requiresToken) resumeToken.focus()
   imageStatus.textContent = progress.message ?? (progress.currentPage !== undefined
     ? `Page ${progress.currentPage}/${progress.totalPages}: ${progress.pageName ?? ''}. Frames ${progress.completedFrames ?? 0}/${progress.totalFrames ?? 0}.${warningText}`
     : `Images: ${progress.completedPages}/${progress.totalPages} pages.${warningText}`)
+}
+
+async function resumeCurrentImport(): Promise<void> {
+  const job = currentJob
+  const credential = resumeToken.value
+  if (!job || !credential.trim()) {
+    imageStatus.textContent = 'Enter your Figma personal access token to continue loading.'
+    resumeToken.focus()
+    return
+  }
+  continueLoading.disabled = true
+  imageStatus.textContent = 'Checking token and resuming content loading...'
+  try {
+    const result = await window.api.resumeImportWithToken(job.jobId, credential)
+    if (currentJob?.jobId !== job.jobId) return
+    resumeToken.value = ''
+    if (!result.ok) {
+      imageStatus.textContent = result.message
+      resumeToken.focus()
+      return
+    }
+    resumeCredentials.hidden = true
+    resumeImages.hidden = true
+    pauseImages.hidden = false
+    imageStatus.textContent = 'Resuming content loading...'
+  } catch (error) {
+    if (currentJob?.jobId !== job.jobId) return
+    imageStatus.textContent = error instanceof Error ? error.message : 'Could not reconnect to Figma.'
+    resumeToken.focus()
+  } finally {
+    continueLoading.disabled = false
+  }
 }
 
 function formatEdited(openedAt: string, now = Date.now()): string {

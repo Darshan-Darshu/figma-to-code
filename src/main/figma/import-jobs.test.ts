@@ -58,11 +58,24 @@ describe('progressive import jobs', () => {
     const details = new Promise<void>((resolve) => { detailStarted = resolve })
     const image = new Promise<void>((resolve) => { imageStarted = resolve })
     const test = await fixture(async (url, init) => {
-      if (url.pathname.endsWith('/nodes') && url.searchParams.get('ids') === '2:2' && blocked) {
+      if (url.pathname.endsWith('/nodes') && url.searchParams.get('ids') === '2:2') {
+        return Response.json({ nodes: { '2:2': { document: {
+          id: '2:2', name: 'Frame 2', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+          children: [{ id: '3:2', name: 'Group', type: 'GROUP', children: [
+            { id: '4:2', name: 'Nested frame', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 50, height: 50 } }
+          ] }]
+        } } } })
+      }
+      if (url.pathname.endsWith('/nodes') && url.searchParams.get('ids') === '4:2' && blocked) {
         detailStarted()
         return new Promise<Response>((_resolve, reject) => {
           init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true })
         })
+      }
+      if (url.pathname.endsWith('/nodes') && url.searchParams.get('ids') === '4:2') {
+        return Response.json({ nodes: { '4:2': { document: {
+          id: '4:2', name: 'Nested frame', type: 'FRAME', children: [{ id: '5:2', name: 'Text', type: 'TEXT', characters: 'Resumed' }]
+        } } } })
       }
       if (url.hostname === 'cdn.example') imageStarted()
       return undefined
@@ -80,14 +93,26 @@ describe('progressive import jobs', () => {
       await assert.rejects(test.manager.withAssets(1, 'FileKey', async () => 'export'), /Node details are still loading/)
       await test.manager.pause(1, ready.jobId)
       const stored = await readStoredDesign(test.cacheDir, 'FileKey')
-      assert.deepEqual(stored?.pendingNodeIds, ['2:2'])
+      assert.deepEqual(stored?.pendingNodeIds, ['4:2'])
       assert.equal(stored?.structureComplete, false)
+      assert.equal(stored?.nodes['2:2']?.childIds[0], '3:2')
       blocked = false
-      const reopened = await test.manager.adopt(1, stored!, input.token, input.url)
+      const reopened = await test.manager.adopt(1, stored!, '', input.url)
+      test.manager.start(1, reopened.jobId)
+      await assert.rejects(test.manager.finish(1, 'FileKey'), /Image loading is incomplete/)
+      test.setVersion('43')
+      await assert.rejects(test.manager.resumeWithToken(1, reopened.jobId, input.token, async () => undefined), /file changed since this checkpoint/)
+      test.setVersion('42')
+      let savedToken = ''
+      assert.equal(await test.manager.resumeWithToken(1, reopened.jobId, input.token, async (value) => { savedToken = value }), true)
+      assert.equal(savedToken, input.token)
       await test.manager.finish(1, 'FileKey')
       assert.equal(reopened.file.structureComplete, true)
       assert.deepEqual(reopened.file.pendingNodeIds, [])
+      assert.equal(reopened.file.nodes['5:2']?.text, 'Resumed')
       assert.ok(test.events.some((event) => event.jobId === reopened.jobId && event.nodeDetails?.complete))
+      assert.deepEqual(test.requests.filter((url) => url.pathname.endsWith('/nodes')).map((url) => url.searchParams.get('ids')),
+        ['1:2', '2:2', '4:2', '4:2'])
     } finally { await test.cleanup() }
   })
 

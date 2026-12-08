@@ -1,0 +1,205 @@
+{
+  "export_report": {
+    "integrityIssues": [],
+    "notes": [
+      "Hand-authored test fixture grounded in cached portfolio node IDs, not a live plugin export.",
+      "Import the native companion for structured submission, rules, queries and per-layer annotations."
+    ]
+  },
+  "files": {
+    "apis.json": {
+      "base_url": "https://portfolio.example.invalid",
+      "endpoints": [
+        {
+          "auth_required": false,
+          "endpoint": "/api/portfolio",
+          "id": "getPortfolio",
+          "method": "GET",
+          "notes": "operationId: getPortfolio\nTEST ONLY mock contract. Native companion package carries the complete schemas, examples and executable action mappings.",
+          "request": "",
+          "response": "200: Success; 500: Error",
+          "screen_id": "portfolio",
+          "status": "active",
+          "trigger": "Screen enter"
+        },
+        {
+          "auth_required": false,
+          "endpoint": "/api/case-studies",
+          "id": "listCaseStudies",
+          "method": "GET",
+          "notes": "operationId: listCaseStudies\nTEST ONLY mock contract. Native companion package carries the complete schemas, examples and executable action mappings.",
+          "request": "",
+          "response": "200: Success; 500: Error",
+          "screen_id": "portfolio",
+          "status": "active",
+          "trigger": "Screen enter"
+        },
+        {
+          "auth_required": false,
+          "endpoint": "/api/testimonials",
+          "id": "listTestimonials",
+          "method": "GET",
+          "notes": "operationId: listTestimonials\nTEST ONLY mock contract. Native companion package carries the complete schemas, examples and executable action mappings.",
+          "request": "",
+          "response": "200: Success; 500: Error",
+          "screen_id": "portfolio",
+          "status": "active",
+          "trigger": "Screen enter"
+        },
+        {
+          "auth_required": false,
+          "endpoint": "/api/works",
+          "id": "listRecentWork",
+          "method": "GET",
+          "notes": "operationId: listRecentWork\nTEST ONLY mock contract. Native companion package carries the complete schemas, examples and executable action mappings.",
+          "request": "",
+          "response": "200: Success; 500: Error",
+          "screen_id": "portfolio",
+          "status": "active",
+          "trigger": "Screen enter"
+        },
+        {
+          "auth_required": false,
+          "endpoint": "/api/contact",
+          "id": "submitContact",
+          "method": "POST",
+          "notes": "operationId: submitContact\nTEST ONLY mock contract. Native companion package carries the complete schemas, examples and executable action mappings.",
+          "request": "TEST ONLY JSON body: email (required), mobile (optional), message (required, 10-2000 characters)",
+          "response": "201: Success; 422: Error; 429: Error; 500: Error",
+          "screen_id": "portfolio",
+          "status": "active",
+          "trigger": "Contact submit"
+        }
+      ],
+      "session_headers": []
+    },
+    "app-chrome.json": [],
+    "components/index.json": {
+      "components": []
+    },
+    "flows.json": [],
+    "manifest.json": {
+      "artifacts": {
+        "apis": "apis.json",
+        "app_chrome": "app-chrome.json",
+        "flows": "flows.json",
+        "roles": "roles.json",
+        "rules": "rules.json",
+        "screens": "screens/index.json",
+        "shared_components": "components/index.json",
+        "state": "state.json"
+      },
+      "project": {
+        "name": "Personal Portfolio - TEST ONLY Mock Interactions"
+      },
+      "provenance": {
+        "figma_file_key": "PvryE8ovMPqhc9MIoeL6Ro",
+        "figma_version": "2428288747281631885"
+      },
+      "schema_version": "1.1"
+    },
+    "roles.json": {
+      "roles": []
+    },
+    "rules.json": [],
+    "screens/index.json": {
+      "screens": [
+        {
+          "id": "portfolio",
+          "path": "portfolio.json"
+        }
+      ]
+    },
+    "screens/portfolio.json": {
+      "component_name": "Portfolio",
+      "display_name": "Portfolio",
+      "fields": [
+        {
+          "label": "email",
+          "name": "email",
+          "node_id": "216:33",
+          "type": "email"
+        },
+        {
+          "label": "mobile",
+          "name": "mobile",
+          "node_id": "216:25",
+          "type": "tel"
+        },
+        {
+          "label": "message",
+          "name": "message",
+          "node_id": "216:29",
+          "type": "textarea"
+        }
+      ],
+      "figma": {
+        "node_id": "216:14",
+        "original_name": "Personal Portfolio Template"
+      },
+      "id": "portfolio",
+      "interactions": [
+        {
+          "element": "Submit",
+          "id": "submit-contact",
+          "label": "Submit contact enquiry",
+          "node_id": "216:18",
+          "notes": "TEST ONLY: POST /api/contact. Native companion package preserves the structured call and validation; this importer retains this record as context only.",
+          "trigger": "click"
+        }
+      ],
+      "name": "Portfolio",
+      "notes": "Synthetic test fixture, not a production API export. API base URL: https://portfolio.example.invalid (reserved non-routable placeholder). Do not send live requests; intercept or mock all five operations. Preserve Figma visuals and local assets, not placeholder example.invalid image URLs. Contact validation and section-scroll behavior are proposed test requirements. Detail-page and social-link destinations remain unspecified. Inline response states are proposed behavior, not additional Figma frames. On GET failure show retry; empty lists show an inline empty state. Set contactStatus to loading for a pending POST and reset it on completion.",
+      "render_mode": "page",
+      "route": "/",
+      "sections": [
+        {
+          "name": "Header",
+          "node_id": "216:154",
+          "notes": "Header and profile content.",
+          "render_order": 1
+        },
+        {
+          "name": "Case studies",
+          "node_id": "216:110",
+          "notes": "Three case studies: Fintech, EdTech and Pharma.",
+          "render_order": 2
+        },
+        {
+          "name": "Testimonials",
+          "node_id": "216:68",
+          "notes": "Four client testimonials.",
+          "render_order": 3
+        },
+        {
+          "name": "Recent work",
+          "node_id": "216:37",
+          "notes": "Two recent-work items.",
+          "render_order": 4
+        },
+        {
+          "name": "Get in touch",
+          "node_id": "216:16",
+          "notes": "Contact form with email, optional mobile and message.",
+          "render_order": 5
+        },
+        {
+          "name": "Top Menu",
+          "node_id": "216:243",
+          "notes": "Section navigation, not separate routes.",
+          "render_order": 6
+        },
+        {
+          "name": "Social media icons",
+          "node_id": "216:256",
+          "notes": "Social links; real destinations must be supplied before release.",
+          "render_order": 7
+        }
+      ],
+      "status": "active",
+      "type": "canonical"
+    },
+    "state.json": []
+  },
+  "schema_version": "1.1"
+}

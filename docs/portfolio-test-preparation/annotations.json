@@ -1,0 +1,58 @@
+{
+  "kind": "figma-to-code.annotations",
+  "formatVersion": 1,
+  "project": {
+    "schemaVersion": 3,
+    "fileKey": "PvryE8ovMPqhc9MIoeL6Ro",
+    "revision": 4,
+    "sources": [],
+    "authProfiles": [],
+    "operations": [],
+    "tags": [],
+    "rules": [],
+    "documents": [],
+    "stores": [],
+    "screens": [
+      {
+        "id": "screen-83c1pd7s",
+        "name": "screen-01",
+        "route": "/route-01",
+        "frames": [
+          {
+            "nodeId": "216:256",
+            "role": "default",
+            "featureName": "default",
+            "renderMode": "page"
+          },
+          {
+            "nodeId": "216:14",
+            "role": "custom",
+            "featureName": "personal-portfolio-template"
+          }
+        ],
+        "state": {
+          "form": [],
+          "server": [],
+          "ui": [],
+          "computed": [],
+          "storeRefs": []
+        },
+        "queries": [],
+        "actions": [],
+        "ruleOverrides": []
+      }
+    ],
+    "bindings": [],
+    "annotations": [],
+    "components": [],
+    "migrationWarnings": [],
+    "plan": {
+      "framework": null,
+      "assumptions": [],
+      "extraCriteria": [],
+      "links": []
+    },
+    "roles": [],
+    "permissionGates": []
+  }
+}
