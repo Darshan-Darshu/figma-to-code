@@ -13,13 +13,12 @@ import { reviewMessages } from './prompts/review.js'
 import { understandingMessages } from './prompts/understanding.js'
 import { questionsFor } from './questions.js'
 import { createSession, failSession, moveSession, recordAnswer, rememberStage, replaceQuestions } from './session.js'
-import type { ClarificationAnswer, ClarificationQuestion, KnowledgeFile, PlanEnrichment, PlanModel, PlanningSession, PlanningStatus } from './types.js'
+import type { ClarificationAnswer, ClarificationQuestion, KnowledgeFile, PlanEnrichment, PlanModel, PlanningSession, PlanningStatus, ProjectGap } from './types.js'
 import { validatePlan } from './validate.js'
 import { applyPlanUpdate } from './snapshot.js'
 import { scopedInput, scopeError } from './scope.js'
 import { sourceFingerprint } from './artifact.js'
-
-const PLANNING_FACT_LIMIT = 120_000
+import { mergeArchitecture, mergeEnrichment, mergeNotes, mergeProposedGaps, PLANNING_FACT_LIMIT, planningPayload, splitPlanningFacts, type ArchitectureSlice } from './planning-batches.js'
 
 export interface CompleteJson {
   (messages: { role: 'system' | 'user' | 'assistant'; content: string }[]): Promise<
@@ -134,18 +133,23 @@ export async function runPlanning(request: {
   const complete = request.complete
   const allowed = new Set([...allowedEvidence(input), ...knowledge.entries.filter((entry) => entry.approved).map(answerSource)])
   const planning = planningFacts(input, compiled, knowledge, request.codebase)
-  if (planning.text.length > PLANNING_FACT_LIMIT) {
+  const split = splitPlanningFacts(planning.facts, planning.summary, PLANNING_FACT_LIMIT)
+  if (!split.ok) {
     const { name, size } = planning.largestSource
     const message = `Planning context is too large (${planning.text.length} characters; limit ${PLANNING_FACT_LIMIT}). Largest source: ${name} (${size} characters). ${planningContextRemedy(name)} No evidence was removed.`
     return failRun(session, 'architecture', message, (next) => { session = next; return finish(1, message, null, false) })
   }
-  const facts = planning.text
+  const parts = split.parts
   session = must(moveSession(session, 'planning_architecture'))
   emit({ event: 'stage', stage: 'gaps', status: session.status, detail: `${gaps.length} gaps` })
-  const proposed = await ask(complete, gapMessages(facts), (body) => parseProposedGaps(body, allowed), session)
-  session = proposed.session
-  if (!proposed.ok) return failRun(session, 'gaps', proposed.message, (next) => { session = next; return finish(1, proposed.message, null, false) })
-  const extra = [...(session.proposedGaps ?? []), ...proposed.value.gaps].filter((gap, index, all) => all.findIndex((item) => item.id === gap.id) === index)
+  let proposedGaps: ProjectGap[] = []
+  for (const part of parts) {
+    const proposed = await ask(complete, gapMessages(part.text, part.count), (body) => parseProposedGaps(body, allowed), session)
+    session = proposed.session
+    if (!proposed.ok) return failRun(session, 'gaps', proposed.message, (next) => { session = next; return finish(1, proposed.message, null, false) })
+    proposedGaps = mergeProposedGaps(proposedGaps, proposed.value.gaps)
+  }
+  const extra = [...(session.proposedGaps ?? []), ...proposedGaps].filter((gap, index, all) => all.findIndex((item) => item.id === gap.id) === index)
   session = { ...session, proposedGaps: extra }
   gaps = analyzeGaps(input, compiled, knowledge).concat(extra.map((gap) => ({ ...gap, accepted: Boolean(gapAnswer(knowledge, gap.id)) })))
   const proposedQuestions = questionsFor(gaps, input, compiled)
@@ -156,31 +160,50 @@ export async function runPlanning(request: {
   }
   session = rememberStage(session, 'gaps')
 
-  emit({ event: 'stage', stage: 'architecture', status: session.status, detail: 'React' })
-  const understood = await ask(complete, understandingMessages(facts, [...allowed].filter((id) => id.startsWith('screen:') || id.startsWith('answer:'))), (body) => parseEnrichment(body, allowed, compiled), session)
-  session = understood.session
-  if (!understood.ok) return failRun(session, 'architecture', understood.message, (next) => { session = next; return finish(1, understood.message, null, false) })
+  const understandingSources = [...allowed].filter((id) => id.startsWith('screen:') || id.startsWith('answer:'))
   const screenSources = input.project.screens.map((screen) => annotationScreenSource(screen, input.project.screens))
   const answerSources = knowledge.entries.filter((entry) => entry.approved).map(answerSource)
   const citeable = [...screenSources, ...answerSources, ...[...allowed].filter((id) => !id.startsWith('node:') && !id.startsWith('screen:') && !id.startsWith('answer:')).sort()]
-  const architecture = await ask(complete, architectureMessages(facts, citeable), (body) => parseArchitecture(body, allowed, compiled), session)
-  session = architecture.session
-  if (!architecture.ok) return failRun(session, 'architecture', architecture.message, (next) => { session = next; return finish(1, architecture.message, null, false) })
+  if (parts.length === 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: 'React' })
+  let enrichment: PlanEnrichment | null = null
+  for (const part of parts) {
+    if (part.count > 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: `part ${part.index} of ${part.count}` })
+    const understood = await ask(complete, understandingMessages(part.text, understandingSources, part.count), (body) => parseEnrichment(body, allowed, compiled), session)
+    session = understood.session
+    if (!understood.ok) return failRun(session, 'architecture', understood.message, (next) => { session = next; return finish(1, understood.message, null, false) })
+    enrichment = mergeEnrichment(enrichment, understood.value.enrichment)
+  }
+  let architecture: ArchitectureSlice | null = null
+  for (const part of parts) {
+    if (part.count > 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: `part ${part.index} of ${part.count}` })
+    const decided = await ask(complete, architectureMessages(part.text, citeable, part.count), (body) => parseArchitecture(body, allowed, compiled), session)
+    session = decided.session
+    if (!decided.ok) return failRun(session, 'architecture', decided.message, (next) => { session = next; return finish(1, decided.message, null, false) })
+    architecture = mergeArchitecture(architecture, decided.value)
+  }
+  if (!enrichment || !architecture) {
+    const message = 'The plan enrichment did not include a grounded summary.'
+    return failRun(session, 'architecture', message, (next) => { session = next; return finish(1, message, null, false) })
+  }
   session = rememberStage(session, 'architecture')
   session = must(moveSession(session, 'generating_specifications'))
-  const draft = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: combine(understood.value.enrichment, architecture.value, []) }
-  const reviewed = await ask(complete, reviewMessages(facts, JSON.stringify(draft)), (body) => parseReview(body, compiled), session)
-  session = reviewed.session
-  if (!reviewed.ok) return failRun(session, 'review', reviewed.message, (next) => { session = next; return finish(1, reviewed.message, null, false) })
-  const notes = reviewed.value.notes
+  const draft = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: combine(enrichment, architecture, []) }
+  const draftText = JSON.stringify(draft)
+  let notes: string[] = []
+  for (const part of parts) {
+    const reviewed = await ask(complete, reviewMessages(part.text, draftText, part.count), (body) => parseReview(body, compiled), session)
+    session = reviewed.session
+    if (!reviewed.ok) return failRun(session, 'review', reviewed.message, (next) => { session = next; return finish(1, reviewed.message, null, false) })
+    notes = mergeNotes(notes, reviewed.value.notes)
+  }
   if (notes.length > 0) {
     session = { ...session, status: 'needs_revision', reviewNotes: notes }
     return finish(1, `Resolve the plan review: ${notes.join(' ')}`, null, false)
   }
-  const enrichment = combine(understood.value.enrichment, architecture.value, notes)
+  const reviewedEnrichment = combine(enrichment, architecture, notes)
   const codebaseSummary = summarizeCodebase(request.codebase ?? { entries: [] })
-  const model: PlanModel = { ...compiled, gaps, knowledge: knowledge.entries, enrichment, codebaseSummary: codebaseSummary || null }
-  session = { ...session, reviewNotes: notes, codebaseSummary: codebaseSummary || null, enrichment, projectModelVersion: session.projectModelVersion + 1 }
+  const model: PlanModel = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: reviewedEnrichment, codebaseSummary: codebaseSummary || null }
+  session = { ...session, reviewNotes: notes, codebaseSummary: codebaseSummary || null, enrichment: reviewedEnrichment, projectModelVersion: session.projectModelVersion + 1 }
   session = must(moveSession(session, 'generating_documents'))
   const documents = renderPlanDocuments(model)
   emit({ event: 'stage', stage: 'documents', status: session.status, detail: `${Object.keys(documents).length} documents` })
@@ -322,7 +345,7 @@ function combine(understanding: PlanEnrichment, architecture: { stateManagement:
   }
 }
 
-function planningFacts(input: CompileInput, model: PlanModel, knowledge: KnowledgeFile, codebase: CodebaseSnapshot | undefined): { text: string; largestSource: { name: string; size: number } } {
+function planningFacts(input: CompileInput, model: PlanModel, knowledge: KnowledgeFile, codebase: CodebaseSnapshot | undefined): { text: string; facts: Record<string, unknown>; summary: string; largestSource: { name: string; size: number } } {
   const summary = codebase ? summarizeCodebase(codebase) : ''
   const facts = JSON.parse(planFacts(input, model)) as Record<string, unknown>
   const clarifications = knowledge.entries.filter((entry) => entry.approved).map((entry) => ({ source: answerSource(entry), value: entry.value }))
@@ -339,8 +362,8 @@ function planningFacts(input: CompileInput, model: PlanModel, knowledge: Knowled
   const largestSource = sources
     .map(({ name, value }) => ({ name, size: JSON.stringify(value).length }))
     .sort((left, right) => right.size - left.size)[0]!
-  const text = [JSON.stringify(facts), summary ? `Existing codebase:\n${summary}` : ''].filter(Boolean).join('\n\n')
-  return { text, largestSource }
+  const text = planningPayload(facts, summary)
+  return { text, facts, summary, largestSource }
 }
 
 function planningContextRemedy(source: string): string {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { IntentInput, VisionInput } from '../../shared/agent.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { chooseVisionModel, completeAgentTurn, completeGenerationTurn, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAgentToolCalls, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
+import { chooseVisionModel, completeAgentTurn, completeGenerationTurn, completeJson, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAgentToolCalls, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
 
 const brief =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -397,6 +397,62 @@ describe('retrieveDocuments', () => {
     if (!matched.ok) return
     assert.equal(matched.passages[0]?.documentName, 'login.md')
     assert.equal(matched.passages[0]?.text, 'near')
+  })
+})
+
+describe('completeJson', () => {
+  it('keeps a planning response that arrives after the old one-minute cutoff', async () => {
+    const content = JSON.stringify({ gaps: [] })
+    const pieces = content.match(/.{1,4}/g) ?? []
+    const ndjson = `${pieces.map((piece) => JSON.stringify({ message: { content: piece }, done: false })).join('\n')}\n${JSON.stringify({ message: { content: '' }, done: true, prompt_eval_count: 40, eval_count: 3 })}\n`
+    const bytes = new TextEncoder().encode(ndjson)
+    let request: { stream?: boolean; think?: boolean; keep_alive?: string; format?: string } = {}
+    const result = await completeJson(
+      [{ role: 'user', content: 'Find gaps.' }],
+      async (_url, init) => {
+        request = JSON.parse(String(init?.body))
+        let offset = 0
+        return new Response(new ReadableStream({
+          async pull(controller) {
+            if (offset >= bytes.length) {
+              controller.close()
+              return
+            }
+            await delay(5)
+            controller.enqueue(bytes.subarray(offset, Math.min(offset + 12, bytes.length)))
+            offset += 12
+          }
+        }))
+      },
+      { firstByteMs: 1_000, idleMs: 1_000, deadlineMs: 10_000 }
+    )
+    assert.equal(request.stream, true)
+    assert.equal(request.think, false)
+    assert.equal(request.keep_alive, '30m')
+    assert.equal(request.format, 'json')
+    assert.equal(result.ok, true)
+    if (!result.ok) return
+    assert.deepEqual(result.body, { gaps: [] })
+    assert.deepEqual(result.usage, { prompt: 40, completion: 3 })
+  })
+
+  it('stops a planning response that sends nothing', async () => {
+    const result = await completeJson(
+      [{ role: 'user', content: 'Find gaps.' }],
+      async (_url, init) => new Response(new ReadableStream({
+        start(controller) {
+          const stop = () => {
+            try { controller.close() } catch { /* already closed */ }
+          }
+          init?.signal?.addEventListener('abort', stop, { once: true })
+          setTimeout(stop, 200)
+        }
+      })),
+      { firstByteMs: 30, idleMs: 30, deadlineMs: 100 }
+    )
+    assert.equal(result.ok, false)
+    if (result.ok) return
+    assert.match(result.message, /took too long/)
   })
 })
 

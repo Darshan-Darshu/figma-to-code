@@ -10,6 +10,7 @@ import { compilePlanModel } from './model.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 import { planFacts, sourceIds } from './plan-draft.ts'
 import { applyPlanningAnswer, runPlanning } from './orchestrator.ts'
+import { PLANNING_FACT_LIMIT } from './planning-batches.ts'
 import { panelMode } from './panel.ts'
 import { summarizeCodebase } from './codebase.ts'
 
@@ -145,10 +146,68 @@ describe('plan enrichment', () => {
 })
 
 describe('planning run', () => {
-  it('reports the largest context source and skips model calls when the budget is exceeded', async () => {
+  it('plans an oversized requirements document in parts and merges every part', async () => {
     const input = loginGenerationInput()
     input.project.plan.framework = 'react'
-    input.project.documents.push({ id: 'large-requirements', name: 'requirements.md', text: 'R'.repeat(121_000) })
+    const text = 'R'.repeat(121_000)
+    input.project.documents.push({ id: 'large-requirements', name: 'requirements.md', text })
+    const original = JSON.parse(planFacts(input, compilePlanModel(input))) as { design?: { frames?: { contract?: { nodes?: unknown[][] } }[] }[] }
+    const originalIds = (original.design ?? []).flatMap((screen) => (screen.frames ?? []).flatMap((frame) => (frame.contract?.nodes ?? []).map((row) => String(row[0]))))
+    const gapTexts: string[] = []
+    const gapNodeIds: string[] = []
+    let calls = 0
+    let partCount = 0
+    const result = await runPlanning({
+      input,
+      session: null,
+      action: 'continue',
+      complete: async (messages) => {
+        calls += 1
+        const system = messages[0]?.content ?? ''
+        const user = messages[1]?.content ?? ''
+        assert.match(system, /Other parts are sent separately and merged/)
+        const part = user.match(/Part (\d+) of (\d+)/)
+        assert.ok(part)
+        partCount = Number(part[2])
+        if (!system.includes('review a plan')) assert.ok(user.length <= PLANNING_FACT_LIMIT, `Part prompt used ${user.length} characters.`)
+        if (system.includes('missing project information')) {
+          const parsed = JSON.parse(user.slice(user.indexOf('\n\n') + 2)) as { documents?: { name?: string; text?: string }[]; design?: { frames?: { contract?: { nodes?: unknown[][] } }[] }[] }
+          gapTexts.push(parsed.documents?.find((document) => document.name === 'requirements.md')?.text ?? '')
+          gapNodeIds.push(...(parsed.design ?? []).flatMap((screen) => (screen.frames ?? []).flatMap((frame) => (frame.contract?.nodes ?? []).map((row) => String(row[0])))))
+          return { ok: true, body: { gaps: [] } }
+        }
+        if (system.includes('grounded project understanding')) {
+          return { ok: true, body: { summary: [{ text: `Understood part ${part[1]}`, kind: 'fact', sources: ['screen:screen-login'] }] } }
+        }
+        if (system.includes('architecture details')) {
+          return { ok: true, body: { decisions: [{ topic: 'routing', choice: `Choice ${part[1]}`, reasoning: 'Login uses /login.', alternatives: [`Alt ${part[1]}`], sources: ['screen:screen-login'] }] } }
+        }
+        assert.match(user, /Proposed draft/)
+        return { ok: true, body: { notes: [] } }
+      }
+    })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.publish, true)
+    assert.ok(partCount >= 2)
+    assert.equal(calls, partCount * 4)
+    assert.equal(gapTexts.join(''), text)
+    assert.deepEqual(gapNodeIds, originalIds)
+    const summaries = result.model?.enrichment?.summary.map((statement) => statement.text) ?? []
+    for (let index = 1; index <= partCount; index += 1) assert.ok(summaries.includes(`Understood part ${index}`))
+    const decision = result.model?.enrichment?.decisions.find((item) => item.topic === 'routing')
+    assert.match(decision?.choice ?? '', /Choice 1/)
+    assert.match(decision?.choice ?? '', new RegExp(`Choice ${partCount}`))
+    const details = result.events.filter((event) => event.stage === 'architecture').map((event) => event.detail)
+    assert.ok(details.includes(`part 1 of ${partCount}`))
+    assert.ok(details.includes(`part ${partCount} of ${partCount}`))
+  })
+
+  it('does not call the model when one design row cannot fit', async () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const node = input.design?.nodes['2:2']
+    assert.ok(node)
+    node.text = 'N'.repeat(130_000)
     let calls = 0
     const result = await runPlanning({
       input,
@@ -156,13 +215,11 @@ describe('planning run', () => {
       action: 'continue',
       complete: async () => {
         calls += 1
-        return { ok: false, message: 'The model should not be called for oversized context.' }
+        return { ok: false, message: 'The model should not be called.' }
       }
     })
     assert.equal(calls, 0)
     assert.match(result.message, /Planning context is too large/)
-    assert.match(result.message, /Largest source: requirements documents/)
-    assert.match(result.message, /Shorten the attached requirements documents/)
     assert.match(result.message, /No evidence was removed/)
     assert.equal(result.session.failedStage?.stage, 'architecture')
   })
@@ -193,6 +250,7 @@ describe('planning run', () => {
       assert.match(messages[1]!.content, /Login collects email/)
       return { ok: false, message: 'Review unavailable.' }
     } })
+    assert.equal(call, 4)
     assert.equal(result.publish, false)
     assert.equal(result.session.failedStage?.stage, 'review')
   })
@@ -208,25 +266,30 @@ describe('planning run', () => {
     assert.equal(calls, 0)
     assert.equal(paused.session.status, 'awaiting_clarification')
     assert.equal(paused.publish, false)
+    let plannedCalls = 0
     const planned = await runPlanning({
       input,
       session: paused.session,
       knowledge: paused.knowledge,
       action: 'continue',
-      complete: async () => ({
-        ok: true,
-        body: {
-          summary: [{ text: 'Login collects an email and a password.', kind: 'fact', sources: ['screen:screen-login'] }],
-          decisions: [{
-            topic: 'routing',
-            choice: 'One route per screen.',
-            reasoning: 'Login uses /login.',
-            alternatives: [],
-            sources: ['screen:screen-login']
-          }]
+      complete: async () => {
+        plannedCalls += 1
+        return {
+          ok: true,
+          body: {
+            summary: [{ text: 'Login collects an email and a password.', kind: 'fact', sources: ['screen:screen-login'] }],
+            decisions: [{
+              topic: 'routing',
+              choice: 'One route per screen.',
+              reasoning: 'Login uses /login.',
+              alternatives: [],
+              sources: ['screen:screen-login']
+            }]
+          }
         }
-      })
+      }
     })
+    assert.equal(plannedCalls, 4)
     assert.equal(planned.code, 0, planned.message)
     assert.equal(planned.session.status, 'awaiting_approval')
     assert.match(planned.documents?.['PROJECT_SPEC.md'] ?? '', /Framework: React/)

@@ -25,6 +25,7 @@ const VISION_TIMEOUT_MS = 180_000
 const GENERATION_FIRST_BYTE_MS = 180_000
 const GENERATION_IDLE_MS = 90_000
 const GENERATION_DEADLINE_MS = 900_000
+const PLANNING_FIRST_BYTE_MS = GENERATION_DEADLINE_MS
 const DEFAULT_MODEL = 'qwen2.5:14b'
 export const GENERATION_MODEL = 'glm-4.7-flash'
 export const GENERATION_NUM_CTX = 32_768
@@ -97,17 +98,19 @@ function toolCall(value: Record<string, unknown>): ModelTurn['tool'] | null {
 
 export async function completeJson(
   messages: { role: string; content: string }[],
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  wait: GenerationWait = {}
 ): Promise<{ ok: true; body: unknown; usage?: { prompt: number; completion: number } } | { ok: false; message: string }> {
-  const first = await jsonTurn(messages, fetchImpl)
+  const first = await jsonTurn(messages, fetchImpl, wait)
   if (first.ok || !first.retry) return first.ok ? first : { ok: false, message: first.message }
-  const second = await jsonTurn([...messages, { role: 'user', content: `The previous response was rejected: ${first.message}` }], fetchImpl)
+  const second = await jsonTurn([...messages, { role: 'user', content: `The previous response was rejected: ${first.message}` }], fetchImpl, wait)
   return second.ok ? second : { ok: false, message: second.message }
 }
 
 async function jsonTurn(
   messages: { role: string; content: string }[],
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  wait: GenerationWait
 ): Promise<{ ok: true; body: unknown; usage?: { prompt: number; completion: number } } | { ok: false; message: string; retry: boolean }> {
   const provider = readAIProviderConfig()
   if (provider.cloudProvider) {
@@ -125,24 +128,10 @@ async function jsonTurn(
       return { ok: false, message: vertexErrorMessage(error), retry: false }
     }
   }
-  const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
-  let response: Response
+  const streamed = await streamedPlanningJson(messages, fetchImpl, wait)
+  if (!streamed.ok) return streamed
   try {
-    response = await fetchImpl(ENDPOINT, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model, stream: false, format: 'json', messages }),
-      signal: AbortSignal.timeout(TIMEOUT_MS)
-    })
-  } catch (error) {
-    return { ok: false, message: failureMessage(error), retry: false }
-  }
-  if (!response.ok) return { ok: false, message: await httpMessage(response), retry: false }
-  const payload = await response.json().catch(() => null)
-  const content = readContent(payload)
-  if (!content) return { ok: false, message: 'Ollama did not return a plan.', retry: true }
-  try {
-    return { ok: true, body: JSON.parse(stripFences(content)), usage: readUsage(payload) }
+    return { ok: true, body: JSON.parse(stripFences(streamed.content)), usage: streamed.usage }
   } catch {
     return { ok: false, message: 'The plan draft could not be read.', retry: true }
   }
@@ -158,7 +147,8 @@ function readUsage(payload: unknown): { prompt: number; completion: number } | u
 
 export async function completePlanDraft(
   messages: { role: string; content: string }[],
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  wait: GenerationWait = {}
 ): Promise<{ ok: true; body: unknown } | { ok: false; message: string }> {
   const provider = readAIProviderConfig()
   if (provider.cloudProvider) {
@@ -176,23 +166,10 @@ export async function completePlanDraft(
       return { ok: false, message: vertexErrorMessage(error) }
     }
   }
-  const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
-  let response: Response
+  const streamed = await streamedPlanningJson(messages, fetchImpl, wait)
+  if (!streamed.ok) return { ok: false, message: streamed.message }
   try {
-    response = await fetchImpl(ENDPOINT, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model, stream: false, format: 'json', messages }),
-      signal: AbortSignal.timeout(TIMEOUT_MS)
-    })
-  } catch (error) {
-    return { ok: false, message: failureMessage(error) }
-  }
-  if (!response.ok) return { ok: false, message: await httpMessage(response) }
-  const content = readContent(await response.json().catch(() => null))
-  if (!content) return { ok: false, message: 'Ollama did not return a plan.' }
-  try {
-    return { ok: true, body: JSON.parse(stripFences(content)) }
+    return { ok: true, body: JSON.parse(stripFences(streamed.content)) }
   } catch {
     return { ok: false, message: 'The plan draft could not be read.' }
   }
@@ -263,10 +240,10 @@ export async function completeGenerationTurn(
       signal: controller.signal
     }), controller.signal)
     if (!response.ok) return { message: await httpMessage(response), failed: true }
-    const content = await readChatStream(response, controller.signal, bump)
-    if (!content) return { message: 'Ollama did not return a generation tool call.', failed: true }
+    const read = await readChatStream(response, controller.signal, bump)
+    if (!read.content) return { message: 'Ollama did not return a generation tool call.', failed: true }
     try {
-      return parseGenerationTurn(JSON.parse(stripFences(content))) ?? { message: 'Ollama did not return a generation tool call.', failed: true }
+      return parseGenerationTurn(JSON.parse(stripFences(read.content))) ?? { message: 'Ollama did not return a generation tool call.', failed: true }
     } catch {
       return { message: 'Ollama did not return a generation tool call.', failed: true }
     }
@@ -1024,12 +1001,64 @@ function untilAbort<T>(work: Promise<T>, signal: AbortSignal, onAbort?: () => vo
   })
 }
 
-async function readChatStream(response: Response, signal: AbortSignal, onBytes: () => void): Promise<string | null> {
+async function streamedPlanningJson(
+  messages: { role: string; content: string }[],
+  fetchImpl: typeof fetch,
+  wait: GenerationWait
+): Promise<{ ok: true; content: string; usage?: { prompt: number; completion: number } } | { ok: false; message: string; retry: boolean }> {
+  const model = process.env.OLLAMA_MODEL?.trim() || DEFAULT_MODEL
+  const firstByteMs = wait.firstByteMs ?? PLANNING_FIRST_BYTE_MS
+  const idleMs = wait.idleMs ?? GENERATION_IDLE_MS
+  const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
+  const controller = new AbortController()
+  const started = Date.now()
+  let timer = setTimeout(() => controller.abort(), Math.min(firstByteMs, deadlineMs))
+  const onParentAbort = () => controller.abort()
+  wait.signal?.addEventListener('abort', onParentAbort, { once: true })
+  if (wait.signal?.aborted) controller.abort()
+  const bump = () => {
+    clearTimeout(timer)
+    const remaining = deadlineMs - (Date.now() - started)
+    if (remaining <= 0) {
+      controller.abort()
+      return
+    }
+    timer = setTimeout(() => controller.abort(), Math.min(idleMs, remaining))
+  }
+  try {
+    const response = await untilAbort(fetchImpl(ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, stream: true, format: 'json', think: false, keep_alive: '30m', messages }),
+      signal: controller.signal
+    }), controller.signal)
+    if (!response.ok) return { ok: false, message: await httpMessage(response), retry: false }
+    const read = await readChatStream(response, controller.signal, bump)
+    if (!read.content) return { ok: false, message: 'Ollama did not return a plan.', retry: true }
+    return { ok: true, content: read.content, usage: read.usage }
+  } catch (error) {
+    if (controller.signal.aborted) return { ok: false, message: failureMessage(timeoutError()), retry: false }
+    return { ok: false, message: failureMessage(error), retry: false }
+  } finally {
+    clearTimeout(timer)
+    wait.signal?.removeEventListener('abort', onParentAbort)
+  }
+}
+
+async function readChatStream(response: Response, signal: AbortSignal, onBytes: () => void): Promise<{ content: string | null; usage?: { prompt: number; completion: number } }> {
   const reader = response.body?.getReader()
-  if (!reader) return readContent(await untilAbort(response.json().catch(() => null), signal))
+  if (!reader) {
+    const payload = await untilAbort(response.json().catch(() => null), signal)
+    return { content: readContent(payload), usage: readUsage(payload) }
+  }
   const decoder = new TextDecoder()
   let buffer = ''
   let content = ''
+  let usage: { prompt: number; completion: number } | undefined
+  const accept = (fields: { content: string; usage?: { prompt: number; completion: number } }) => {
+    content += fields.content
+    if (fields.usage) usage = fields.usage
+  }
   try {
     while (true) {
       const step = await untilAbort(reader.read(), signal, () => {
@@ -1040,34 +1069,40 @@ async function readChatStream(response: Response, signal: AbortSignal, onBytes: 
       buffer += decoder.decode(step.value, { stream: true })
       const taken = takeLines(buffer)
       buffer = taken.rest
-      content += taken.content
+      accept(taken)
     }
   } finally {
     reader.releaseLock()
   }
   buffer += decoder.decode()
-  if (buffer.trim()) content += streamPiece(buffer)
+  if (buffer.trim()) accept(streamFields(buffer))
   const text = content.trim()
-  return text || null
+  return { content: text || null, usage }
 }
 
-function takeLines(buffer: string): { rest: string; content: string } {
+function takeLines(buffer: string): { rest: string; content: string; usage?: { prompt: number; completion: number } } {
   const lines = buffer.split('\n')
   const rest = lines.pop() ?? ''
   let content = ''
-  for (const line of lines) content += streamPiece(line)
-  return { rest, content }
+  let usage: { prompt: number; completion: number } | undefined
+  for (const line of lines) {
+    const fields = streamFields(line)
+    content += fields.content
+    if (fields.usage) usage = fields.usage
+  }
+  return { rest, content, usage }
 }
 
-function streamPiece(line: string): string {
+function streamFields(line: string): { content: string; usage?: { prompt: number; completion: number } } {
   const trimmed = line.trim()
-  if (!trimmed) return ''
+  if (!trimmed) return { content: '' }
   try {
     const payload = JSON.parse(trimmed) as unknown
-    if (!isRecord(payload) || !isRecord(payload.message) || typeof payload.message.content !== 'string') return ''
-    return payload.message.content
+    const usage = readUsage(payload)
+    if (!isRecord(payload) || !isRecord(payload.message) || typeof payload.message.content !== 'string') return { content: '', usage }
+    return { content: payload.message.content, usage }
   } catch {
-    return ''
+    return { content: '' }
   }
 }
 
