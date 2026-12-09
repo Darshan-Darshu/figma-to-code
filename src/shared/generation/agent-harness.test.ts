@@ -12,6 +12,7 @@ import { compileBlueprint } from './blueprint.ts'
 import { taskContext } from './context.ts'
 import type { ToolResult } from './protocol.ts'
 import { readCursorPlan, cursorPlanError } from './planning-tools.ts'
+import type { GenerationTask, TaskContext } from './types.ts'
 
 const MEASURED = JSON.stringify([{ nodeId: '2:2', x: 10, y: 20, width: 80, height: 24, fontSize: '16px' }])
 const WIDE = JSON.stringify([{ nodeId: '2:2', x: 10, y: 20, width: 200, height: 24, fontSize: '16px' }])
@@ -1312,6 +1313,8 @@ Edit src/App.tsx for screen:portfolio.
     assert.equal(result.code, 0, result.message)
     assert.match(result.message, /plan checks passed/)
     assert.equal(workerTools.includes('measure_screen'), false)
+    assert.equal(workerTools.includes('get_nodes'), false)
+    assert.equal(workerTools.includes('get_screen'), false)
     assert.equal(result.state.messages.some((message) => message.name === 'measure_screen'), false)
     assert.match(shells.join('\n'), /npm test/)
     assert.match(shells.join('\n'), /npm run\nbuild/)
@@ -1343,6 +1346,171 @@ Edit src/App.tsx for screen:portfolio.
     assert.equal(result.code, 0, result.message)
     assert.equal(urls.some((url) => url.includes('/login')), true)
     assert.equal(urls.some((url) => url.includes('/reset')), false)
+  })
+
+  it('returns every cited screen and operation from one section', () => {
+    const plan = `---
+name: Both
+overview: Build both screens.
+todos:
+  - id: both-screens
+    content: Build both screens
+    status: pending
+---
+## Decisions
+Use React.
+## Both screens
+screen:screen-login
+screen:screen-reset
+operation:op-login
+## Tests
+- both render
+`
+    const todos = readCursorPlan(plan)
+    assert.ok(todos)
+    assert.deepEqual(todos[0]!.screenIds, ['screen-login', 'screen-reset'])
+    assert.deepEqual(todos[0]!.operationIds, ['op-login'])
+    assert.equal(todos[0]!.screenId, 'screen-login')
+  })
+
+  it('reads the design doc and cited screen, and rejects another screen and a docs edit', async () => {
+    const ready = setup()
+    const login = ready.spec.screens[0]
+    assert.ok(login)
+    ready.spec.screens.push({ ...login, id: 'screen-reset', name: 'Reset', route: '/reset' })
+    const sample = ready.graph.tasks.find((task) => task.screenId === 'screen-login')
+    assert.ok(sample)
+    const resetTask: GenerationTask = { ...sample, id: 'reset-screen', title: 'Reset', screenId: 'screen-reset', files: ['src/auth/reset.tsx'], operationIds: [] }
+    ready.graph.tasks.push(resetTask)
+    let prompt = ''
+    let workerTools: string[] = []
+    const box = harness(async (messages, tools) => {
+      const names = tools.map((tool) => tool.function.name)
+      const text = messages.map((message) => message.content).join('\n')
+      if (!prompt && text.includes('Implement todo login-ui')) {
+        prompt = text
+        workerTools = names
+      }
+      const wroteLogin = messages.some((message) => message.toolCallId === 'write-login')
+      const rejectedDocs = messages.some((message) => message.content.includes('Rejected docs/planning/implementation-plan.md'))
+      const rejectedScreen = messages.some((message) => message.role === 'tool' && message.name === 'get_nodes' && message.content.includes('Rejected screen-reset'))
+      const readDesign = messages.some((message) => message.role === 'tool' && message.name === 'get_nodes' && message.toolCallId === 'nodes-login')
+      if (!rejectedScreen) return turn([call('get_nodes', { screenId: 'screen-reset', parentId: '' }, 'nodes-reset')])
+      if (!readDesign) return turn([call('get_nodes', { screenId: 'screen-login', parentId: '' }, 'nodes-login')])
+      if (!rejectedDocs) return turn([call('write_file', { path: 'docs/planning/implementation-plan.md', contents: '# changed\n' }, 'write-docs')])
+      if (!messages.some((message) => message.toolCallId === 'write-reset')) return turn([call('write_file', { path: 'src/auth/reset.tsx', contents: 'export {}\n' }, 'write-reset')])
+      if (!wroteLogin) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}\n' }, 'write-login')])
+      return { content: '', toolCalls: [], failed: true, message: 'stop' }
+    }, undefined, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(prompt, /docs\/planning\/implementation-plan\.md/)
+    assert.match(prompt, /docs\/specs\/design-specification\.md/)
+    assert.match(prompt, /src\/auth\/login\.tsx/)
+    assert.match(prompt, /only for screen-login/)
+    assert.equal(workerTools.includes('get_nodes'), true)
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /Rejected screen-reset/)
+    assert.match(result.state.messages.find((message) => message.toolCallId === 'nodes-login')?.content ?? '', /Unknown section|Email|region/)
+    assert.equal(result.state.messages.find((message) => message.toolCallId === 'nodes-login')?.content.includes('Repository exploration is paused'), false)
+    assert.equal(result.state.screenEdits, 1)
+    assert.equal(result.state.messages.some((message) => message.content.includes('Rejected docs/planning/implementation-plan.md')), true)
+  })
+
+  it('loads task context by the cited screen and starts without context for other tasks', async () => {
+    const ready = setup()
+    const screenTask = ready.graph.tasks.find((task) => task.screenId === 'screen-login')
+    assert.ok(screenTask)
+    assert.notEqual(screenTask.id, 'login-ui')
+    const context: TaskContext = {
+      projectRules: ['Keep the cited login rule.'],
+      task: screenTask,
+      requirements: [],
+      screenSpecifications: [],
+      designReferences: [],
+      apiContracts: [{ id: 'op-login', name: 'Login', method: 'POST', path: '/api/auth/login', parameters: [], requestFields: ['email'], successStatuses: [200], errorStatuses: [] }],
+      relevantComponents: [],
+      existingFiles: [],
+      dependencyOutputs: [],
+      acceptanceCriteria: ['Shows Email'],
+      adapterRules: []
+    }
+    let prompt = ''
+    const box = harness(async (messages) => {
+      prompt = messages.map((message) => message.content).join('\n')
+      return { content: '', toolCalls: [], failed: true, message: 'stop' }
+    }, undefined, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({
+      ...ready,
+      config: { ...ready.config, artifactId: 'plan-artifact' },
+      contexts: { [screenTask.id]: context },
+      cursorPlan: loginTodoPlan(),
+      state: { ...emptyAgentState(), emptyBuild: true },
+      io: box.io
+    })
+    assert.match(prompt, /Keep the cited login rule/)
+    assert.match(prompt, /POST \/api\/auth\/login/)
+    assert.match(prompt, /Shows Email/)
+    assert.equal(prompt.includes('No task context for screen:screen-login'), false)
+    assert.doesNotMatch(result.message, /planning context is missing/)
+  })
+
+  it('keeps plan docs and the cited screen readable while exploration is paused', async () => {
+    const ready = setup()
+    const reads: string[] = []
+    const box = harness(async (messages) => {
+      const paused = messages.some((message) => message.content.includes('Repository exploration is paused'))
+      const design = messages.some((message) => message.toolCallId === 'design-doc')
+      const nodes = messages.some((message) => message.toolCallId === 'cited-nodes')
+      if (!design) return turn([call('read_file', { path: 'docs/specs/design-specification.md' }, 'design-doc')])
+      if (!nodes) return turn([call('get_nodes', { screenId: 'screen-login' }, 'cited-nodes')])
+      if (!paused) return turn([call('read_file', { path: 'src/unrelated.ts' }, 'other-file')])
+      return { content: '', toolCalls: [], failed: true, message: 'stop' }
+    }, (name, input) => {
+      if (name === 'read_file') reads.push(input.path ?? '')
+      return null
+    })
+    const state = readAgentState({
+      emptyBuild: true,
+      agentActiveScreen: 'login-ui',
+      agentIteration: 8,
+      agentMessages: [{ role: 'user', content: 'earlier' }]
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state, io: box.io })
+    assert.deepEqual(reads, ['docs/specs/design-specification.md'])
+    assert.match(result.state.messages.find((message) => message.toolCallId === 'cited-nodes')?.content ?? '', /Unknown section|Email/)
+    assert.match(result.state.messages.find((message) => message.toolCallId === 'other-file')?.content ?? '', /Repository exploration is paused/)
+  })
+
+  it('repairs a screen todo against the cited screen id', async () => {
+    const ready = setup()
+    const urls: string[] = []
+    let tools: string[] = []
+    const box = harness(async (messages, available) => {
+      tools = available.map((tool) => tool.function.name)
+      const text = messages.map((message) => message.content).join('\n')
+      if (!text.includes('Rejected login-ui')) return turn([call('browser_open', { screenId: 'login-ui' }, 'open-todo')])
+      if (!text.includes('matches the Figma reference') && !messages.some((message) => message.toolCallId === 'measure-cited')) {
+        return turn([call('measure_screen', { screenId: 'screen-login' }, 'measure-cited')])
+      }
+      if (!messages.some((message) => message.toolCallId === 'open-cited')) return turn([call('browser_open', { screenId: 'screen-login' }, 'open-cited')])
+      return { content: '', toolCalls: [], failed: true, message: 'stop' }
+    }, (name, input) => {
+      if (name === 'browser' && input.action === 'open') urls.push(input.url ?? '')
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    await runAgentHarness({
+      ...ready,
+      cursorPlan: loginTodoPlan(),
+      state: {
+        ...emptyAgentState(),
+        emptyBuild: true,
+        screenNotes: [{ screenId: 'login-ui', status: 'fail', note: 'layout', attempts: 1 }]
+      },
+      io: box.io
+    })
+    assert.equal(tools.includes('get_nodes'), true)
+    assert.equal(tools.includes('browser_open'), true)
+    assert.equal(urls.some((url) => url.includes('/login')), true)
+    assert.equal(urls.some((url) => url.includes('login-ui')), false)
   })
 })
 

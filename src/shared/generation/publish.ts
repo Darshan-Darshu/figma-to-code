@@ -2,7 +2,7 @@ import { cp, lstat, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 
-const PLAN_DOCS = ['PROJECT_SPEC.md', 'specs', 'architecture', 'planning']
+const PLAN_DOCS = ['PROJECT_SPEC.md', 'specs', 'architecture', 'planning', 'generation']
 
 export async function planDocumentPath(target: string, name: string): Promise<string> {
   if (!name.endsWith('.md') || name.split(/[\\/]/).some((part) => !part || part === '..' || part === '.') || path.isAbsolute(name)) {

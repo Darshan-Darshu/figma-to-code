@@ -140,7 +140,7 @@ export const BROWSER_TOOLS: ToolDefinition[] = [
   }, ['selector', 'value'])
 ]
 
-const REPAIR_NAMES = new Set(['read_file', 'edit_file', 'read_region', 'measure_screen', 'report_phase', 'attempt_completion', 'browser_open', 'browser_text', 'browser_click', 'browser_fill'])
+const REPAIR_NAMES = new Set(['read_file', 'edit_file', 'get_screen', 'get_nodes', 'get_tokens', 'read_region', 'measure_screen', 'report_phase', 'attempt_completion', 'browser_open', 'browser_text', 'browser_click', 'browser_fill'])
 
 export function repairTools(): ToolDefinition[] {
   return [...AGENT_TOOLS, ...BROWSER_TOOLS].filter((item) => REPAIR_NAMES.has(item.function.name))

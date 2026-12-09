@@ -329,6 +329,8 @@ export interface CursorTodo {
   content: string
   section: string
   screenId: string | null
+  screenIds: string[]
+  operationIds: string[]
   check: string
   files: string[]
 }
@@ -342,11 +344,17 @@ export function readCursorPlan(markdown: string): CursorTodo[] | null {
   return parsed.todos.map((todo, index) => {
     const block = steps[index]
     const section = `## ${block?.title ?? ''}\n${block?.text ?? ''}`.trim()
-    const screenId = section.match(/\bscreen:([A-Za-z0-9_.:/#-]*[A-Za-z0-9_/#-])/)?.[1] ?? null
+    const screenIds = citedValues(section, 'screen')
+    const operationIds = citedValues(section, 'operation')
     const check = section.match(/^Check:\s*(.+)$/m)?.[1]?.trim() ?? ''
     const files = [...new Set([...section.matchAll(/(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+/g)].map((match) => match[0]))]
-    return { id: todo.id, content: todo.content, section, screenId, check, files }
+    return { id: todo.id, content: todo.content, section, screenId: screenIds[0] ?? null, screenIds, operationIds, check, files }
   })
+}
+
+function citedValues(section: string, kind: string): string[] {
+  const found = section.matchAll(new RegExp(`\\b${kind}:([A-Za-z0-9_.:/#-]*[A-Za-z0-9_/#-])`, 'g'))
+  return [...new Set([...found].map((match) => match[1] ?? '').filter(Boolean))]
 }
 
 function citations(markdown: string): string[] {
