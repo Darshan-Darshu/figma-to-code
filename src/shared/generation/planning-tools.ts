@@ -291,6 +291,30 @@ function planSections(body: string): { title: string; text: string }[] {
   })
 }
 
+export interface CursorTodo {
+  id: string
+  content: string
+  section: string
+  screenId: string | null
+  check: string
+  files: string[]
+}
+
+export function readCursorPlan(markdown: string): CursorTodo[] | null {
+  const parsed = parseFrontmatter(markdown)
+  if ('error' in parsed) return null
+  const steps = planSections(parsed.body).filter((block) => block.title !== 'Decisions' && block.title !== 'Tests')
+  if (steps.length !== parsed.todos.length) return null
+  return parsed.todos.map((todo, index) => {
+    const block = steps[index]
+    const section = `## ${block?.title ?? ''}\n${block?.text ?? ''}`.trim()
+    const screenId = section.match(/\bscreen:([A-Za-z0-9_.:/#-]*[A-Za-z0-9_/#-])/)?.[1] ?? null
+    const check = section.match(/^Check:\s*(.+)$/m)?.[1]?.trim() ?? ''
+    const files = [...new Set([...section.matchAll(/(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+/g)].map((match) => match[0]))]
+    return { id: todo.id, content: todo.content, section, screenId, check, files }
+  })
+}
+
 function citations(markdown: string): string[] {
   const found = markdown.matchAll(/\b(screen|document|operation|file|node):([A-Za-z0-9_.:/#-]*[A-Za-z0-9_/#-])/g)
   return [...new Set([...found].map((match) => `${match[1]}:${match[2]}`))]

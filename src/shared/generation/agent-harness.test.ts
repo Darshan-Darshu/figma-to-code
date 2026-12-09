@@ -1107,6 +1107,202 @@ describe('agent tool helpers', () => {
   })
 })
 
+describe('runAgentHarness plan file', () => {
+  it('gives the lead the first todo id from a two-todo plan', async () => {
+    const ready = setup()
+    let instruction = ''
+    const box = harness(async (messages) => {
+      if (!instruction) instruction = messages.map((message) => message.content).join('\n')
+      return { content: '', toolCalls: [], failed: true, message: 'stop' }
+    }, undefined, emptyAgentState(), { autoLead: false })
+    await runAgentHarness({ ...ready, cursorPlan: twoTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(instruction, /Next todo: login-ui/)
+    assert.doesNotMatch(instruction, /Next todo: session-check/)
+    assert.doesNotMatch(instruction, /Next screen:/)
+  })
+
+  it('rejects a screen todo until measure_screen passes, then starts the next todo', async () => {
+    const ready = setup()
+    let brief = ''
+    let workerTools: string[] = []
+    const box = harness(async (messages, tools) => {
+      const names = tools.map((tool) => tool.function.name)
+      const text = messages.map((message) => message.content).join('\n')
+      if (names.includes('run_phase')) {
+        const next = [...text.matchAll(/Next todo: (\S+)/g)].at(-1)?.[1] ?? ''
+        if (next !== 'login-ui') return { content: '', toolCalls: [], failed: true, message: 'second todo' }
+        return turn([call('run_phase', { screenId: next, brief: 'ignored' })])
+      }
+      if (!brief) {
+        brief = text
+        workerTools = names
+      }
+      const wrote = messages.some((message) => message.role === 'tool' && message.name === 'write_file')
+      const reported = messages.some((message) => message.role === 'tool' && message.name === 'report_phase')
+      const measured = messages.some((message) => message.role === 'tool' && message.name === 'measure_screen' && message.content.includes('matches the Figma reference'))
+      if (!wrote) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}\n' }, 'write-login')])
+      if (!reported) return turn([call('report_phase', { summary: 'early' }, 'report-early')])
+      if (!measured) return turn([call('measure_screen', { screenId: 'screen-login' }, 'measure-login')])
+      return turn([call('report_phase', { summary: 'done' }, 'report-done')])
+    }, undefined, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: twoTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(brief, /src\/auth\/login\.tsx/)
+    assert.doesNotMatch(brief, /src\/auth\/session\.ts/)
+    assert.equal(workerTools.includes('measure_screen'), true)
+    assert.equal(workerTools.includes('get_nodes'), true)
+    assert.equal(workerTools.includes('get_tokens'), true)
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /Call measure_screen for screen-login before report_phase/)
+    const next = result.state.leadMessages.map((message) => message.content).filter((content) => content.startsWith('Next todo:'))
+    assert.deepEqual(next, ['Next todo: login-ui', 'Next todo: session-check'])
+  })
+
+  it('finishes a document-only todo on the build without measure_screen', async () => {
+    const ready = setup()
+    const browser: string[] = []
+    const shells: string[] = []
+    let workerTools: string[] = []
+    const box = harness(async (messages, tools) => {
+      const names = tools.map((tool) => tool.function.name)
+      if (names.includes('run_phase')) {
+        const next = messages.map((message) => message.content).join('\n').match(/Next todo: (\S+)/)?.[1] ?? ''
+        return turn([call('run_phase', { screenId: next, brief: '' })])
+      }
+      workerTools = names
+      const wrote = messages.some((message) => message.role === 'tool' && message.name === 'write_file')
+      if (!wrote) return turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}\n' }, 'write-session')])
+      return turn([call('report_phase', { summary: 'done' }, 'report-session')])
+    }, (name, input) => {
+      if (name === 'shell') shells.push(`${input.command} ${input.args}`)
+      if (name === 'browser' && input.action !== 'stop') browser.push(`${input.action} ${input.url ?? ''}`)
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.match(result.message, /plan checks passed/)
+    assert.equal(workerTools.includes('measure_screen'), false)
+    assert.equal(result.state.messages.some((message) => message.name === 'measure_screen'), false)
+    assert.match(shells.join('\n'), /npm test/)
+    assert.match(shells.join('\n'), /npm run\nbuild/)
+    assert.deepEqual(browser, [])
+  })
+
+  it('measures only the screens the plan cited', async () => {
+    const ready = setup()
+    const login = ready.spec.screens[0]
+    assert.ok(login)
+    ready.spec.screens.push({ ...login, id: 'screen-reset', name: 'Reset', route: '/reset' })
+    const urls: string[] = []
+    const box = harness(async (messages, tools) => {
+      const names = tools.map((tool) => tool.function.name)
+      if (names.includes('run_phase')) {
+        const next = messages.map((message) => message.content).join('\n').match(/Next todo: (\S+)/)?.[1] ?? ''
+        return turn([call('run_phase', { screenId: next, brief: '' })])
+      }
+      const wrote = messages.some((message) => message.role === 'tool' && message.name === 'write_file')
+      const measured = messages.some((message) => message.role === 'tool' && message.name === 'measure_screen' && message.content.includes('matches the Figma reference'))
+      if (!wrote) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}\n' }, 'write-login')])
+      if (!measured) return turn([call('measure_screen', { screenId: 'screen-login' }, 'measure-login')])
+      return turn([call('report_phase', { summary: 'done' }, 'report-login')])
+    }, (name, input) => {
+      if (name === 'browser' && input.action === 'open') urls.push(input.url ?? '')
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(urls.some((url) => url.includes('/login')), true)
+    assert.equal(urls.some((url) => url.includes('/reset')), false)
+  })
+})
+
+function twoTodoPlan(): string {
+  return `---
+name: Login
+overview: Ship the login flow.
+todos:
+  - id: login-ui
+    content: Build the login screen
+    status: pending
+  - id: session-check
+    content: Cover the login test
+    status: pending
+---
+
+## Decisions
+
+Use the approved React app.
+
+## Login screen
+
+screen:screen-login
+Route /login
+Visible text Email
+Files: src/auth/login.tsx
+Check: measure screen:screen-login
+
+## Session check
+
+Files: src/auth/session.ts
+Check: npm test
+
+## Tests
+
+- login renders Email
+`
+}
+
+function loginTodoPlan(): string {
+  return `---
+name: Login
+overview: Ship the login screen.
+todos:
+  - id: login-ui
+    content: Build the login screen
+    status: pending
+---
+
+## Decisions
+
+Use the approved React app.
+
+## Login screen
+
+screen:screen-login
+Route /login
+Visible text Email
+Files: src/auth/login.tsx
+Check: measure screen:screen-login
+
+## Tests
+
+- login renders Email
+`
+}
+
+function documentPlan(): string {
+  return `---
+name: Session
+overview: Save the session.
+todos:
+  - id: session-check
+    content: Cover the login test
+    status: pending
+---
+
+## Decisions
+
+Keep the React app.
+
+## Session check
+
+Files: src/auth/session.ts
+Check: npm test
+
+## Tests
+
+- npm test covers the session
+`
+}
+
 function bloatedHistory(body: string): AgentMessage[] {
   const messages: AgentMessage[] = [{ role: 'system', content: 'system prompt' }]
   for (let index = 0; index < 8; index += 1) {

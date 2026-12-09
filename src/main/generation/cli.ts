@@ -604,6 +604,7 @@ async function runSessionCommand(
     graph: stored.graph,
     contexts: artifact ? Object.fromEntries(stored.graph.tasks.map((task) => [task.id, taskContext(artifact.model, task.id) ?? undefined])) : Object.fromEntries(await Promise.all(stored.graph.tasks.map(async (task) => [task.id, await readContext(blueprint, task.id)]))),
     planning: artifact ? { artifactId: artifact.id, enrichment: artifact.model.enrichment, knowledge: artifact.model.knowledge, requirements: artifact.model.requirements } : undefined,
+    cursorPlan: artifact?.model.cursorPlan || undefined,
     state: await readAgentFile(target),
     io,
     persist: async (next) => {
