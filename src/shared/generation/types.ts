@@ -365,6 +365,7 @@ export interface PlanModel {
   knowledge?: KnowledgeEntry[]
   enrichment?: PlanEnrichment | null
   codebaseSummary?: string | null
+  cursorPlan?: string | null
   planIdentity?: AnnotationPlanIdentity
   planDelta?: { omitted: string[]; planned: string[] }
 }

@@ -233,6 +233,7 @@ async function runPlanCommand(blueprint: string, target: string, flags: Record<s
     knowledge: await readKnowledgeFile(blueprint),
     action,
     codebase: await readCodebase(target),
+    readCode: (filePath) => readProjectFile(target, filePath),
     complete,
     completeAgent,
     onEvent(event) {
@@ -351,7 +352,42 @@ async function readCodebase(target: string): Promise<CodebaseSnapshot> {
   }
   const entries: string[] = []
   await collectEntries(target, '', 0, entries)
-  return { packageJson, entries }
+  const filePaths: string[] = []
+  await collectFiles(target, '', 0, filePaths)
+  return { packageJson, entries, filePaths }
+}
+
+function readProjectFile(root: string, filePath: string): string | null {
+  const relative = filePath.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!relative || relative.split('/').includes('..')) return null
+  const file = path.resolve(root, relative)
+  const base = path.resolve(root) + path.sep
+  if (file !== path.resolve(root) && !file.startsWith(base)) return null
+  try {
+    return readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+async function collectFiles(root: string, relative: string, depth: number, files: string[]): Promise<void> {
+  if (depth > 4 || files.length >= 80) return
+  let names: { name: string; isDirectory: () => boolean }[] = []
+  try {
+    names = await readdir(path.join(root, relative), { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const entry of names) {
+    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name.startsWith('.')) continue
+    const next = relative ? `${relative}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      await collectFiles(root, next, depth + 1, files)
+      continue
+    }
+    files.push(next)
+    if (files.length >= 80) return
+  }
 }
 
 async function collectEntries(root: string, relative: string, depth: number, entries: string[]): Promise<void> {

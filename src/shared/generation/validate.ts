@@ -8,7 +8,7 @@ export function validatePlan(model: PlanModel, documents: Record<string, string>
 }
 
 function firstFailure(model: PlanModel, documents: Record<string, string>, input: CompileInput): string | null {
-  if (model.spec.screens.length === 0) return 'No screen is ready for generation.'
+  if (model.spec.screens.length === 0 && !model.cursorPlan) return 'No screen is ready for generation.'
   const critical = model.gaps?.find((gap) => gap.severity === 'critical' && gap.needsUser && !gap.accepted)
   if (critical) return critical.description
   if (!model.decisions.framework) return 'Select a framework before approving the plan.'

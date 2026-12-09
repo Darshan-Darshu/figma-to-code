@@ -57,6 +57,7 @@ export async function runPlanning(request: {
   codebase?: CodebaseSnapshot
   complete?: CompleteJson
   completeAgent?: (messages: AgentMessage[], tools: ToolDefinition[]) => Promise<AgentTurn>
+  readCode?: (filePath: string) => string | null
   onEvent?: (event: PlanEvent) => void
 }): Promise<PlanningResult> {
   const events: PlanEvent[] = []
@@ -147,6 +148,7 @@ export async function runPlanning(request: {
   let enrichment: PlanEnrichment | null = null
   let architecture: ArchitectureSlice | null = null
   let notes: string[] = []
+  let cursorPlan = ''
   if (request.completeAgent) {
     const outcome = await runPlanningHarness({
       compileInput: input,
@@ -154,6 +156,7 @@ export async function runPlanning(request: {
       knowledge,
       session,
       codebase: request.codebase,
+      readCode: request.readCode,
       allowed,
       skipHigh,
       completeAgent: request.completeAgent,
@@ -174,6 +177,7 @@ export async function runPlanning(request: {
     enrichment = outcome.enrichment
     architecture = outcome.architecture
     gaps = outcome.gaps
+    cursorPlan = outcome.plan
   } else {
   const complete = request.complete!
   const parts = split.parts
@@ -240,7 +244,7 @@ export async function runPlanning(request: {
   }
   const reviewedEnrichment = combine(enrichment, architecture, notes)
   const codebaseSummary = summarizeCodebase(request.codebase ?? { entries: [] })
-  const model: PlanModel = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: reviewedEnrichment, codebaseSummary: codebaseSummary || null }
+  const model: PlanModel = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: reviewedEnrichment, codebaseSummary: codebaseSummary || null, ...(cursorPlan ? { cursorPlan } : {}) }
   session = { ...session, reviewNotes: notes, codebaseSummary: codebaseSummary || null, enrichment: reviewedEnrichment, projectModelVersion: session.projectModelVersion + 1 }
   session = must(moveSession(session, 'generating_documents'))
   const documents = renderPlanDocuments(model)

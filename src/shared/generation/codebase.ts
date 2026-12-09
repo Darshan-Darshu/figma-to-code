@@ -1,6 +1,8 @@
 export interface CodebaseSnapshot {
   packageJson?: string
   entries: string[]
+  filePaths?: string[]
+  files?: Record<string, string>
 }
 
 export function summarizeCodebase(snapshot: CodebaseSnapshot): string {

@@ -343,6 +343,7 @@ function nonFunctionalText(model: PlanModel): string {
 }
 
 function implementationPlan(model: PlanModel): string {
+  if (model.cursorPlan?.trim()) return model.cursorPlan.endsWith('\n') ? model.cursorPlan : `${model.cursorPlan}\n`
   const lines = ['# Implementation plan', '']
   const identity = identityText(model)
   if (identity) lines.push(identity, '')
