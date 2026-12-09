@@ -112,7 +112,7 @@ describe('plan panel folder mode', () => {
     }), 'approved')
   })
 
-  it('shows approval only in the folder waiting for it', () => {
+  it('keeps a folder ready when it has plan files while another folder is awaiting approval', () => {
     assert.equal(panelMode({
       hasFolder: true,
       hasBlueprint: true,
@@ -127,8 +127,19 @@ describe('plan panel folder mode', () => {
       running: false,
       planned: true,
       folder: oldFolder,
-      status: status({ approved: false, stale: false, sessionStatus: 'awaiting_approval', questions: [], planningFolder: newFolder })
-    }), 'briefing')
+      status: status({ approved: false, ok: true, stale: false, sessionStatus: 'awaiting_approval', questions: [], planningFolder: newFolder })
+    }), 'review')
+  })
+
+  it('shows the ready plan when this folder has plan files and the session no longer matches', () => {
+    assert.equal(panelMode({
+      hasFolder: true,
+      hasBlueprint: true,
+      running: false,
+      planned: true,
+      folder: newFolder,
+      status: status({ approved: false, ok: true, stale: false, sessionStatus: 'initializing', questions: [], planningFolder: null, approvedFolder: null })
+    }), 'review')
   })
 
   it('shows Retry while the failed plan error is still open', () => {

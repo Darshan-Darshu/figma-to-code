@@ -30,12 +30,15 @@ function viewMode(state) {
   if (!state.hasFolder) return 'empty'
   if (!state.status) return 'missing'
   if (state.running) return 'running'
-  if (state.status.stale) return 'stale'
   if (state.error && !sameFolder(state.folder, state.status.approvedFolder)) return 'failed'
   if (state.status.sessionStatus === 'failed') return 'failed'
-  if (state.status.approved && state.planned && sameFolder(state.folder, state.status.approvedFolder)) return 'approved'
   if (sameFolder(state.folder, state.status.activeFolder) && state.status.sessionStatus === 'awaiting_clarification' && state.status.questions.length > 0) return 'questions'
-  if (sameFolder(state.folder, state.status.planningFolder) && state.planned && (state.status.sessionStatus === 'awaiting_approval' || state.status.sessionStatus === 'needs_revision')) return 'review'
+  const revisionHere = state.planned && sameFolder(state.folder, state.status.planningFolder) && (state.status.sessionStatus === 'needs_revision' || state.status.ok === false)
+  if (revisionHere) return 'review'
+  if (state.planned && state.status.stale) return 'stale'
+  if (state.status.approved && state.planned && sameFolder(state.folder, state.status.approvedFolder)) return 'approved'
+  if (state.planned) return 'review'
+  if (state.status.stale) return 'stale'
   return 'briefing'
 }
 
@@ -80,7 +83,7 @@ function body(state, mode) {
   if (mode === 'empty') return '<p>Select the project folder in the Figma app, then open the editor.</p>'
   if (mode === 'missing') return `<p>${escapeHtml(state.error || 'Open this project from the Figma app.')}</p>`
   if (mode === 'running' || mode === 'failed' || mode === 'questions') return notice + activity(state) + failure(state) + (mode === 'questions' ? clarification(state) : '')
-  if (mode === 'review' || mode === 'approved') return notice + activity(state) + planCard(state, mode) + review(state, mode)
+  if (mode === 'review' || mode === 'approved' || (mode === 'stale' && state.planned)) return notice + activity(state) + planCard(state, mode) + review(state, mode)
   return notice + briefing(state)
 }
 
@@ -129,9 +132,12 @@ function failure(state) {
 }
 
 function showPlanCard(state, mode) {
+  if (!state.status) return false
+  if (mode === 'stale') return Boolean(state.planned)
   if (mode === 'approved') return true
-  if (mode !== 'review' || !state.status) return false
-  return state.status.sessionStatus === 'awaiting_approval' && state.status.ok
+  if (mode !== 'review') return false
+  const revisionHere = sameFolder(state.folder, state.status.planningFolder) && (state.status.sessionStatus === 'needs_revision' || state.status.ok === false)
+  return !revisionHere
 }
 
 function planCard(state, mode) {
@@ -231,19 +237,23 @@ function documents(state) {
   return `${lists}${outline ? `<section><h2>On this page</h2>${outline}</section>` : ''}`
 }
 
+function replanButton() {
+  return '<button type="button" class="quiet" data-action="replan">Replan</button>'
+}
+
 function footer(state, mode) {
   const status = state.status
   if (mode === 'empty') return primary('Select project folder', 'select-folder')
   if (mode === 'missing') return ''
-  if (mode === 'running') return state.checking ? '<p class="meta" id="checking">Checking the answer…</p>' : ''
+  if (mode === 'running') return `${state.checking ? '<p class="meta" id="checking">Checking the answer…</p>' : ''}${replanButton()}`
   if (mode === 'stale') return primary('Replan', 'replan')
-  if (mode === 'failed') return primary('Retry', 'retry')
-  if (mode === 'questions') return '<p class="meta">Planning is paused for your answer.</p>'
-  if (mode === 'approved') return '<button type="button" class="quiet" id="undo">Undo plan</button>'
+  if (mode === 'failed') return `${replanButton()}${primary('Retry', 'retry')}`
+  if (mode === 'questions') return `${replanButton()}<p class="meta">Planning is paused for your answer.</p>`
+  if (mode === 'approved') return `<button type="button" class="quiet" id="undo">Undo plan</button>${replanButton()}`
   if (mode === 'review') {
-    const retry = status.sessionStatus === 'needs_revision' || !status.ok
+    const retry = status.sessionStatus === 'needs_revision' || status.ok === false
     const again = retry ? primary('Retry', 'retry') : ''
-    return `<button type="button" class="quiet" id="undo">Undo plan</button>${again}`
+    return `<button type="button" class="quiet" id="undo">Undo plan</button>${replanButton()}${again}`
   }
   const disabled = !FRAMEWORKS.some(([value]) => value === status.framework)
   return `<button type="button" class="quiet" id="constraint-toggle">Add a constraint</button>${primary('Plan', 'plan', disabled)}`

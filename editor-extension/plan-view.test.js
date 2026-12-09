@@ -107,7 +107,36 @@ describe('plan view', () => {
       status: { ...status(), approvedFolder: '/projects/test' }
     })
     assert.match(html, /data-action="plan"/)
+    assert.doesNotMatch(html, /data-action="build"/)
     assert.doesNotMatch(html, /data-action="generate"/)
+  })
+
+  it('shows Build and Replan when the folder still has plan files after reopen', () => {
+    const html = renderPlan({
+      hasFolder: true,
+      folder: '/projects/test-02',
+      planTitle: 'test-02',
+      running: false,
+      planned: true,
+      selected: 'PROJECT_SPEC.md',
+      openQuestion: '',
+      docFiles: ['PROJECT_SPEC.md'],
+      outline: [],
+      status: {
+        ...status(),
+        approved: false,
+        ok: true,
+        stale: false,
+        sessionStatus: 'initializing',
+        planningFolder: null,
+        approvedFolder: null,
+        summary: 'Login uses /login.'
+      }
+    })
+    assert.match(html, /Created Plan/)
+    assert.match(html, /data-action="build"/)
+    assert.match(html, /data-action="replan"/)
+    assert.doesNotMatch(html, /data-action="plan"/)
   })
 
   it('shows the focused question inline with started activity and keeps the footer compact', () => {
@@ -249,6 +278,7 @@ describe('plan view', () => {
       }
     })
     assert.match(html, /data-action="retry"/)
+    assert.match(html, /data-action="replan"/)
     assert.match(html, /Missing route/)
     assert.doesNotMatch(html, /Created Plan/)
     assert.doesNotMatch(html, /data-action="build"/)

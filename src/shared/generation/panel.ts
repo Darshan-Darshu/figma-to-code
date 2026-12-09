@@ -119,11 +119,14 @@ export function panelMode(input: { hasFolder: boolean; hasBlueprint: boolean; ru
   if (!input.hasFolder) return 'empty'
   if (!input.hasBlueprint || !input.status) return 'missing'
   if (input.running) return 'running'
-  if (input.status.stale) return 'stale'
   if (input.failedHere && !sameFolder(input.folder, input.status.approvedFolder)) return 'failed'
   if (input.status.sessionStatus === 'failed') return 'failed'
-  if (input.status.approved && input.planned && sameFolder(input.folder, input.status.approvedFolder)) return 'approved'
   if (sameFolder(input.folder, input.status.activeFolder) && input.status.sessionStatus === 'awaiting_clarification' && input.status.questions.length > 0) return 'questions'
-  if (sameFolder(input.folder, input.status.planningFolder) && input.planned && (input.status.sessionStatus === 'awaiting_approval' || input.status.sessionStatus === 'needs_revision')) return 'review'
+  const revisionHere = input.planned && sameFolder(input.folder, input.status.planningFolder) && (input.status.sessionStatus === 'needs_revision' || input.status.ok === false)
+  if (revisionHere) return 'review'
+  if (input.planned && input.status.stale) return 'stale'
+  if (input.status.approved && input.planned && sameFolder(input.folder, input.status.approvedFolder)) return 'approved'
+  if (input.planned) return 'review'
+  if (input.status.stale) return 'stale'
   return 'briefing'
 }
