@@ -3,18 +3,19 @@ const path = require('node:path')
 function renderPlan(state) {
   const mode = viewMode(state)
   const status = state.status
+  const statusLabel = { running: 'Working', approved: 'Approved', questions: 'Needs input', review: status?.sessionStatus === 'needs_revision' ? 'Needs revision' : 'Ready', failed: 'Needs attention', stale: 'Out of date', briefing: 'Draft' }[mode]
   return layout(`
     <header class="header">
       <div class="title-row">
         <h1>Plan</h1>
-        ${status?.approved ? '<span class="meta">Approved</span>' : ''}
+        ${statusLabel ? `<span class="status-label">${escapeHtml(statusLabel)}</span>` : ''}
         <span class="grow"></span>
         ${frameworkControl(status, state.hasFolder)}
       </div>
       ${inventory(state)}
       ${status?.stale ? '<p class="warn">Annotations changed. Replan keeps accepted decisions that still apply.</p>' : ''}
     </header>
-    <div class="body">${body(state, mode)}</div>
+    <main class="body" data-folder="${escapeHtml(state.folder)}">${body(state, mode)}</main>
     <footer class="footer">${footer(state, mode)}</footer>
     ${clientScript()}
   `)
@@ -62,10 +63,15 @@ function inventory(state) {
   if (!status) return '<p class="meta">No project is open.</p>'
   const counts = status.inventory
   const line = `${counts.screens} screens · ${counts.apis} APIs · ${counts.rules} rules · ${counts.documents} documents`
-  const rows = (state.context || []).map((item) => `<button type="button" class="row" data-file="${escapeHtml(item.file)}">${escapeHtml(item.label)}</button>`).join('')
+  const rows = (state.context || []).map((item) => `<button type="button" class="row" data-file="${escapeHtml(item.file)}">Open ${escapeHtml(item.label)}</button>`).join('')
   const warnings = (status.warnings || []).map((warning) => `<p class="warn">${escapeHtml(warning)}</p>`).join('')
-  return `<button type="button" class="inventory" id="inventory">${escapeHtml(line)}</button>
-    ${state.inventoryOpen ? `<div class="stack">${rows}</div>` : ''}
+  const groups = [
+    ['Screens', status.screens.map((item) => `${item.name} · ${item.route || 'Route missing'}`)],
+    ['APIs', status.operations.map((item) => `${item.method} ${item.path}`)],
+    ['Rules', status.rules.map((item) => item.title)],
+    ['Documents', status.requirementDocuments.map((item) => item.name)]
+  ].filter(([, items]) => items.length).map(([label, items]) => `<div class="source-group"><h2>${label}</h2><ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>`).join('')
+  return `<details class="sources" data-persist="sources" ${state.inventoryOpen ? 'open' : ''}><summary><span>Sources</span><span class="meta">${escapeHtml(line)}</span></summary><div class="source-list">${groups}${rows}</div></details>
     ${warnings}`
 }
 
@@ -73,25 +79,16 @@ function body(state, mode) {
   const notice = state.error && mode !== 'running' && mode !== 'missing' ? `<p class="err">${escapeHtml(state.error)}</p>` : ''
   if (mode === 'empty') return '<p>Select the project folder in the Figma app, then open the editor.</p>'
   if (mode === 'missing') return `<p>${escapeHtml(state.error || 'Open this project from the Figma app.')}</p>`
-  if (mode === 'running' || mode === 'failed' || mode === 'questions') return notice + activity(state) + failure(state)
+  if (mode === 'running' || mode === 'failed' || mode === 'questions') return notice + activity(state) + failure(state) + (mode === 'questions' ? clarification(state) : '')
   if (mode === 'review' || mode === 'approved') return notice + activity(state) + planCard(state, mode) + review(state, mode)
   return notice + briefing(state)
 }
 
 function briefing(state) {
-  const status = state.status
-  const screens = status.screens.map((screen) => `<li>${escapeHtml(screen.name)} <span class="meta">${escapeHtml(screen.route || 'Route missing')}</span></li>`).join('')
-  const operations = status.operations.map((operation) => `<li>${escapeHtml(operation.method)} ${escapeHtml(operation.path)}</li>`).join('')
-  const rules = status.rules.map((rule) => `<li>${escapeHtml(rule.title)}</li>`).join('')
-  const documents = status.requirementDocuments.map((document) => `<li>${escapeHtml(document.name)}</li>`).join('')
   const constraint = state.constraintOpen
     ? '<textarea id="constraint" rows="3" placeholder="Add a constraint"></textarea>'
     : ''
-  return `<section><h2>Screens</h2><ul>${screens || '<li class="meta">No screens yet.</li>'}</ul></section>
-    <section><h2>APIs</h2><ul>${operations || '<li class="meta">No API operations yet.</li>'}</ul></section>
-    <section><h2>Rules</h2><ul>${rules || '<li class="meta">No rules yet.</li>'}</ul></section>
-    <section><h2>Documents</h2><ul>${documents || '<li class="meta">No requirement documents yet.</li>'}</ul></section>
-    ${constraint}`
+  return `${activity(state) || '<div class="preflight"><h2>Project blueprint</h2><p class="meta">Ready to plan</p></div>'}${constraint}`
 }
 
 function activityRows(state) {
@@ -103,11 +100,26 @@ function activityRows(state) {
 function activity(state) {
   const rows = activityRows(state).filter((stage) => stage.state === 'done' || stage.state === 'active' || stage.state === 'failed')
   if (rows.length === 0) return ''
-  return `<ol class="activity">${rows.map((stage) => {
-    const mark = stage.state === 'done' ? '✓' : stage.state === 'failed' ? '!' : '●'
-    const detail = stage.detail ? `<span class="meta">${escapeHtml(stage.detail)}</span>` : ''
-    return `<li class="${escapeHtml(stage.state)}"><span class="mark">${mark}</span><span>${escapeHtml(stage.label)}</span>${detail}</li>`
-  }).join('')}</ol>`
+  const current = rows.find((stage) => stage.state === 'active') || rows.find((stage) => stage.state === 'failed')
+  const live = current ? `${current.label} · ${current.state === 'failed' ? 'Needs attention' : 'Working'}` : state.running ? 'Working' : 'Activity'
+  return `<section class="planning-activity" aria-label="Planning activity"><p class="activity-live" role="status">${escapeHtml(live)}</p>${rows.map((stage) => {
+    const detail = stage.detail ? `<p class="phase-purpose">${escapeHtml(stage.detail)}</p>` : ''
+    return `<details class="phase ${escapeHtml(stage.state)}" data-persist="stage:${escapeHtml(stage.id)}" ${stage.state !== 'done' ? 'open' : ''}>
+      <summary><span class="activity-mark ${escapeHtml(stage.state)}" aria-hidden="true"></span><span class="phase-name">${escapeHtml(stage.label)}</span><span class="sr-only">${escapeHtml(stage.state === 'active' ? 'Working' : stage.state)}</span></summary>
+      <div class="phase-content">${detail || `<p class="meta">${stage.state === 'done' ? 'Completed' : stage.state === 'failed' ? 'Needs attention' : 'In progress'}</p>`}</div>
+    </details>`
+  }).join('')}</section>`
+}
+
+function clarification(state) {
+  const status = state.status
+  const open = focusedQuestion(status, state.openQuestion)
+  const unanswered = status.questions.filter((question) => !status.answers.some((answer) => answer.questionId === question.id))
+  const navigation = status.questions.length > 1 ? `<nav class="question-nav" aria-label="Questions">${status.questions.map((question, index) => `<button type="button" class="question-index ${open?.id === question.id ? 'selected' : ''}" data-open="${escapeHtml(question.id)}" aria-label="Question ${index + 1}" aria-current="${open?.id === question.id ? 'step' : 'false'}">${index + 1}</button>`).join('')}</nav>` : ''
+  const later = open && !open.mandatory ? '<button type="button" class="quiet" id="not-decided">Not decided yet</button>' : ''
+  const blocking = blockingQuestion(status)
+  const submit = open && (open.type === 'text' || open.type === 'multiple') ? primary('Continue', 'continue', Boolean(blocking && blocking.id !== open.id)) : ''
+  return `<section class="clarification"><div class="title-row"><h2>Needs your input</h2><span class="meta">${unanswered.length} remaining</span></div>${navigation}${questionCard(status, state.openQuestion)}<div class="question-actions">${later}${submit}</div></section>`
 }
 
 function failure(state) {
@@ -144,6 +156,7 @@ function questionCard(status, openId) {
   return `<article class="card ask" data-id="${escapeHtml(open.id)}" data-mandatory="${open.mandatory ? 'true' : 'false'}">
     <h2>${escapeHtml(open.title)}</h2>
     <p>${escapeHtml(open.why)}</p>
+    <p class="meta">${open.mandatory ? 'Required before planning can continue.' : 'Optional clarification.'}</p>
     ${chips(open)}
     ${control(open, answered.get(open.id))}
   </article>`
@@ -220,18 +233,12 @@ function documents(state) {
 
 function footer(state, mode) {
   const status = state.status
-  const blocking = blockingQuestion(status)
   if (mode === 'empty') return primary('Select project folder', 'select-folder')
   if (mode === 'missing') return ''
   if (mode === 'running') return state.checking ? '<p class="meta" id="checking">Checking the answer…</p>' : ''
   if (mode === 'stale') return primary('Replan', 'replan')
   if (mode === 'failed') return primary('Retry', 'retry')
-  if (mode === 'questions') {
-    const open = focusedQuestion(status, state.openQuestion)
-    const later = open && !open.mandatory ? '<button type="button" class="quiet" id="not-decided">Not decided yet</button>' : ''
-    const submit = open && (open.type === 'text' || open.type === 'multiple') ? primary('Continue', 'continue', Boolean(blocking && blocking.id !== open.id)) : ''
-    return `${questionCard(status, state.openQuestion)}${later}${submit}`
-  }
+  if (mode === 'questions') return '<p class="meta">Planning is paused for your answer.</p>'
   if (mode === 'approved') return '<button type="button" class="quiet" id="undo">Undo plan</button>'
   if (mode === 'review') {
     const retry = status.sessionStatus === 'needs_revision' || !status.ok
@@ -256,19 +263,29 @@ function clientScript() {
   return `<script>
     const vscode = acquireVsCodeApi()
     const send = (command, extra = {}) => vscode.postMessage({ command, ...extra })
-    const saved = vscode.getState() || {}
     const body = document.querySelector('.body')
+    const folder = body?.dataset.folder || ''
+    const stored = vscode.getState() || {}
+    const saved = stored.folder === folder ? stored : {}
+    document.querySelectorAll('details[data-persist]').forEach((element) => {
+      if (typeof saved.expanded?.[element.dataset.persist] === 'boolean') element.open = saved.expanded[element.dataset.persist]
+    })
+    document.addEventListener('toggle', (event) => {
+      const element = event.target
+      if (!element.matches?.('details[data-persist]')) return
+      const current = vscode.getState() || {}
+      vscode.setState({ ...current, folder, expanded: { ...(current.folder === folder ? current.expanded : {}), [element.dataset.persist]: element.open } })
+    }, true)
     const remember = () => {
       const current = vscode.getState() || {}
-      vscode.setState({ ...current, scroll: body ? body.scrollTop : 0 })
+      vscode.setState({ ...current, folder, scroll: body ? body.scrollTop : 0 })
     }
     if (body && typeof saved.scroll === 'number') body.scrollTop = saved.scroll
     body?.addEventListener('scroll', remember)
     const card = document.querySelector('.card')
     const field = card?.querySelector('textarea.answer')
     if (field && saved.draftQuestion === card.dataset.id && saved.draft && !field.value) field.value = saved.draft
-    field?.addEventListener('input', () => vscode.setState({ ...(vscode.getState() || {}), draft: field.value, draftQuestion: card.dataset.id }))
-    document.getElementById('inventory')?.addEventListener('click', () => send('toggle-inventory'))
+    field?.addEventListener('input', () => vscode.setState({ ...(vscode.getState() || {}), folder, draft: field.value, draftQuestion: card.dataset.id }))
     document.getElementById('framework')?.addEventListener('change', (event) => {
       if (event.target.value) send('update', { kind: 'framework', value: event.target.value })
     })
@@ -354,11 +371,55 @@ function layout(body) {
   .chip { font-size: 11px; color: var(--vscode-descriptionForeground); border: 1px solid var(--vscode-widget-border); border-radius: 999px; padding: 1px 6px; }
   .primary:disabled, .choice:disabled { opacity: 0.45; cursor: default; }
   .quiet { color: var(--vscode-foreground); width: auto; }
-  .activity { list-style: none; padding: 0; margin: 0 0 12px; }
-  .activity li { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
-  .activity .done { color: var(--vscode-descriptionForeground); }
-  .activity .failed { color: var(--vscode-editorError-foreground); }
-  .mark { width: 14px; }
+  * { box-sizing: border-box; }
+  .header { border-bottom: 1px solid var(--vscode-widget-border); }
+  .body { min-height: 0; overflow-x: hidden; padding-top: 12px; }
+  .title-row { flex-wrap: wrap; }
+  .title-row > *, .phase-name { min-width: 0; }
+  .framework { margin-left: auto; }
+  .framework select { max-width: 120px; }
+  .status-label { font-size: 11px; color: var(--vscode-descriptionForeground); }
+  .sources { margin-top: 10px; }
+  summary { cursor: pointer; }
+  summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 3px; }
+  .sources > summary { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; font-size: 12px; }
+  .sources > summary::before { content: '›'; }
+  .sources[open] > summary::before { content: '⌄'; }
+  .sources > summary .meta { overflow-wrap: anywhere; }
+  .source-list { max-height: 220px; overflow: auto; padding: 4px 0 8px 12px; }
+  .source-group li { font-size: 11px; overflow-wrap: anywhere; padding: 2px 0; }
+  .planning-activity { margin-bottom: 12px; }
+  .activity-live { font-size: 11px; color: var(--vscode-descriptionForeground); margin-bottom: 14px; }
+  .phase { position: relative; padding: 0 0 14px 18px; border-left: 1px solid var(--vscode-widget-border); margin-left: 5px; }
+  .phase:last-child { border-left-color: transparent; }
+  .phase > summary { display: flex; align-items: baseline; gap: 7px; list-style: none; position: relative; }
+  .phase > summary::-webkit-details-marker { display: none; }
+  .phase > summary > .activity-mark { position: absolute; left: -24px; top: 4px; background-color: var(--vscode-sideBar-background); }
+  .phase-name { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+  .phase > summary::after { content: '›'; margin-left: auto; color: var(--vscode-descriptionForeground); }
+  .phase[open] > summary::after { content: '⌄'; }
+  .phase-content { padding-top: 7px; }
+  .phase-purpose { font-size: 11px; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
+  .activity-mark { display: inline-block; flex: 0 0 12px; width: 12px; height: 12px; border: 1px solid currentColor; border-radius: 50%; color: var(--vscode-descriptionForeground); }
+  .activity-mark.done::after { content: '✓'; display: block; font-size: 10px; line-height: 10px; text-align: center; color: var(--vscode-testing-iconPassed, var(--vscode-foreground)); }
+  .activity-mark.failed { color: var(--vscode-editorError-foreground); }
+  .activity-mark.failed::after { content: '!'; display: block; font-size: 10px; line-height: 10px; text-align: center; }
+  .activity-mark.active { border-color: var(--vscode-widget-border); border-top-color: var(--vscode-progressBar-background); animation: planning-spin 1s linear infinite; }
+  .clarification { padding-top: 8px; border-top: 1px solid var(--vscode-widget-border); }
+  .clarification .title-row { justify-content: space-between; }
+  .clarification .card { border: 0; padding: 0; }
+  .clarification h2 { color: var(--vscode-foreground); }
+  .question-nav { display: flex; gap: 4px; flex-wrap: wrap; margin: 8px 0; }
+  .question-index { width: 26px; height: 26px; border: 1px solid var(--vscode-widget-border); background: transparent; border-radius: 3px; cursor: pointer; }
+  .question-index.selected { border-color: var(--vscode-focusBorder); }
+  .question-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+  .question-actions .primary { width: auto; margin-left: auto; }
+  .plan-title, .row, .summary, .card, .option, .warn, .err { overflow-wrap: anywhere; }
+  .preflight { padding: 8px 0 16px; }
+  .preflight h2 { color: var(--vscode-foreground); font-size: 13px; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  @keyframes planning-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .activity-mark.active { animation: none; border-color: var(--vscode-progressBar-background); } }
   .level-2 { padding-left: 10px; }
   .level-3 { padding-left: 18px; }
 </style>

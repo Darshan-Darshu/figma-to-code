@@ -110,7 +110,7 @@ describe('plan view', () => {
     assert.doesNotMatch(html, /data-action="generate"/)
   })
 
-  it('shows one question in the footer and keeps started activity in the body', () => {
+  it('shows the focused question inline with started activity and keeps the footer compact', () => {
     const html = renderPlan({
       hasFolder: true,
       folder: '/proj',
@@ -140,11 +140,46 @@ describe('plan view', () => {
     const footer = html.split('<footer')[1]
     assert.match(body, /Figma/)
     assert.match(body, /12 layers/)
-    assert.doesNotMatch(body, /Which route\?/)
+    assert.match(body, /Which route\?/)
     assert.doesNotMatch(body, /Later one/)
-    assert.match(footer, /Which route\?/)
+    assert.doesNotMatch(footer, /Which route\?/)
+    assert.match(footer, /Planning is paused/)
     assert.doesNotMatch(footer, /Later one/)
     assert.doesNotMatch(html, /Gaps/)
+  })
+
+  it('groups the existing source inventory in one compact disclosure', () => {
+    const html = renderPlan({
+      hasFolder: true, folder: '/proj', running: false, planned: false,
+      context: [{ label: 'API context', file: 'context/api.md' }],
+      status: { ...status(), approved: false, approvedFolder: null, sessionStatus: 'initializing', screens: [{ name: 'Portfolio', route: '/' }], operations: [{ method: 'GET', path: '/api/portfolio' }], requirementDocuments: [{ name: 'Portfolio brief' }] }
+    })
+    assert.match(html, /<details class="sources"/)
+    assert.match(html, /Sources/)
+    assert.match(html, /Portfolio brief/)
+    assert.match(html, /data-file="context\/api.md"/)
+    assert.equal((html.match(/<h2>Screens<\/h2>/g) || []).length, 1)
+    assert.doesNotMatch(html, /run-history|run_phase|select-run/)
+  })
+
+  it('renders only actual activity as expandable stage rows and escapes its details', () => {
+    const html = renderPlan({
+      hasFolder: true, folder: '/proj', running: true, planned: false, status: status(),
+      stages: [{ id: 'figma', label: 'Read project sources', state: 'done', detail: '12 layers' }, { id: 'architecture', label: 'Architecture', state: 'active', detail: '<untrusted detail>' }]
+    })
+    assert.match(html, /data-persist="stage:figma"/)
+    assert.match(html, /data-persist="stage:architecture" open/)
+    assert.match(html, /&lt;untrusted detail&gt;/)
+    assert.doesNotMatch(html, /\d+ tools|Waiting for the model response/)
+  })
+
+  it('labels a ready plan from its current folder state rather than as a draft', () => {
+    const html = renderPlan({
+      hasFolder: true, folder: '/proj', running: false, planned: true,
+      status: { ...status(), approved: false, approvedFolder: null, planningFolder: '/proj', sessionStatus: 'awaiting_approval' }
+    })
+    assert.match(html, /class="status-label">Ready</)
+    assert.doesNotMatch(html, /class="status-label">Draft</)
   })
 
   it('shows the active stage while planning is running', () => {
