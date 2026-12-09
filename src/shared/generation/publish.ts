@@ -1,8 +1,29 @@
-import { cp, mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { cp, lstat, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 
 const PLAN_DOCS = ['PROJECT_SPEC.md', 'specs', 'architecture', 'planning']
+
+export async function planDocumentPath(target: string, name: string): Promise<string> {
+  if (!name.endsWith('.md') || name.split(/[\\/]/).some((part) => !part || part === '..' || part === '.') || path.isAbsolute(name)) {
+    throw new Error('Invalid generated plan document path.')
+  }
+  let current = path.resolve(target)
+  for (const part of ['docs', ...name.split(/[\\/]/)]) {
+    current = path.join(current, part)
+    try {
+      if ((await lstat(current)).isSymbolicLink()) throw new Error('Generated plan documents cannot use symbolic links.')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+  return current
+}
+
+export async function removeGeneratedPlanDocs(target: string, documents: string[]): Promise<void> {
+  const files = await Promise.all(documents.map((name) => planDocumentPath(target, name)))
+  for (const file of files) await rm(file, { force: true })
+}
 
 export async function linkProjectFolder(blueprintDir: string, targetDir: string): Promise<void> {
   const blueprint = path.resolve(blueprintDir)

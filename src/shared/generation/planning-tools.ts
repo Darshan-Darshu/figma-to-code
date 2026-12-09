@@ -1,4 +1,6 @@
 import type { CompileInput } from '../annotation/compile.js'
+import { marked } from 'marked'
+import { parse } from 'yaml'
 import { annotationsForScreen } from '../annotation/entries.js'
 import type { CatalogOperation } from '../annotation/types.js'
 import type { CodebaseSnapshot } from './codebase.js'
@@ -214,8 +216,9 @@ export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framewo
   const blocks = planSections(parsed.body)
   if (!blocks.some((block) => block.title === 'Decisions')) return 'The plan needs a Decisions section.'
   if (!blocks.some((block) => block.title === 'Tests')) return 'The plan needs a Tests section.'
-  const steps = blocks.filter((block) => block.title !== 'Decisions' && block.title !== 'Tests')
-  if (steps.length !== parsed.todos.length) return 'Each todo needs its own section.'
+  const mapped = taskSections(parsed.body, parsed.todos)
+  if ('error' in mapped) return mapped.error
+  const steps = mapped.steps
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''
   if (!/^[-*] /m.test(tests)) return 'The Tests section needs a check.'
   const cited = citations(markdown)
@@ -259,36 +262,66 @@ function namesOtherFramework(markdown: string, framework: string): boolean {
 function parseFrontmatter(markdown: string): { name: string; overview: string; todos: { id: string; content: string; status: string }[]; body: string } | { error: string } {
   const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
   if (!match) return { error: 'The plan needs frontmatter.' }
-  const yaml = match[1] ?? ''
   const body = match[2] ?? ''
-  const name = yaml.match(/^name:\s*(.+)$/m)?.[1]?.trim() ?? ''
-  const overview = yaml.match(/^overview:\s*(.+)$/m)?.[1]?.trim() ?? ''
+  let value: unknown
+  try { value = parse(match[1] ?? '', { maxAliasCount: 50 }) } catch { return { error: 'The plan frontmatter is not valid YAML.' } }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { error: 'The plan frontmatter must be an object.' }
+  const data = value as Record<string, unknown>
+  const name = typeof data.name === 'string' ? data.name.trim() : ''
+  const overview = typeof data.overview === 'string' ? data.overview.trim() : ''
   if (!name || !overview) return { error: 'The plan needs a name and an overview.' }
   const todos: { id: string; content: string; status: string }[] = []
-  let current: { id: string; content: string; status: string } | null = null
-  for (const line of yaml.split('\n')) {
-    const item = line.match(/^\s*-\s+id:\s*(.+)$/)
-    if (item) {
-      if (current) todos.push(current)
-      current = { id: item[1]?.trim() ?? '', content: '', status: '' }
-      continue
-    }
-    const content = line.match(/^\s+content:\s*(.+)$/)
-    const status = line.match(/^\s+status:\s*(.+)$/)
-    if (current && content) current.content = content[1]?.trim() ?? ''
-    if (current && status) current.status = status[1]?.trim() ?? ''
+  for (const item of Array.isArray(data.todos) ? data.todos : []) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return { error: 'Each todo must be an object.' }
+    const todo = item as Record<string, unknown>
+    todos.push({ id: typeof todo.id === 'string' ? todo.id.trim() : '', content: typeof todo.content === 'string' ? todo.content.trim() : '', status: typeof todo.status === 'string' ? todo.status : '' })
   }
-  if (current) todos.push(current)
   if (todos.length === 0) return { error: 'The plan needs at least one todo.' }
   if (todos.some((todo) => !todo.id || !todo.content || todo.status !== 'pending')) return { error: 'Each todo needs content and status pending.' }
+  if (new Set(todos.map((todo) => todo.id)).size !== todos.length) return { error: 'The plan contains duplicate todo IDs.' }
   return { name, overview, todos, body }
 }
 
-function planSections(body: string): { title: string; text: string }[] {
-  return body.split(/^##\s+/m).slice(1).map((part) => {
-    const [title, ...rest] = part.split('\n')
-    return { title: (title ?? '').trim(), text: rest.join('\n') }
+function planSections(body: string): { title: string; text: string; depth: number; start: number; end: number }[] {
+  const headings: { title: string; depth: number; start: number; content: number }[] = []
+  let offset = 0
+  for (const token of marked.lexer(body)) {
+    if (token.type === 'heading') headings.push({ title: token.text.trim(), depth: token.depth, start: offset, content: offset + token.raw.length })
+    offset += token.raw.length
+  }
+  return headings.map((heading, index) => {
+    const end = headings.slice(index + 1).find((next) => next.depth <= heading.depth)?.start ?? body.length
+    return { ...heading, end, text: body.slice(heading.content, end).trim() }
   })
+}
+
+function taskSections(body: string, todos: { id: string }[]): { steps: ReturnType<typeof planSections> } | { error: string } {
+  const blocks = planSections(body)
+  const container = blocks.find((block) => /^proposed changes$/i.test(block.title))
+  const reserved = /^(overview|decisions|tests|proposed changes)$/i
+  const candidates = container
+    ? blocks.filter((block) => block.start > container.start && block.start < container.end && block.depth === container.depth + 1 && !reserved.test(block.title))
+    : blocks.filter((block) => block.depth === 2 && !reserved.test(block.title))
+  if (candidates.length !== todos.length) return { error: 'Each todo needs exactly one task section; Overview and other narrative sections are not tasks.' }
+  if (new Set(candidates.map((block) => block.title.toLowerCase())).size !== candidates.length) return { error: 'Task section headings must be unique.' }
+  const hasId = (title: string, id: string) => new RegExp(`(^|[^a-zA-Z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^a-zA-Z0-9_-])`).test(title)
+  const identified = candidates.some((block) => todos.some((todo) => hasId(block.title, todo.id)))
+  if (!identified) return { steps: candidates }
+  const steps: ReturnType<typeof planSections> = []
+  for (const todo of todos) {
+    const matches = candidates.filter((block) => hasId(block.title, todo.id))
+    if (matches.length !== 1) return { error: `Todo ${todo.id} needs one uniquely identified task section.` }
+    steps.push(matches[0]!)
+  }
+  if (new Set(steps.map((block) => block.start)).size !== steps.length) return { error: 'A task section cannot belong to multiple todos.' }
+  return { steps }
+}
+
+export function cursorPlanError(markdown: string): string | null {
+  const parsed = parseFrontmatter(markdown)
+  if ('error' in parsed) return parsed.error
+  const mapped = taskSections(parsed.body, parsed.todos)
+  return 'error' in mapped ? mapped.error : null
 }
 
 export interface CursorTodo {
@@ -303,8 +336,9 @@ export interface CursorTodo {
 export function readCursorPlan(markdown: string): CursorTodo[] | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return null
-  const steps = planSections(parsed.body).filter((block) => block.title !== 'Decisions' && block.title !== 'Tests')
-  if (steps.length !== parsed.todos.length) return null
+  const mapped = taskSections(parsed.body, parsed.todos)
+  if ('error' in mapped) return null
+  const steps = mapped.steps
   return parsed.todos.map((todo, index) => {
     const block = steps[index]
     const section = `## ${block?.title ?? ''}\n${block?.text ?? ''}`.trim()

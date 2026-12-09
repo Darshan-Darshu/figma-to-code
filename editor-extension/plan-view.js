@@ -10,12 +10,12 @@ function renderPlan(state) {
         <h1>Plan</h1>
         ${statusLabel ? `<span class="status-label">${escapeHtml(statusLabel)}</span>` : ''}
         <span class="grow"></span>
-        ${frameworkControl(status, state.hasFolder)}
+        ${frameworkControl(status, state.hasFolder && !state.running && status?.mode !== 'running' && !status?.generating)}
       </div>
       ${inventory(state)}
-      ${status?.stale ? '<p class="warn">Annotations changed. Replan keeps accepted decisions that still apply.</p>' : ''}
+      ${mode === 'stale' ? '<p class="warn">The plan is out of date or incomplete. Replan starts fresh from the current sources.</p>' : ''}
     </header>
-    <main class="body" data-folder="${escapeHtml(state.folder)}">${body(state, mode)}</main>
+    <main class="body" data-folder="${escapeHtml(state.folder)}" data-identity="${escapeHtml(state.identity || '')}">${body(state, mode)}</main>
     <footer class="footer">${footer(state, mode)}</footer>
     ${clientScript()}
   `)
@@ -30,6 +30,8 @@ function viewMode(state) {
   if (!state.hasFolder) return 'empty'
   if (!state.status) return 'missing'
   if (state.running) return 'running'
+  if (state.status.target && !sameFolder(state.folder, state.status.target)) return 'briefing'
+  if (state.status.mode) return state.status.mode
   if (state.error && !sameFolder(state.folder, state.status.approvedFolder)) return 'failed'
   if (state.status.sessionStatus === 'failed') return 'failed'
   if (sameFolder(state.folder, state.status.activeFolder) && state.status.sessionStatus === 'awaiting_clarification' && state.status.questions.length > 0) return 'questions'
@@ -37,7 +39,8 @@ function viewMode(state) {
   if (revisionHere) return 'review'
   if (state.planned && state.status.stale) return 'stale'
   if (state.status.approved && state.planned && sameFolder(state.folder, state.status.approvedFolder)) return 'approved'
-  if (state.planned) return 'review'
+  if (state.planned && sameFolder(state.folder, state.status.planningFolder) && state.status.sessionStatus === 'awaiting_approval') return 'review'
+  if (state.planned) return 'stale'
   if (state.status.stale) return 'stale'
   return 'briefing'
 }
@@ -91,7 +94,7 @@ function briefing(state) {
   const constraint = state.constraintOpen
     ? '<textarea id="constraint" rows="3" placeholder="Add a constraint"></textarea>'
     : ''
-  return `${activity(state) || '<div class="preflight"><h2>Project blueprint</h2><p class="meta">Ready to plan</p></div>'}${constraint}`
+  return `<div class="preflight"><h2>Project blueprint</h2><p class="meta">Ready to plan</p></div>${constraint}`
 }
 
 function activityRows(state) {
@@ -127,7 +130,7 @@ function clarification(state) {
 
 function failure(state) {
   const failed = activityRows(state).find((stage) => stage.state === 'failed')
-  if (failed?.detail || state.status?.sessionStatus !== 'failed') return ''
+  if (failed?.detail || state.status?.sessionStatus !== 'failed' && state.status?.mode !== 'failed') return ''
   return `<p class="err">${escapeHtml(state.status.message)}</p>`
 }
 
@@ -136,6 +139,7 @@ function showPlanCard(state, mode) {
   if (mode === 'stale') return Boolean(state.planned)
   if (mode === 'approved') return true
   if (mode !== 'review') return false
+  if (!state.planned) return false
   const revisionHere = sameFolder(state.folder, state.status.planningFolder) && (state.status.sessionStatus === 'needs_revision' || state.status.ok === false)
   return !revisionHere
 }
@@ -150,7 +154,7 @@ function planCard(state, mode) {
     <p class="summary">${escapeHtml(summary)}</p>
     <div class="plan-actions">
       <button type="button" class="view-plan" data-action="view-plan">View Plan</button>
-      <button type="button" class="primary build" data-action="build">Build</button>
+      ${mode !== 'stale' && state.status.canBuild !== false ? '<button type="button" class="primary build" data-action="build">Build</button>' : ''}
     </div>
   </article>`
 }
@@ -237,25 +241,25 @@ function documents(state) {
   return `${lists}${outline ? `<section><h2>On this page</h2>${outline}</section>` : ''}`
 }
 
-function replanButton() {
-  return '<button type="button" class="quiet" data-action="replan">Replan</button>'
+function replanButton(state) {
+  return `<button type="button" class="quiet" data-action="replan" ${state.status?.canReplan === false && !state.running || state.status?.generating ? 'disabled' : ''}>Replan</button>`
 }
 
 function footer(state, mode) {
   const status = state.status
   if (mode === 'empty') return primary('Select project folder', 'select-folder')
   if (mode === 'missing') return ''
-  if (mode === 'running') return `${state.checking ? '<p class="meta" id="checking">Checking the answer…</p>' : ''}${replanButton()}`
-  if (mode === 'stale') return primary('Replan', 'replan')
-  if (mode === 'failed') return `${replanButton()}${primary('Retry', 'retry')}`
-  if (mode === 'questions') return `${replanButton()}<p class="meta">Planning is paused for your answer.</p>`
-  if (mode === 'approved') return `<button type="button" class="quiet" id="undo">Undo plan</button>${replanButton()}`
+  if (mode === 'running') return `${state.checking ? '<p class="meta" id="checking">Checking the answer…</p>' : ''}${replanButton(state)}`
+  if (mode === 'stale') return primary('Replan', 'replan', status.canReplan === false)
+  if (mode === 'failed') return `${replanButton(state)}${primary('Retry', 'retry', status.canRetry === false)}`
+  if (mode === 'questions') return `${replanButton(state)}<p class="meta">Planning is paused for your answer.</p>`
+  if (mode === 'approved') return `<button type="button" class="quiet" id="undo" ${status.generating ? 'disabled' : ''}>Undo plan</button>${replanButton(state)}`
   if (mode === 'review') {
     const retry = status.sessionStatus === 'needs_revision' || status.ok === false
     const again = retry ? primary('Retry', 'retry') : ''
-    return `<button type="button" class="quiet" id="undo">Undo plan</button>${replanButton()}${again}`
+    return `<button type="button" class="quiet" id="undo">Undo plan</button>${replanButton(state)}${again}`
   }
-  const disabled = !FRAMEWORKS.some(([value]) => value === status.framework)
+  const disabled = status.canPlan === false || !FRAMEWORKS.some(([value]) => value === status.framework)
   return `<button type="button" class="quiet" id="constraint-toggle">Add a constraint</button>${primary('Plan', 'plan', disabled)}`
 }
 
@@ -272,8 +276,8 @@ function primary(label, action, disabled = false) {
 function clientScript() {
   return `<script>
     const vscode = acquireVsCodeApi()
-    const send = (command, extra = {}) => vscode.postMessage({ command, ...extra })
     const body = document.querySelector('.body')
+    const send = (command, extra = {}) => vscode.postMessage({ command, identity: body?.dataset.identity || '', ...extra })
     const folder = body?.dataset.folder || ''
     const stored = vscode.getState() || {}
     const saved = stored.folder === folder ? stored : {}

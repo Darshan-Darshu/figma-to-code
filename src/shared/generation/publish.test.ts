@@ -1,11 +1,27 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
-import { linkProjectFolder, publishPlanDocs } from './publish.ts'
+import { linkProjectFolder, publishPlanDocs, removeGeneratedPlanDocs } from './publish.ts'
 
 describe('publishPlanDocs', () => {
+  it('removes only owned Markdown and rejects traversal and symlink escapes', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-cleanup-'))
+    await mkdir(path.join(root, 'docs'), { recursive: true })
+    await writeFile(path.join(root, 'docs/PROJECT_SPEC.md'), 'generated')
+    await writeFile(path.join(root, 'docs/notes.md'), 'personal')
+    await writeFile(path.join(root, 'outside.md'), 'outside')
+    await assert.rejects(removeGeneratedPlanDocs(root, ['PROJECT_SPEC.md', '../outside.md']), /Invalid/)
+    assert.equal(await readFile(path.join(root, 'docs/PROJECT_SPEC.md'), 'utf8'), 'generated')
+    await symlink(path.join(root, 'outside.md'), path.join(root, 'docs/link.md'))
+    await assert.rejects(removeGeneratedPlanDocs(root, ['link.md']), /symbolic links/)
+    await removeGeneratedPlanDocs(root, ['PROJECT_SPEC.md', 'specs/missing.md'])
+    await assert.rejects(readFile(path.join(root, 'docs/PROJECT_SPEC.md')), { code: 'ENOENT' })
+    assert.equal(await readFile(path.join(root, 'docs/notes.md'), 'utf8'), 'personal')
+    assert.equal(await readFile(path.join(root, 'outside.md'), 'utf8'), 'outside')
+  })
+
   it('copies the plan markdown and leaves the contracts in the blueprint', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'generation-publish-'))
     const blueprint = path.join(root, 'blueprint')

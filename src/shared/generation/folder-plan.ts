@@ -14,6 +14,7 @@ export function sameFolder(left: string | null | undefined, right: string | null
 
 export function shouldBeginFolderPlan(session: PlanningSession, target: string, action: string): boolean {
   if (action === 'continue' && sameFolder(session.activeFolder, target)) return false
+  if (action === 'start' && session.status === 'awaiting_approval' && sameFolder(session.planningFolder, target)) return false
   if (action === 'start' && session.approval === 'approved' && session.status === 'approved' && sameFolder(session.approvedFolder, target)) return false
   return true
 }
@@ -56,6 +57,7 @@ export function applyPlanResult(session: PlanningSession, target: string, publis
 }
 
 export function approveFolderPlan(session: PlanningSession, target: string, written: boolean): { ok: true; session: PlanningSession } | { ok: false; message: string } {
+  if (written && session.status === 'approved' && session.approval === 'approved' && sameFolder(session.approvedFolder, target)) return { ok: true, session }
   if (!written || session.status !== 'awaiting_approval' || !sameFolder(session.planningFolder, target)) {
     return { ok: false, message: 'Plan this folder before approving.' }
   }

@@ -65,6 +65,128 @@ function panel() {
 }
 
 describe('plan view', () => {
+  it('renders the real planner event sequence while the model response is deferred', async () => {
+    const { runPlanning } = await import('../src/shared/generation/orchestrator.ts')
+    const { loginGenerationInput } = await import('../src/shared/generation/login-fixture.ts')
+    const { buildPlanStatus } = await import('../src/shared/generation/panel.ts')
+    const { compilePlanModel } = await import('../src/shared/generation/model.ts')
+    const { view, host, webview } = panel()
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    host.planWritten = () => false
+    host.docFiles = () => []
+    let returned
+    host.runPlan = () => ({ code: 0, stderr: '', status: returned || { ...status(), approved: false, approvedFolder: null, sessionStatus: 'initializing' } })
+    let release
+    const deferred = new Promise((resolve) => { release = resolve })
+    host.runPlanLive = async (_args, onLine) => {
+      const result = await runPlanning({
+        input, session: null, action: 'continue',
+        onEvent: (event) => onLine(JSON.stringify(event)),
+        completeAgent: async () => { await deferred; return { content: '', toolCalls: [], failed: true, message: 'Vertex AI request failed: fetch failed' } }
+      })
+      returned = buildPlanStatus(input, compilePlanModel(input), { ok: true, message: 'The plan is ready to approve.' }, result.session, [], [], false)
+      return { code: result.code, stderr: result.message }
+    }
+    const running = view.runAgent({ command: 'plan' }, [], '/proj')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(view.stages.find((stage) => stage.id === 'requirements').state, 'done')
+    assert.equal(view.stages.find((stage) => stage.id === 'research').state, 'active')
+    assert.match(webview.htmlText, /Research · Working/)
+    assert.doesNotMatch(webview.htmlText, /Requirements · Working|ready to approve/)
+    release()
+    await running
+    assert.match(webview.htmlText, /Vertex AI request failed: fetch failed/)
+    assert.doesNotMatch(webview.htmlText, /ready to approve|data-action="build"/)
+  })
+
+  it('keeps Requirements complete during Research and never completes stages for an unknown event', async () => {
+    const { view, host, webview } = panel()
+    let finish
+    host.runPlanLive = () => new Promise((resolve) => { finish = resolve })
+    const running = view.runAgent({ command: 'plan' }, [], '/proj')
+    view.onPlanLine(JSON.stringify({ event: 'stage', stage: 'requirements', status: 'analyzing_sources', state: 'done', detail: '2 documents' }))
+    view.onPlanLine(JSON.stringify({ event: 'stage', stage: 'research', status: 'planning_architecture', state: 'active', detail: 'Reading requirements.md · offset 12000' }))
+    assert.equal(view.stages.find((stage) => stage.id === 'requirements').state, 'done')
+    assert.match(webview.htmlText, /Research · Working|Reading requirements.md/)
+    const before = JSON.stringify(view.stages)
+    view.onPlanLine(JSON.stringify({ event: 'stage', stage: 'unknown', detail: 'Unknown stage' }))
+    assert.equal(JSON.stringify(view.stages), before)
+    view.onPlanLine(JSON.stringify({ event: 'done', status: 'failed', message: 'Vertex AI request failed: fetch failed' }))
+    assert.equal(view.stages.find((stage) => stage.id === 'research').state, 'failed')
+    assert.match(webview.htmlText, /Vertex AI request failed: fetch failed/)
+    assert.doesNotMatch(webview.htmlText, /ready to approve/)
+    finish({ code: 1, stderr: 'Vertex AI request failed: fetch failed' })
+    await running
+  })
+
+  it('does not show old activity in an unplanned folder or Build for stale files', () => {
+    const base = { hasFolder: true, folder: '/proj', running: false, planned: false, activity: [{ id: 'old', label: 'Previous project work', state: 'done' }] }
+    const unplanned = renderPlan({ ...base, status: { ...status(), target: '/proj', mode: 'briefing', canPlan: true } })
+    assert.match(unplanned, /data-action="plan"/)
+    assert.doesNotMatch(unplanned, /Previous project work|Created Plan|data-action="build"/)
+    const stale = renderPlan({ ...base, planned: true, status: { ...status(), target: '/proj', mode: 'stale', stale: true, canBuild: false } })
+    assert.match(stale, /data-action="replan"/)
+    assert.doesNotMatch(stale, /data-action="build"/)
+  })
+
+  it('ignores late planning events and old webview commands after switching folders', async () => {
+    const { view, host, webview } = panel()
+    let onLine
+    let finish
+    let signal
+    host.runPlanLive = (args, callback, options) => {
+      onLine = callback
+      signal = options.signal
+      return new Promise((resolve) => { finish = resolve })
+    }
+    const running = view.runAgent({ command: 'plan' }, ['--blueprint', '/blue', '--target', '/proj'], '/proj')
+    host.workspaceFolder = () => '/other'
+    host.planWritten = () => false
+    host.runPlan = () => ({ code: 0, stderr: '', status: { ...status(), approved: false, target: '/other', mode: 'briefing', stages: [] } })
+    view.render()
+    assert.equal(signal.aborted, true)
+    onLine(JSON.stringify({ event: 'stage', stage: 'architecture', detail: 'Old model response' }))
+    finish({ code: 1, stderr: 'Old failure' })
+    await running
+    webview.handler({ command: 'open-doc', identity: JSON.stringify(['/proj', '/blue']), file: 'docs/PROJECT_SPEC.md' })
+    assert.equal(host.opened.length, 0)
+    assert.match(webview.htmlText, /data-action="plan"/)
+    assert.doesNotMatch(webview.htmlText, /Old model response|Old failure|data-action="build"/)
+    assert.equal(view.running, false)
+  })
+
+  it('waits for the cancelled planning process before starting a fresh Replan', async () => {
+    const { view, host } = panel()
+    const runs = []
+    host.runPlanLive = (args, onLine, options) => new Promise((resolve) => {
+      runs.push({ args, signal: options.signal, resolve })
+    })
+    const first = view.runAgent({ command: 'plan' }, [], '/proj')
+    const replacement = view.runAgent({ command: 'replan' }, [], '/proj')
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].signal.aborted, true)
+    runs[0].resolve({ code: 1, stderr: 'Cancelled' })
+    await first
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(runs.length, 2)
+    assert.equal(runs[1].args.includes('--replan'), true)
+    runs[1].resolve({ code: 0, stderr: '' })
+    await replacement
+    assert.equal(view.activity, null)
+    assert.equal(view.running, false)
+  })
+
+  it('does not dispatch Build when backend readiness is false', () => {
+    const { view, host, webview } = panel()
+    let generated = false
+    host.runGenerate = () => { generated = true }
+    host.runPlan = () => ({ code: 0, stderr: '', status: { ...status(), canBuild: false } })
+    view.render()
+    webview.handler({ command: 'build' })
+    assert.equal(generated, false)
+  })
+
   it('keeps the approved plan still when a document is opened', () => {
     const { webview, host } = panel()
     const settled = webview.writes
@@ -127,8 +249,8 @@ describe('plan view', () => {
         approved: false,
         ok: true,
         stale: false,
-        sessionStatus: 'initializing',
-        planningFolder: null,
+        sessionStatus: 'awaiting_approval',
+        planningFolder: '/projects/test-02',
         approvedFolder: null,
         summary: 'Login uses /login.'
       }

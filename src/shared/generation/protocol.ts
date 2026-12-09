@@ -16,6 +16,12 @@ export interface GenerationEvent {
   added?: number
   removed?: number
   text?: string
+  operation?: 'model' | 'tool' | 'editing' | 'verification' | 'retry'
+  elapsedMs?: number
+  limitMs?: number
+  target?: string
+  blueprint?: string
+  budgetExhausted?: boolean
 }
 
 export type ToolCode = 'ok' | 'rejected' | 'not_found' | 'ambiguous' | 'timeout' | 'crash' | 'failed'

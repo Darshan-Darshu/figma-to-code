@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict')
 const path = require('node:path')
+const fs = require('node:fs')
+const os = require('node:os')
 const { describe, it } = require('node:test')
 const { createGenerationPanel } = require('./generation-host')
 const { createBugsPanel } = require('./sidebar-host')
@@ -49,6 +51,46 @@ function bugsPanel(context) {
 }
 
 describe('bugs panel', () => {
+  it('rejects stale generation actions and blocks replacement until an aborted edit settles', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-stop-'))
+    fs.mkdirSync(path.join(folder, 'src'))
+    fs.writeFileSync(path.join(folder, 'src/App.tsx'), 'initial')
+    let release
+    const opened = new Promise((resolve) => { release = resolve })
+    let writes = 0
+    let starts = 0
+    const panel = createGenerationPanel({
+      vscode: {
+        window: { showErrorMessage() {} }, commands: { executeCommand() {} },
+        Uri: { file: (file) => file }, WorkspaceEdit: class { replace() {} },
+        workspace: { openTextDocument: () => opened, applyEdit: async () => { writes += 1; return true } }
+      },
+      workspaceFolder: () => folder, blueprintDir: () => '/blue', planWritten: () => true,
+      runPlan: () => ({ status: { canBuild: true, approved: true, approvedFolder: folder } }),
+      spawnRun: () => { starts += 1; return { cancel() {}, result() {}, stop() {} } }
+    })
+    try {
+      panel.start()
+      assert.equal(starts, 1)
+      panel.onLine(JSON.stringify({ type: 'tool', id: 'write', name: 'edit_file', input: { path: 'src/App.tsx', scope: 'agent', old_string: 'initial', new_string: 'changed' } }))
+      assert.equal(panel.pendingTools.size, 1)
+      panel.stop()
+      panel.onClose(0, '')
+      panel.start()
+      assert.equal(starts, 1)
+      assert.equal(panel.state.label, 'Waiting for cancelled tools to finish')
+      release({ getText: () => 'initial', positionAt: () => 0 })
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(writes, 0)
+      assert.equal(panel.pendingTools.size, 0)
+      panel.onMessage({ command: 'retry', runId: 0 })
+      assert.equal(starts, 1)
+      panel.onMessage({ command: 'retry', runId: panel.runId })
+      assert.equal(starts, 2)
+      panel.onLine(JSON.stringify({ type: 'event', event: { kind: 'status', mode: 'verified', label: 'Wrong folder', target: '/other' } }))
+      assert.notEqual(panel.state.label, 'Wrong folder')
+    } finally { panel.dispose(); fs.rmSync(folder, { recursive: true, force: true }) }
+  })
   it('keeps its page when generation renders in its own view', () => {
     const { context } = memoryState()
     const { page } = bugsPanel(context)

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { IntentInput, VisionInput } from '../../shared/agent.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { chooseVisionModel, completeAgentTurn, completeGenerationTurn, completeJson, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAgentToolCalls, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
+import { chooseVisionModel, completeAgentTurn, completeBoundedGenerationAgent, generationWaitSettings, completePlanningAgentTurn, planningWaitSettings, completeGenerationTurn, completeJson, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAgentToolCalls, parseAnnotationIntent, parseGenerationTurn, retrieveDocuments } from './ollama.ts'
 
 const brief =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -312,6 +312,29 @@ describe('completeGenerationTurn', () => {
 })
 
 describe('completeAgentTurn', () => {
+  it('uses separate configurable planning waits and bounds a stalled first response', async () => {
+    assert.deepEqual(generationWaitSettings({}), { firstByteMs: 60_000, idleMs: 60_000, deadlineMs: 180_000, phaseMs: 600_000, runMs: 1_800_000, toolMs: 60_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000 })
+    assert.equal(generationWaitSettings({ GENERATION_RUN_TIMEOUT_MS: '250', GENERATION_IDLE_TIMEOUT_MS: '-1' }).runMs, 250)
+    assert.equal(generationWaitSettings({ GENERATION_IDLE_TIMEOUT_MS: '-1' }).idleMs, 60_000)
+    const generation = await completeBoundedGenerationAgent([{ role: 'user', content: 'Implement.' }], [], async () => new Promise(() => {}), { firstByteMs: 10, idleMs: 10, deadlineMs: 30 })
+    assert.equal(generation.timedOut, true)
+    assert.match(generation.message ?? '', /Ollama generation request timed out.*first response/)
+    assert.deepEqual(planningWaitSettings({}), { firstByteMs: 60_000, idleMs: 60_000, deadlineMs: 180_000, runMs: 600_000 })
+    assert.equal(planningWaitSettings({ PLANNING_RUN_TIMEOUT_MS: '250', PLANNING_IDLE_TIMEOUT_MS: '-1' }).runMs, 250)
+    assert.equal(planningWaitSettings({ PLANNING_IDLE_TIMEOUT_MS: '-1' }).idleMs, 60_000)
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [], async () => new Promise(() => {}), { firstByteMs: 10, idleMs: 10, deadlineMs: 30 })
+    assert.equal(result.failed, true)
+    assert.equal(result.timedOut, true)
+    assert.match(result.message ?? '', /Ollama planning request timed out.*first response/)
+  })
+
+  it('reports an idle planning stream separately from the first-response wait', async () => {
+    const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new TextEncoder().encode('{"message":{"content":"Reading sources."}}\n')) } })
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [], async () => new Response(stream), { firstByteMs: 100, idleMs: 10, deadlineMs: 200 })
+    assert.equal(result.timedOut, true)
+    assert.match(result.message ?? '', /idle response/)
+  })
+
   it('sends native tools to glm-4.7-flash and reads tool_calls', async () => {
     let request: { model?: string; format?: string; options?: { num_ctx?: number }; tools?: { function: { name: string } }[] } = {}
     const turn = await completeAgentTurn(

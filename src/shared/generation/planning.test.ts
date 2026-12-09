@@ -361,7 +361,7 @@ describe('planning run', () => {
     assert.equal(planned.session.status, 'awaiting_approval')
   })
 
-  it('keeps a decision whose screen still exists when annotations change', async () => {
+  it('starts replan without previous decisions, answers, or approval', async () => {
     const input = loginGenerationInput()
     input.project.plan.framework = 'react'
     const knowledge = remember(emptyKnowledge(), {
@@ -390,7 +390,7 @@ describe('planning run', () => {
     assert.equal(stale.session.stale, true)
     const replanned = await runPlanning({
       input,
-      session: stale.session,
+      session: { ...stale.session, answers: [{ questionId: 'old', value: 'Old answer', notDecided: false }], reviewNotes: ['Old review'], approvedFolder: '/old', approval: 'approved', activeFolder: '/current' },
       knowledge: dropped,
       action: 'replan',
       complete: async () => ({
@@ -401,8 +401,13 @@ describe('planning run', () => {
         }
       })
     })
-    assert.equal(replanned.knowledge.entries.some((entry) => entry.topic === 'routing'), true)
+    assert.equal(replanned.knowledge.entries.some((entry) => entry.topic === 'routing'), false)
     assert.equal(replanned.knowledge.entries.some((entry) => entry.topic === 'removed'), false)
+    assert.deepEqual(replanned.session.answers, [])
+    assert.deepEqual(replanned.session.reviewNotes, [])
+    assert.equal(replanned.session.approval, 'pending')
+    assert.equal(replanned.session.approvedFolder, null)
+    assert.equal(replanned.session.activeFolder, '/current')
     assert.equal(replanned.session.specRevision, 4)
   })
 })

@@ -14,18 +14,27 @@ class GenerationPanel {
     this.host = host
     this.state = emptyView()
     this.child = null
+    this.pendingTools = new Map()
+    this.stopping = false
+    this.runId = 0
   }
 
   resolveWebviewView(webviewView) {
     this.view = webviewView
     webviewView.webview.options = { enableScripts: true }
     webviewView.webview.onDidReceiveMessage((message) => this.onMessage(message))
+    webviewView.onDidDispose?.(() => this.dispose())
+    this.workspaceListener = this.host.vscode.workspace?.onDidChangeWorkspaceFolders?.(() => {
+      if (this.child && !sameFolder(this.folder, this.host.workspaceFolder())) this.stop()
+    })
     this.render()
   }
 
   onMessage(message) {
     if (!message || !message.command) return
-    if (message.command === 'generate' || message.command === 'retry' || message.command === 'continue') return this.start()
+    if (message.runId !== undefined && message.runId !== this.runId) return
+    if (message.command === 'restart' && !this.state.budgetExhausted) return
+    if (message.command === 'generate' || message.command === 'retry' || message.command === 'continue' || message.command === 'restart') return this.start(message.command === 'restart')
     if (message.command === 'stop') return this.stop()
     if (message.command === 'answer') return this.answer(String(message.text || ''))
     if (message.command === 'select-task') {
@@ -37,7 +46,13 @@ class GenerationPanel {
     if (message.command === 'open-app') return this.host.openApp()
   }
 
-  start() {
+  start(restart = false) {
+    if (this.child) return
+    if (this.pendingTools.size) {
+      this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'blocked', label: 'Waiting for cancelled tools to finish' })
+      this.render()
+      return
+    }
     const folder = this.host.workspaceFolder()
     const blueprint = this.host.blueprintDir()
     if (!folder || !blueprint) {
@@ -45,14 +60,17 @@ class GenerationPanel {
       return
     }
     const current = this.host.runPlan(['status', '--blueprint', blueprint, '--target', folder])
-    const approvedHere = current?.status?.approved && sameFolder(folder, current.status.approvedFolder) && this.host.planWritten(folder)
+    const approvedHere = current?.status?.canBuild !== false && current?.status?.approved && sameFolder(folder, current.status.approvedFolder) && this.host.planWritten(folder)
     if (!approvedHere) {
       const waiting = sameFolder(folder, current?.status?.planningFolder) && this.host.planWritten(folder)
       this.host.vscode.window.showErrorMessage(waiting ? 'Approve the plan before generating.' : 'Plan this folder before generating.')
       return
     }
     const runId = (this.runId ?? 0) + 1
+    this.folder = folder
+    this.blueprint = current.status.workspaceBlueprint || blueprint
     this.runId = runId
+    this.stopping = false
     if (this.child) this.child.stop()
     resetTools()
     this.state = emptyView()
@@ -60,13 +78,13 @@ class GenerationPanel {
     this.state.label = 'Creating project'
     this.render()
     void this.host.vscode.commands.executeCommand(`${VIEW_ID}.focus`)
-    this.child = spawnRun(blueprint, folder, (line) => {
+    this.child = (this.host.spawnRun || spawnRun)(this.blueprint, folder, (line) => {
       if (this.runId !== runId) return
       this.onLine(line)
     }, (code, stderr) => {
       if (this.runId !== runId) return
       this.onClose(code, stderr)
-    })
+    }, restart)
   }
 
   onLine(line) {
@@ -77,20 +95,41 @@ class GenerationPanel {
       return
     }
     if (message.type === 'event') {
+      if (message.event?.target && !sameFolder(message.event.target, this.folder)) return
+      if (message.event?.blueprint && !sameFolder(message.event.blueprint, this.blueprint)) return
       this.state = applyGenerationEvent(this.state, message.event)
       this.render()
       return
     }
-    if (message.type === 'tool' && this.child) {
+    if (message.type === 'cancel-tools') { this.stop(); return }
+    if (message.type === 'tool' && this.child && !this.stopping && sameFolder(this.folder, this.host.workspaceFolder())) {
       const child = this.child
-      void executeTool(this.host.vscode, this.host.workspaceFolder(), this.host.blueprintDir(), message).then((result) => {
-        child.result(message.id, result.ok === true, result.text || '', result.code || '')
-      })
+      const controller = new AbortController()
+      const key = `${this.runId}:${message.id}`
+      this.pendingTools.set(key, controller)
+      void executeTool(this.host.vscode, this.folder, this.blueprint, message, controller.signal).then((result) => {
+        if (this.child === child && !this.stopping) child.result(message.id, result.ok === true, result.text || '', result.code || '')
+      }).catch((error) => {
+        if (this.child === child && !this.stopping) child.result(message.id, false, error.message, 'crash')
+      }).finally(() => { this.pendingTools.delete(key); this.render() })
     }
   }
 
   stop() {
+    this.stopping = true
+    if (this.child && this.state.mode === 'running') {
+      this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'running', label: 'Stopping generation' })
+      this.render()
+    }
+    for (const controller of this.pendingTools.values()) controller.abort()
     this.child?.cancel()
+  }
+
+  dispose() {
+    this.stop()
+    this.workspaceListener?.dispose()
+    this.child?.stop()
+    this.runId = (this.runId ?? 0) + 1
   }
 
   answer(text) {
@@ -99,6 +138,9 @@ class GenerationPanel {
 
   onClose(code, stderr) {
     this.child = null
+    const detail = String(stderr || '').trim()
+    if (code !== 0 && detail && !this.state.feed.some((entry) => entry.line.includes(detail))) this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: detail })
+    if (this.stopping && (this.state.mode === 'running' || this.state.mode === 'needs_you')) this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'stopped', label: 'Stopped' })
     if (code === 2) {
       this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'stuck', label: 'Stuck' })
       this.render()
@@ -107,14 +149,17 @@ class GenerationPanel {
     if (this.state.mode === 'running' || this.state.mode === 'needs_you') {
       this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'blocked', label: code === 0 ? 'Verification evidence missing' : 'Blocked' })
       const detail = String(stderr || '').trim()
-      if (detail) this.host.vscode.window.showErrorMessage(detail)
+      if (detail) {
+        this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: detail })
+        this.host.vscode.window.showErrorMessage(detail)
+      }
     }
     this.render()
   }
 
   render() {
     if (!this.view) return
-    this.view.webview.html = renderGeneration(this.state)
+    this.view.webview.html = renderGeneration({ ...this.state, runId: this.runId })
   }
 }
 
@@ -123,7 +168,7 @@ function sameFolder(left, right) {
   return path.resolve(left) === path.resolve(right)
 }
 
-function spawnRun(blueprint, folder, onLine, onClose) {
+function spawnRun(blueprint, folder, onLine, onClose, restart = false) {
   const repo = path.resolve(__dirname, '..')
   const child = spawn('node', [
     '--experimental-strip-types',
@@ -134,7 +179,8 @@ function spawnRun(blueprint, folder, onLine, onClose) {
     '--blueprint',
     blueprint,
     '--target',
-    folder
+    folder,
+    ...(restart ? ['--restart', 'true'] : [])
   ], { cwd: repo, env: { ...process.env, NODE_NO_WARNINGS: '1' } })
   let buffer = ''
   let stderr = ''

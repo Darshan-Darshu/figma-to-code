@@ -8,6 +8,7 @@ export const PANEL_STAGES = [
   ['api', 'APIs'],
   ['requirements', 'Requirements'],
   ['gaps', 'Gaps'],
+  ['research', 'Research'],
   ['architecture', 'Architecture'],
   ['documents', 'Documents'],
   ['tasks', 'Tasks'],
@@ -15,6 +16,14 @@ export const PANEL_STAGES = [
 ] as const
 
 export interface PlanPanelStatus {
+  target?: string
+  mode?: PanelMode
+  canBuild?: boolean
+  canPlan?: boolean
+  canReplan?: boolean
+  canContinue?: boolean
+  canRetry?: boolean
+  generating?: boolean
   ok: boolean
   message: string
   approved: boolean
@@ -49,7 +58,10 @@ export function buildPlanStatus(input: CompileInput, model: PlanModel, validatio
   const acceptedTopics = new Set(knowledge.filter((entry) => entry.category === 'decision' && entry.approved).map((entry) => entry.topic))
   return {
     ok: validation.ok,
-    message: validation.message,
+    message: session?.failedStage?.message ?? (session?.status === 'needs_revision' ? session.reviewNotes.join(' ') || validation.message
+      : session?.status === 'awaiting_approval' || session?.status === 'approved' ? validation.message
+      : session?.status === 'awaiting_clarification' ? session.pendingQuestions[0]?.title ?? 'Answer the open questions.'
+      : session?.activeProgress?.detail ?? ''),
     approved,
     framework: model.decisions.framework,
     stale: session?.stale === true || session?.status === 'stale',
@@ -97,7 +109,7 @@ function decisionsFrom(enrichment: PlanEnrichment | null, acceptedTopics: Set<st
 
 function stageRows(session: PlanningSession | null): PlanPanelStatus['stages'] {
   const done = new Set(session?.completedStages ?? [])
-  const failed = session?.status === 'failed' ? session.failedStage?.stage : undefined
+  const failed = session?.status === 'failed' || session?.status === 'needs_revision' ? session.failedStage?.stage : undefined
   let active = ''
   if (session?.status === 'analyzing_sources') active = 'figma'
   if (session?.status === 'analyzing_gaps') active = 'gaps'
@@ -105,11 +117,12 @@ function stageRows(session: PlanningSession | null): PlanPanelStatus['stages'] {
   if (session?.status === 'generating_documents') active = 'documents'
   if (session?.status === 'generating_tasks') active = 'tasks'
   if (session?.status === 'validating') active = 'validation'
+  if (session?.activeProgress && !failed && session.status !== 'awaiting_clarification') active = session.activeProgress.stage
   return PANEL_STAGES.map(([id, label]) => ({
     id,
     label,
     state: failed === id ? 'failed' : done.has(id) ? 'done' : active === id ? 'active' : 'waiting',
-    detail: failed === id ? session?.failedStage?.message ?? '' : ''
+    detail: failed === id ? session?.failedStage?.message ?? '' : active === id ? session?.activeProgress?.detail ?? '' : ''
   }))
 }
 
@@ -119,6 +132,8 @@ export function panelMode(input: { hasFolder: boolean; hasBlueprint: boolean; ru
   if (!input.hasFolder) return 'empty'
   if (!input.hasBlueprint || !input.status) return 'missing'
   if (input.running) return 'running'
+  if (input.status.target && !sameFolder(input.folder, input.status.target)) return 'briefing'
+  if (input.status.mode) return input.status.mode
   if (input.failedHere && !sameFolder(input.folder, input.status.approvedFolder)) return 'failed'
   if (input.status.sessionStatus === 'failed') return 'failed'
   if (sameFolder(input.folder, input.status.activeFolder) && input.status.sessionStatus === 'awaiting_clarification' && input.status.questions.length > 0) return 'questions'
@@ -126,7 +141,8 @@ export function panelMode(input: { hasFolder: boolean; hasBlueprint: boolean; ru
   if (revisionHere) return 'review'
   if (input.planned && input.status.stale) return 'stale'
   if (input.status.approved && input.planned && sameFolder(input.folder, input.status.approvedFolder)) return 'approved'
-  if (input.planned) return 'review'
+  if (input.planned && sameFolder(input.folder, input.status.planningFolder) && input.status.sessionStatus === 'awaiting_approval') return 'review'
+  if (input.planned) return 'stale'
   if (input.status.stale) return 'stale'
   return 'briefing'
 }

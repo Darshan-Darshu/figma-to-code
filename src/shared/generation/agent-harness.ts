@@ -2,11 +2,11 @@ import { commandText, frameworkAdapter, projectReady } from './adapter.js'
 import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
 import { contractNodeText, contractLevel, tokenPage, type DesignContract } from './design-contract.js'
 import { screenPlanSection } from './documents.js'
-import { browserExpectMiss, browserScript, browserStepIssue, lineChange, screenshotGate, screenshotPath, visualVerdict, type ScreenshotIO } from './gates.js'
+import { browserExpectMiss, browserScript, browserStepIssue, lineChange, screenshotGate, screenshotPath, visualVerdict, type ScreenshotIO, type VisualJudge } from './gates.js'
 import { generationAllowed } from './config.js'
 import { errorLocations, formatExcerpt, missedPatchExcerpt, prependExcerpts, sourceWindow } from './error-context.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
-import { readCursorPlan, type CursorTodo } from './planning-tools.js'
+import { readCursorPlan, cursorPlanError, type CursorTodo } from './planning-tools.js'
 import { declarationsFromContracts, invalidCustomProperties, renderTokenCss } from './token-css.js'
 import type { GenerationEvent, ToolResult } from './protocol.js'
 import {
@@ -59,8 +59,10 @@ export interface ApprovedPlanningContext {
 
 export interface AgentIO extends ScreenshotIO {
   emit(event: GenerationEvent): void
-  call(name: string, input: Record<string, string>): Promise<ToolResult>
-  completeAgent(messages: AgentMessage[], tools: ToolDefinition[]): Promise<AgentTurn>
+  call(name: string, input: Record<string, string>, wait?: { deadlineMs: number }): Promise<ToolResult>
+  completeAgent(messages: AgentMessage[], tools: ToolDefinition[], wait?: { signal: AbortSignal; deadlineMs: number }): Promise<AgentTurn>
+  signal?: AbortSignal
+  judge?(screenshot: string, reference: string, regions?: string, wait?: { signal: AbortSignal }): Promise<VisualJudge>
   designContract(screenId: string): DesignContract | null
   cancelled(): boolean
 }
@@ -73,6 +75,12 @@ export interface ScreenNote {
 }
 
 export interface AgentState {
+  elapsedMs?: number
+  phaseElapsedMs?: number
+  phaseRetries?: number
+  budgetArtifactId?: string
+  budgetTaskId?: string
+  taskContextKey?: string
   emptyBuild: boolean
   scaffoldSteps: string[]
   blocked: { taskId: string; reason: string } | null
@@ -132,6 +140,12 @@ export function readAgentState(value: unknown): AgentState {
   const screenEdits = typeof record.agentScreenEdits === 'number' ? record.agentScreenEdits : 0
   return {
     emptyBuild: record.emptyBuild === true,
+    taskContextKey: typeof record.agentTaskContextKey === 'string' ? record.agentTaskContextKey : undefined,
+    elapsedMs: finiteDuration(record.agentElapsedMs),
+    phaseElapsedMs: finiteDuration(record.agentPhaseElapsedMs),
+    phaseRetries: finiteDuration(record.agentPhaseRetries),
+    budgetArtifactId: typeof record.agentBudgetArtifactId === 'string' ? record.agentBudgetArtifactId : undefined,
+    budgetTaskId: typeof record.agentBudgetTaskId === 'string' ? record.agentBudgetTaskId : undefined,
     scaffoldSteps: strings(record.scaffoldSteps),
     blocked: blocked && typeof blocked.taskId === 'string' && typeof blocked.reason === 'string' ? { taskId: blocked.taskId, reason: blocked.reason } : null,
     messages: readMessages(record.agentMessages),
@@ -183,6 +197,12 @@ export function agentStateText(state: AgentState): string {
     transcript: null,
     units: {},
     agentMessages: state.messages,
+    agentTaskContextKey: state.taskContextKey,
+    agentElapsedMs: state.elapsedMs,
+    agentPhaseElapsedMs: state.phaseElapsedMs,
+    agentPhaseRetries: state.phaseRetries,
+    agentBudgetArtifactId: state.budgetArtifactId,
+    agentBudgetTaskId: state.budgetTaskId,
     agentIteration: state.iteration,
     agentEdits: state.edits,
     agentScreenEdits: state.screenEdits,
@@ -213,27 +233,124 @@ export async function runAgentHarness(input: {
   contexts?: Record<string, TaskContext | undefined>
   planning?: ApprovedPlanningContext
   cursorPlan?: string
+  limits?: { phaseMs?: number; runMs?: number; deadlineMs?: number; toolMs?: number; shellMs?: number; browserMs?: number; cleanupMs?: number }
+  now?: () => number
   persist?: (state: AgentState) => Promise<void>
 }): Promise<{ code: number; message: string; state: AgentState }> {
-  const io = input.io
+  const io: AgentIO = { ...input.io }
   const state = copyState(input.state)
   discardUnsignedVertexCalls(state)
   const screenFiles = new Set(input.graph.tasks.filter((task) => task.screenId).flatMap((task) => task.files))
   state.screenEdits = Math.max(state.screenEdits, countSuccessfulScreenEdits(state.messages, screenFiles))
+  const now = input.now ?? Date.now
+  const started = now()
+  const priorElapsed = state.elapsedMs ?? 0
+  let phaseStarted = started
+  let priorPhaseElapsed = state.phaseElapsedMs ?? 0
+  const limits = { phaseMs: 600_000, runMs: 1_800_000, deadlineMs: 180_000, toolMs: 60_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000, ...input.limits }
+  const remaining = () => Math.min(limits.runMs - priorElapsed - Math.max(0, now() - started), limits.phaseMs - priorPhaseElapsed - Math.max(0, now() - phaseStarted))
+  const waitKind = () => remaining() >= limits.deadlineMs ? 'request deadline' : limits.runMs - priorElapsed - Math.max(0, now() - started) <= limits.phaseMs - priorPhaseElapsed - Math.max(0, now() - phaseStarted) ? 'run deadline' : 'phase deadline'
+  const updateElapsed = () => {
+    state.elapsedMs = priorElapsed + Math.max(0, now() - started)
+    state.phaseElapsedMs = priorPhaseElapsed + Math.max(0, now() - phaseStarted)
+  }
+  state.budgetTaskId ??= state.activeScreen
+  const resetPhaseTime = () => {
+    if (state.budgetTaskId === state.activeScreen) return
+    state.budgetTaskId = state.activeScreen
+    priorPhaseElapsed = 0; phaseStarted = now(); state.phaseElapsedMs = 0; state.phaseRetries = 0
+  }
+  let fatalToolFailure = ''
+  let toolSequence = 0
+  io.call = async (name, args) => {
+    const cleanup = name === 'browser' && args.action === 'stop'
+    if (!cleanup && (io.cancelled() || fatalToolFailure)) return { ok: false, text: fatalToolFailure || 'Generation stopped.', code: 'failed' }
+    if (!cleanup && remaining() <= 0) {
+      fatalToolFailure = `Generation time budget exhausted during ${state.activeScreen || 'setup'}. Restart generation to begin a new budget; existing files are preserved.`
+      return { ok: false, code: 'timeout', text: fatalToolFailure }
+    }
+    const cap = cleanup ? limits.cleanupMs : name === 'shell' || name === 'run_command' ? limits.shellMs : name === 'browser' ? limits.browserMs : limits.toolMs
+    const deadlineMs = Math.max(1, Math.min(cap, cleanup ? cap : remaining()))
+    const id = `tool-${++toolSequence}`
+    const label = `${state.activeScreen || 'Setup'}: Waiting for ${name}${args.path ? ` ${args.path}` : args.action ? ` ${args.action}` : ''}`
+    const began = Date.now()
+    const operation = /write|edit|patch/.test(name) ? 'editing' : 'tool'
+    io.emit({ kind: 'status', mode: 'running', label, taskId: state.activeScreen, id, operation, elapsedMs: 0, limitMs: deadlineMs })
+    const heartbeat = setInterval(() => io.emit({ kind: 'status', mode: 'running', label: `${label} (${Math.floor((Date.now() - began) / 1000)}s/${Math.ceil(deadlineMs / 1000)}s)`, taskId: state.activeScreen, id, operation, elapsedMs: Date.now() - began, limitMs: deadlineMs }), 15_000)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let abort: (() => void) | undefined
+    try {
+      const interrupted = new Promise<ToolResult>((resolve) => {
+        timer = setTimeout(() => resolve({ ok: false, code: 'timeout', text: `${label}: tool result deadline expired.` }), deadlineMs)
+        abort = () => resolve({ ok: false, code: 'failed', text: 'Generation stopped.' })
+        io.signal?.addEventListener('abort', abort, { once: true })
+        if (io.signal?.aborted) abort()
+      })
+      const result = await Promise.race([input.io.call(name, args, { deadlineMs }), interrupted])
+      if (result.code === 'timeout' && !cleanup) fatalToolFailure = result.text
+      if (!result.ok) io.emit({ kind: 'feed', tone: 'note', line: result.text, taskId: state.activeScreen })
+      return result
+    } catch (error) {
+      fatalToolFailure = `${label}: ${error instanceof Error ? error.message : String(error)}`
+      return { ok: false, code: 'crash', text: fatalToolFailure }
+    } finally {
+      clearTimeout(timer)
+      clearInterval(heartbeat)
+      if (abort) io.signal?.removeEventListener('abort', abort)
+    }
+  }
+  const evidence = async <Value>(operation: (signal: AbortSignal) => Promise<Value>, failure: Value): Promise<Value> => {
+    const deadlineMs = Math.max(1, Math.min(limits.toolMs, remaining()))
+    if (remaining() <= 0 || io.cancelled()) return failure
+    io.emit({ kind: 'status', mode: 'running', label: `${state.activeScreen}: Verifying screenshot`, taskId: state.activeScreen, operation: 'verification', limitMs: deadlineMs, elapsedMs: 0 })
+    const controller = new AbortController()
+    const signal = io.signal ? AbortSignal.any([controller.signal, io.signal]) : controller.signal
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let abort: (() => void) | undefined
+    try {
+      const interrupted = new Promise<Value>((resolve) => {
+        timer = setTimeout(() => { fatalToolFailure = `${state.activeScreen}: screenshot verification deadline expired.`; controller.abort() }, deadlineMs)
+        abort = () => resolve(failure)
+        signal.addEventListener('abort', abort, { once: true })
+        if (signal.aborted) abort()
+      })
+      return await Promise.race([operation(signal), interrupted])
+    } finally { clearTimeout(timer); if (abort) signal.removeEventListener('abort', abort) }
+  }
+  io.pixels = (screenshot, reference) => evidence(() => input.io.pixels?.(screenshot, reference) ?? Promise.resolve(null), null)
+  if (input.io.judge) io.judge = (screenshot, reference, regions) => evidence((signal) => input.io.judge!(screenshot, reference, regions, { signal }), { ok: false, message: 'Screenshot verification stopped or timed out.' })
   const save = async () => {
-    if (input.persist) await input.persist(state)
+    updateElapsed()
+    if (input.persist) {
+      try { await input.persist(state) } catch (error) {
+        const message = `Could not save generation-state.json: ${error instanceof Error ? error.message : String(error)}`
+        io.emit({ kind: 'feed', tone: 'note', line: message })
+        io.emit({ kind: 'status', mode: 'blocked', label: 'State save failed' })
+        throw new Error(message)
+      }
+    }
   }
   const finish = async (code: number, message: string, mode: 'blocked' | 'stopped' | 'verified', label: string) => {
     await io.call('browser', { action: 'stop' }).catch(() => undefined)
-    io.emit({ kind: 'status', mode, label })
+    if (mode === 'verified' && io.cancelled()) {
+      state.matched = false
+      code = 0; mode = 'stopped'; label = 'Stopped'; message = 'Stopped.'
+    } else if (mode === 'verified' && (remaining() <= 0 || fatalToolFailure)) {
+      state.matched = false
+      code = 1; mode = 'blocked'; label = 'Blocked'
+      message = fatalToolFailure || 'Generation stopped or exceeded its time budget before verification completed.'
+    }
     await save()
+    io.emit({ kind: 'status', mode, label, budgetExhausted: mode === 'blocked' && remaining() <= 0 })
     return { code, message, state }
   }
   const allowed = generationAllowed(input.spec, input.config)
   if (!allowed.ok) return finish(1, allowed.message, 'blocked', 'Blocked')
+  if (state.budgetArtifactId && state.budgetArtifactId !== (input.config.artifactId ?? 'legacy')) return finish(1, 'Generation state belongs to a different approved artifact. Restart generation without deleting project files.', 'blocked', 'Blocked')
+  state.budgetArtifactId = input.config.artifactId ?? 'legacy'
   const planText = input.cursorPlan?.trim() ?? ''
   const planTodos = planText ? readCursorPlan(planText) : null
-  if (planText && !planTodos) return finish(1, 'The approved plan could not be read.', 'blocked', 'Blocked')
+  if (planText && !planTodos) return finish(1, cursorPlanError(planText) ?? 'The approved plan could not be read.', 'blocked', 'Blocked')
   const todos = planTodos ?? []
   if (input.config.artifactId && (input.planning?.artifactId !== input.config.artifactId || input.graph.tasks.some((task) => !input.contexts?.[task.id]))) return finish(1, 'The approved planning context is missing or does not match the artifact.', 'blocked', 'Blocked')
 
@@ -271,14 +388,22 @@ export async function runAgentHarness(input: {
     return openingMessages(input.config, screen)
   }
   const hadTranscript = state.messages.length > 0
+  let activeTodo: CursorTodo | null = todos.find((todo) => todo.id === state.activeScreen) ?? null
   if (hadTranscript) {
-    const opening = openingFor(state.activeScreen)
+    const opening = activeTodo ? todoOpening(input.config, activeTodo) : openingFor(state.activeScreen)
+    const key = activeTodo ? JSON.stringify([input.config.artifactId ?? '', activeTodo.id, activeTodo.content, activeTodo.section]) : ''
+    if (activeTodo && state.taskContextKey !== key) {
+      state.messages = workerOpening(opening, activeTodo.section, '', `Existing files are preserved. Recheck the active task before report_phase.\n${state.lastVerdict}`)
+      state.taskContextKey = key
+      state.leadMessages = []
+      state.matched = false
+      io.emit({ kind: 'feed', tone: 'note', line: `Restored corrected instructions for ${activeTodo.id}; existing files are preserved.` })
+    }
     const index = state.messages.findIndex((message) => message.role === 'user' && message.name === 'design_context')
     if (index >= 0 && opening[1]) state.messages[index] = opening[1]
     else if (opening[1]) state.messages.push(opening[1])
   }
   let stale = ''
-  let activeTodo: CursorTodo | null = null
   if (state.matched) {
     state.matched = false
     io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
@@ -317,6 +442,8 @@ export async function runAgentHarness(input: {
 
   for (let iteration = state.iteration + 1; iteration <= stepLimit; iteration += 1) {
     if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
+    if (fatalToolFailure) return { kind: 'exit', result: await finish(1, fatalToolFailure, 'blocked', 'Blocked') }
+    if (remaining() <= 0) return { kind: 'exit', result: await finish(1, `Generation ${state.elapsedMs! >= limits.runMs ? 'run' : 'phase'} time budget exhausted during ${state.activeScreen || 'setup'}. Restart generation to begin a new budget; existing files are preserved.`, 'blocked', 'Blocked') }
     if (state.implementationRequired && state.implementationTurns >= IMPLEMENTATION_TURN_LIMIT) {
       state.blocked = { taskId: 'agent', reason: IMPLEMENTATION_STALLED_TEXT }
       return { kind: 'exit', result: await finish(1, IMPLEMENTATION_STALLED_TEXT, 'blocked', 'Blocked') }
@@ -340,26 +467,26 @@ export async function runAgentHarness(input: {
     const tools = toolsForTodo(state.phaseKind === 'repair' ? repairTools() : agentTools(closure, state.implementationRequired), activeTodo, closure)
     state.messages = compactMessages(state.messages)
     await save()
-    let turn = await completeAgentWithProgress(io, state.messages, tools)
+    let turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: Math.min(limits.deadlineMs, remaining()), taskId: state.activeScreen, waitKind: waitKind() })
     rememberPhaseUsage(turn)
-    if (turn.timedOut) {
-      io.emit({ kind: 'feed', tone: 'note', line: TIMEOUT_TEXT })
-      state.messages = compactMessages(state.messages)
+    if (turn.failed && !turn.timedOut && !io.cancelled() && (state.phaseRetries ?? 0) < 1 && remaining() > 0 && /fetch failed|ECONNRESET|ETIMEDOUT|\b50[23]\b|\b429\b|network/i.test(turn.message ?? '') && !/auth|credential|permission|configuration/i.test(turn.message ?? '')) {
+      state.phaseRetries = (state.phaseRetries ?? 0) + 1
+      io.emit({ kind: 'feed', tone: 'note', line: `${state.activeScreen}: retrying transient provider failure (1/1): ${turn.message}` })
       await save()
-      turn = await completeAgentWithProgress(io, state.messages, tools)
-      rememberPhaseUsage(turn)
-    } else if (turn.failed) {
-      turn = await completeAgentWithProgress(io, state.messages, tools)
+      turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: Math.min(limits.deadlineMs, remaining()), taskId: state.activeScreen, waitKind: waitKind() })
       rememberPhaseUsage(turn)
     }
     if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
+    if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
     if (turn.timedOut) {
-      io.emit({ kind: 'feed', tone: 'note', line: TIMEOUT_TEXT })
-      state.blocked = { taskId: 'agent', reason: TIMEOUT_TEXT }
-      return { kind: 'exit', result: await finish(1, TIMEOUT_TEXT, 'blocked', 'Blocked') }
+      const message = `${state.activeScreen || 'Generation'}: ${turn.message ?? TIMEOUT_TEXT}`
+      io.emit({ kind: 'feed', tone: 'note', line: message })
+      state.blocked = { taskId: 'agent', reason: message }
+      return { kind: 'exit', result: await finish(1, message, 'blocked', 'Blocked') }
     }
     if (turn.failed) {
       const message = turn.message || 'The model did not answer.'
+      io.emit({ kind: 'feed', tone: 'note', line: `${state.activeScreen}: ${message}`, taskId: state.activeScreen })
       state.blocked = { taskId: 'agent', reason: message }
       return { kind: 'exit', result: await finish(1, message, 'blocked', 'Blocked') }
     }
@@ -374,6 +501,8 @@ export async function runAgentHarness(input: {
       continue
     }
     const outcome = await applyCalls(turn, closure, input, state, io, streak, names, screenFiles, activeTodo)
+    if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
+    if (fatalToolFailure) return { kind: 'exit', result: await finish(1, fatalToolFailure, 'blocked', 'Blocked') }
     state.iteration = iteration
     if (state.implementationRequired) state.implementationTurns += 1
     await save()
@@ -386,8 +515,17 @@ export async function runAgentHarness(input: {
   }
 
   if (!hadTranscript) return todos.length > 0 ? runTodoLead() : runLead()
-  const resumed = await runWorker(MAX_ITERATIONS)
-  return resumed.kind === 'exit' ? resumed.result : finish(1, 'The screen phase ended.', 'blocked', 'Blocked')
+  const resumed = await runWorker(activeTodo ? PHASE_STEP_LIMIT : MAX_ITERATIONS)
+  if (resumed.kind === 'exit') return resumed.result
+  if (activeTodo) {
+    const prior = state.screenNotes.find((note) => note.screenId === activeTodo!.id)
+    const note = phaseNote(activeTodo.id, resumed.status, state.phaseFiles, state.lastVerdict)
+    state.screenNotes = [...state.screenNotes.filter((item) => item.screenId !== activeTodo!.id), { screenId: activeTodo.id, status: resumed.status, note, attempts: (prior?.attempts ?? 0) + 1 }]
+    activeTodo = null
+    await save()
+    return runTodoLead()
+  }
+  return finish(1, 'The screen phase ended.', 'blocked', 'Blocked')
 
   async function verifyCited(plan: CursorTodo[], freshBuild: boolean): Promise<{ ok: true } | { ok: false; issue: string }> {
     if (!freshBuild) {
@@ -440,21 +578,7 @@ export async function runAgentHarness(input: {
       state.leadMessages.push({ role: 'user', content: `Next todo: ${next.id}` })
       state.leadMessages = compactMessages(state.leadMessages)
       await save()
-      let turn = await completeAgentWithProgress(io, state.leadMessages, leadTools())
-      rememberUsage(turn)
-      if (turn.timedOut || turn.failed) {
-        turn = await completeAgentWithProgress(io, state.leadMessages, leadTools())
-        rememberUsage(turn)
-      }
-      if (turn.timedOut) {
-        state.blocked = { taskId: 'agent', reason: TIMEOUT_TEXT }
-        return finish(1, TIMEOUT_TEXT, 'blocked', 'Blocked')
-      }
-      if (turn.failed) {
-        const message = turn.message || 'The model did not answer.'
-        state.blocked = { taskId: 'agent', reason: message }
-        return finish(1, message, 'blocked', 'Blocked')
-      }
+      const turn: AgentTurn = { content: '', toolCalls: [{ id: `local-${step}`, name: 'run_phase', arguments: { screenId: next.id, brief: next.section } }] }
       const calls = turn.toolCalls ?? []
       const requested = calls.find((call) => call?.name === 'run_phase') ?? calls[0]
       state.leadMessages.push({ role: 'assistant', content: turn.content, toolCalls: turn.toolCalls })
@@ -474,7 +598,9 @@ export async function runAgentHarness(input: {
       state.implementationTurns = 0
       state.implementationRequired = false
       state.phaseUsage = { prompt: 0, completion: 0 }
+      resetPhaseTime()
       activeTodo = next
+      state.taskContextKey = JSON.stringify([input.config.artifactId ?? '', next.id, next.content, next.section])
       clearMeasured(state)
       state.messages = workerOpening(todoOpening(input.config, next), next.section, stale, prior?.note ?? '')
       io.emit({ kind: 'feed', tone: 'note', line: `Phase ${next.id} ${state.phaseKind}` })
@@ -509,21 +635,7 @@ export async function runAgentHarness(input: {
       state.leadMessages.push({ role: 'user', content: `Next screen: ${next.id}` })
       state.leadMessages = compactMessages(state.leadMessages)
       await save()
-      let turn = await completeAgentWithProgress(io, state.leadMessages, leadTools())
-      rememberUsage(turn)
-      if (turn.timedOut || turn.failed) {
-        turn = await completeAgentWithProgress(io, state.leadMessages, leadTools())
-        rememberUsage(turn)
-      }
-      if (turn.timedOut) {
-        state.blocked = { taskId: 'agent', reason: TIMEOUT_TEXT }
-        return finish(1, TIMEOUT_TEXT, 'blocked', 'Blocked')
-      }
-      if (turn.failed) {
-        const message = turn.message || 'The model did not answer.'
-        state.blocked = { taskId: 'agent', reason: message }
-        return finish(1, message, 'blocked', 'Blocked')
-      }
+      const turn: AgentTurn = { content: '', toolCalls: [{ id: `local-${step}`, name: 'run_phase', arguments: { screenId: next.id, brief: 'Implement the screen from the approved design.' } }] }
       const calls = turn.toolCalls ?? []
       const requested = calls.find((call) => call?.name === 'run_phase') ?? calls[0]
       state.leadMessages.push({ role: 'assistant', content: turn.content, toolCalls: turn.toolCalls })
@@ -543,6 +655,7 @@ export async function runAgentHarness(input: {
       state.implementationTurns = 0
       state.implementationRequired = false
       state.phaseUsage = { prompt: 0, completion: 0 }
+      resetPhaseTime()
       state.messages = workerOpening(openingFor(next.id), requested.arguments.brief ?? '', stale, prior?.note ?? '')
       io.emit({ kind: 'feed', tone: 'note', line: `Phase ${next.name} ${state.phaseKind}` })
       const stopped = await runWorker(PHASE_STEP_LIMIT)
@@ -578,6 +691,7 @@ export async function runAgentHarness(input: {
         state.iteration = 0
         state.implementationTurns = 0
         state.phaseUsage = { prompt: 0, completion: 0 }
+        resetPhaseTime()
         state.messages = workerOpening(openingFor(screen.id), 'Repair the regression from the full measurement.', measured.issue, '')
         io.emit({ kind: 'feed', tone: 'note', line: `Phase ${screen.name} repair` })
         const stopped = await runWorker(PHASE_STEP_LIMIT)
@@ -600,18 +714,33 @@ export async function runAgentHarness(input: {
   }
 }
 
-async function completeAgentWithProgress(io: AgentIO, messages: AgentMessage[], tools: ToolDefinition[]): Promise<AgentTurn> {
+async function completeAgentWithProgress(io: AgentIO, messages: AgentMessage[], tools: ToolDefinition[], wait: { deadlineMs: number; taskId: string; waitKind: string }): Promise<AgentTurn> {
   const started = Date.now()
-  io.emit({ kind: 'status', mode: 'running', label: 'Waiting for model' })
+  const controller = new AbortController()
+  const signal = io.signal ? AbortSignal.any([io.signal, controller.signal]) : controller.signal
+  io.emit({ kind: 'status', mode: 'running', label: `${wait.taskId}: Waiting for model`, taskId: wait.taskId, operation: 'model', elapsedMs: 0, limitMs: wait.deadlineMs })
   const timer = setInterval(() => {
     const seconds = Math.floor((Date.now() - started) / 1000)
-    io.emit({ kind: 'status', mode: 'running', label: `Waiting for model (${seconds}s)` })
+    io.emit({ kind: 'status', mode: 'running', label: `${wait.taskId}: Waiting for model (${seconds}s/${Math.ceil(wait.deadlineMs / 1000)}s)`, taskId: wait.taskId, operation: 'model', elapsedMs: Date.now() - started, limitMs: wait.deadlineMs })
   }, 15_000)
+  const deadline = setTimeout(() => controller.abort(), Math.max(1, wait.deadlineMs))
+  let onAbort: (() => void) | undefined
   try {
-    return await io.completeAgent(messages, tools)
+    const aborted = new Promise<AgentTurn>((resolve) => {
+      onAbort = () => resolve({ content: '', toolCalls: [], failed: true, timedOut: !io.signal?.aborted, message: io.signal?.aborted ? 'Generation cancelled.' : `Generation ${wait.waitKind} expired.` })
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+    return signal.aborted ? await aborted : await Promise.race([io.completeAgent(messages, tools, { signal, deadlineMs: wait.deadlineMs }), aborted])
   } finally {
     clearInterval(timer)
+    clearTimeout(deadline)
+    if (onAbort) signal.removeEventListener('abort', onAbort)
   }
+}
+
+function finiteDuration(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
 }
 
 async function applyCalls(
@@ -783,8 +912,8 @@ async function executeCall(
     return browserTool(call, input.spec, state, io)
   }
   if (state.implementationRequired && READ_ONLY_TOOLS.has(call.name)) {
-    const sourceRead = call.name === 'read_file' && screenFiles.has(call.arguments.path ?? '')
-    if (!sourceRead) return { ok: false, text: 'Repository exploration is paused. Read a task-owned screen source file or implement the screen.', code: 'rejected' }
+    const sourceRead = call.name === 'read_file' && (screenFiles.has(call.arguments.path ?? '') || !!todo?.files.includes(call.arguments.path ?? ''))
+    if (!sourceRead) return { ok: false, text: todo ? 'Repository exploration is paused. Read a task-owned source file or implement the approved task.' : 'Repository exploration is paused. Read a task-owned screen source file or implement the screen.', code: 'rejected' }
   }
   if (call.name === 'get_screen' || call.name === 'get_nodes' || call.name === 'get_tokens' || call.name === 'read_region') return designRead(call, input.spec, state, io)
   if (call.name === 'measure_screen') {
@@ -1236,6 +1365,12 @@ async function shellStep(io: AgentIO, command: { command: string; args: string[]
 function copyState(state: AgentState): AgentState {
   return {
     emptyBuild: state.emptyBuild,
+    taskContextKey: state.taskContextKey,
+    elapsedMs: state.elapsedMs,
+    phaseElapsedMs: state.phaseElapsedMs,
+    phaseRetries: state.phaseRetries,
+    budgetArtifactId: state.budgetArtifactId,
+    budgetTaskId: state.budgetTaskId,
     scaffoldSteps: [...state.scaffoldSteps],
     blocked: state.blocked ? { ...state.blocked } : null,
     messages: state.messages.map(copyMessage),
@@ -1315,6 +1450,7 @@ function todoOpening(config: GenerationConfig, todo: CursorTodo): AgentMessage[]
       name: 'design_context',
       content: [
         `Implement todo ${todo.id}.`,
+        `Approved task: ${todo.content}`,
         `Framework: ${config.framework}. Do not substitute another framework or component library.`,
         todo.screenId
           ? `Call get_nodes for the section you are editing. Call get_tokens for a token page. Call measure_screen for ${todo.screenId} before report_phase.`

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readSession, sessionText } from './session.ts'
 import { describe, it } from 'node:test'
 import type { AgentMessage, AgentToolCall, AgentTurn, ToolDefinition } from './agent-tools.ts'
 import { emptyAgentState, runAgentHarness, type AgentIO } from './agent-harness.ts'
@@ -75,7 +76,7 @@ function planFromBrief(brief: string): string {
   const operationLine = operations.map((operation) => `${operation.method} ${operation.path} fields ${operation.fields.join(' ')} (${`operation:${operation.id}`})`).join('\n')
   const todos = planned.map((step) => `  - id: ${step.id}\n    content: Implement ${step.title}.\n    status: pending`).join('\n')
   const sections = planned.map((step) => [
-    `## ${step.title}`,
+    `## ${step.id} ${step.title}`,
     '',
     step.read ? `Read: ${step.read}` : 'Read: the attached source.',
     step.line,
@@ -144,6 +145,102 @@ function research(messages: AgentMessage[]): AgentTurn {
 }
 
 describe('planning harness', () => {
+  it('does not publish or call the model after cancellation', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    let calls = 0
+    const result = await runPlanning({ input: prepared(), session: null, action: 'continue', signal: controller.signal, completeAgent: async (messages) => { calls += 1; return research(messages) } })
+    assert.equal(calls, 0)
+    assert.equal(result.publish, false)
+    assert.match(result.message, /Planning cancelled/)
+  })
+
+  it('restores a persisted write checkpoint and never calls the model again', async () => {
+    const first = await runPlanning({ input: prepared(), session: null, action: 'continue', completeAgent: async (messages) => research(messages) })
+    assert.equal(first.code, 0, first.message)
+    const saved = readSession(JSON.parse(sessionText(first.session)))
+    assert.ok(saved?.planningCheckpoint?.plan)
+    let calls = 0
+    const second = await runPlanning({ input: prepared(), session: saved, action: 'retry', completeAgent: async () => { calls += 1; throw new Error('Completed checkpoint should not call the model.') } })
+    assert.equal(calls, 0)
+    assert.equal(second.code, 0, second.message)
+    assert.equal(second.documents?.['planning/implementation-plan.md'], first.documents?.['planning/implementation-plan.md'])
+  })
+
+  it('stops without publication when checkpoint persistence fails', async () => {
+    let calls = 0
+    await assert.rejects(runPlanning({ input: prepared(), session: null, action: 'continue', onCheckpoint: async () => { throw new Error('Disk full') }, completeAgent: async (messages) => { calls += 1; return research(messages) } }), /Disk full/)
+    assert.equal(calls, 0)
+  })
+
+  it('keeps each multi-call assistant batch and all its results together during compaction', () => {
+    const messages: AgentMessage[] = [{ role: 'system', content: 'Research.' }, { role: 'user', name: 'planning_brief', content: 'Pinned source.' }]
+    for (let index = 0; index < 8; index += 1) {
+      const calls = [call('read_document', { documentId: 'a' }, `a-${index}`), call('read_document', { documentId: 'b' }, `b-${index}`)]
+      messages.push({ role: 'assistant', content: '', toolCalls: calls }, ...calls.map((item) => ({ role: 'tool' as const, name: item.name, toolCallId: item.id, content: 'D'.repeat(5000) })))
+    }
+    const compacted = planningCompact(messages, 1000)
+    for (let index = 0; index < compacted.length; index += 1) {
+      const message = compacted[index]!
+      if (message.role === 'assistant') assert.deepEqual(compacted.slice(index + 1, index + 3).map((item) => item.toolCallId), message.toolCalls?.map((item) => item.id))
+      if (message.role === 'tool') assert.equal(compacted.some((item) => item.toolCalls?.some((call) => call.id === message.toolCallId)), true)
+    }
+  })
+
+  it('shares the elapsed budget across calls and Retry without publishing', async () => {
+    let clock = 0
+    let calls = 0
+    const first = await runPlanning({
+      input: prepared(), session: null, action: 'continue', runBudgetMs: 100, now: () => clock,
+      completeAgent: async (messages) => { calls += 1; clock += 101; return research(messages) }
+    })
+    assert.equal(first.code, 1)
+    assert.equal(first.publish, false)
+    assert.match(first.message, /time budget exhausted/)
+    assert.equal(first.session.planningElapsedMs, 101)
+    const retry = await runPlanning({ input: prepared(), session: first.session, action: 'retry', runBudgetMs: 100, now: () => clock, completeAgent: async (messages) => { calls += 1; return research(messages) } })
+    assert.equal(retry.code, 1)
+    assert.equal(calls, 1)
+  })
+
+  it('aborts a stalled request when the aggregate budget expires', async () => {
+    let signal: AbortSignal | undefined
+    const result = await runPlanning({ input: prepared(), session: null, action: 'continue', runBudgetMs: 15, completeAgent: async (_messages, _tools, context) => { signal = context?.signal; return new Promise(() => {}) } })
+    assert.equal(signal?.aborted, true)
+    assert.equal(result.code, 1)
+    assert.match(result.message, /time budget exhausted during screen:/)
+  })
+
+  it('retries one transient provider failure but not authentication errors', async () => {
+    let calls = 0
+    const result = await runPlanning({ input: prepared(), session: null, action: 'continue', completeAgent: async (messages) => {
+      calls += 1
+      if (calls === 1) return { content: '', toolCalls: [], failed: true, message: 'Vertex AI request failed: fetch failed' }
+      return research(messages)
+    } })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.session.planningRetries, 1)
+    calls = 0
+    const failure = await runPlanning({ input: prepared(), session: null, action: 'continue', completeAgent: async () => { calls += 1; return { content: '', toolCalls: [], failed: true, message: 'Vertex AI authentication failed.' } } })
+    assert.equal(calls, 1)
+    assert.equal(failure.code, 1)
+  })
+
+  it('emits a recognized research stage before waiting for the first model response', async () => {
+    const events: { stage?: string; state?: string }[] = []
+    const result = await runPlanning({
+      input: prepared(), session: null, action: 'continue',
+      onEvent: (event) => events.push(event),
+      completeAgent: async () => {
+        assert.equal(events.some((event) => event.stage === 'requirements' && event.state === 'done'), true)
+        assert.equal(events.some((event) => event.stage === 'research' && event.state === 'active'), true)
+        return { content: '', toolCalls: [], failed: true, message: 'Deferred provider failure' }
+      }
+    })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /Deferred provider failure/)
+  })
+
   it('rejects an unknown tool and still accepts the plan', async () => {
     const input = prepared()
     let unknown = true
@@ -235,7 +332,7 @@ describe('planning harness', () => {
     assert.match(result.message, /saw the node/)
   })
 
-  it('rejects a run_phase for a stage that is not next', async () => {
+  it('runs the known worker stages without lead-model scheduling', async () => {
     const input = prepared()
     let leads = 0
     const result = await runPlanning({
@@ -243,18 +340,15 @@ describe('planning harness', () => {
       session: null,
       action: 'continue',
       completeAgent: async (messages, tools) => {
-        assert.equal(isLead(tools), true)
-        leads += 1
-        if (leads === 1) return turn([call('run_phase', { stage: 'write', brief: 'too soon' })])
-        assert.match(messages.map((message) => message.content).join('\n'), /Run screen:screen-login:1 next/)
-        return { content: '', toolCalls: [], failed: true, message: 'rejected stage' }
+        if (isLead(tools)) leads += 1
+        return research(messages)
       }
     })
-    assert.equal(leads, 2)
-    assert.match(result.message, /rejected stage/)
+    assert.equal(leads, 0)
+    assert.equal(result.code, 0, result.message)
   })
 
-  it('ends the phase on the 25th model call and retries that stage once', async () => {
+  it('ends the phase on the 25th model call without replaying the exhausted phase', async () => {
     const input = prepared()
     let workers = 0
     let leads = 0
@@ -272,8 +366,8 @@ describe('planning harness', () => {
         return turn([call('read_screen', { screenId }, `read-${workers}`)])
       }
     })
-    assert.equal(workers, 50)
-    assert.equal(leads, 2)
+    assert.equal(workers, 25)
+    assert.equal(leads, 0)
     assert.match(result.message, /The phase budget was spent/)
   })
 
@@ -295,15 +389,10 @@ describe('planning harness', () => {
       session: null,
       action: 'continue',
       completeAgent: async (messages, tools) => {
-        if (isLead(tools)) {
-          if (stages.filter((stage) => stage.startsWith('screen:screen-login:')).length >= 2) {
-            return { content: '', toolCalls: [], failed: true, message: 'saw batches' }
-          }
-          const next = [...messages].reverse().find((message) => message.role === 'user')?.content.match(/Next stage: (\S+)/)?.[1] ?? ''
-          stages.push(next)
-          return leadTurn(messages)
-        }
+        assert.equal(isLead(tools), false)
+        if (phaseOf(messages) !== 'screen') return { content: '', toolCalls: [], failed: true, message: 'saw batches' }
         const brief = briefOf(messages)
+        stages.push(`screen:${brief.match(/Screen (\S+)/)?.[1]}:${brief.match(/Batch (\d+)/)?.[1]}`)
         assert.match(brief, /Batch \d+ of \d+/)
         assert.ok(brief.length < 80_000, `Brief used ${brief.length} characters.`)
         return turn([call('report_note', { text: 'Batch read.' })])
@@ -361,16 +450,14 @@ describe('planning harness', () => {
       session: first.session,
       action: 'continue',
       completeAgent: async (messages, tools) => {
-        if (isLead(tools)) {
-          assert.equal(messages.some((message) => message.content.includes('Next stage: screen:screen-login:1')), false)
-          return { content: '', toolCalls: [], failed: true, message: 'resumed' }
-        }
+        assert.equal(isLead(tools), false)
         if (briefOf(messages).includes('Screen screen-login\n')) repeated += 1
         return research(messages)
       }
     })
     assert.equal(repeated, 0)
-    assert.match(second.message, /resumed/)
+    assert.equal(second.code, 0, second.message)
+    assert.match(second.documents?.['planning/implementation-plan.md'] ?? '', /screen:screen-login/)
   })
 
   it('pages a long document and still writes the plan', async () => {

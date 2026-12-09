@@ -180,6 +180,49 @@ export interface GenerationWait {
   idleMs?: number
   deadlineMs?: number
   signal?: AbortSignal
+  planning?: boolean
+  generation?: boolean
+}
+
+export function generationWaitSettings(env: NodeJS.ProcessEnv = process.env) {
+  const positive = (value: string | undefined, fallback: number) => value && Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback
+  return {
+    firstByteMs: positive(env.GENERATION_FIRST_RESPONSE_TIMEOUT_MS, 60_000),
+    idleMs: positive(env.GENERATION_IDLE_TIMEOUT_MS, 60_000),
+    deadlineMs: positive(env.GENERATION_REQUEST_TIMEOUT_MS, 180_000),
+    phaseMs: positive(env.GENERATION_PHASE_TIMEOUT_MS, 600_000),
+    runMs: positive(env.GENERATION_RUN_TIMEOUT_MS, 1_800_000),
+    toolMs: positive(env.GENERATION_TOOL_TIMEOUT_MS, 60_000),
+    shellMs: positive(env.GENERATION_COMMAND_TIMEOUT_MS, 300_000),
+    browserMs: positive(env.GENERATION_BROWSER_TIMEOUT_MS, 120_000),
+    cleanupMs: positive(env.GENERATION_CLEANUP_TIMEOUT_MS, 15_000)
+  }
+}
+
+export async function completeBoundedGenerationAgent(messages: AgentMessage[], tools: ToolDefinition[], fetchImpl: typeof fetch = fetch, wait: GenerationWait = {}): Promise<AgentTurn> {
+  const settings = generationWaitSettings()
+  return completeAgentTurn(messages, tools, fetchImpl, { ...settings, ...wait, deadlineMs: Math.min(wait.deadlineMs ?? settings.deadlineMs, settings.deadlineMs), generation: true })
+}
+
+export function planningWaitSettings(env: NodeJS.ProcessEnv = process.env): { firstByteMs: number; idleMs: number; deadlineMs: number; runMs: number } {
+  const positive = (value: string | undefined, fallback: number) => value && Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback
+  return {
+    firstByteMs: positive(env.PLANNING_FIRST_RESPONSE_TIMEOUT_MS, 60_000),
+    idleMs: positive(env.PLANNING_IDLE_TIMEOUT_MS, 60_000),
+    deadlineMs: positive(env.PLANNING_REQUEST_TIMEOUT_MS, 180_000),
+    runMs: positive(env.PLANNING_RUN_TIMEOUT_MS, 600_000)
+  }
+}
+
+export async function completePlanningAgentTurn(messages: AgentMessage[], tools: ToolDefinition[], fetchImpl: typeof fetch = fetch, wait: GenerationWait = {}): Promise<AgentTurn> {
+  const settings = planningWaitSettings()
+  const provider = readAIProviderConfig()
+  const deadlineMs = provider.cloudProvider ? provider.vertexPlanningTimeoutMs : settings.deadlineMs
+  return completeAgentTurn(messages, tools, fetchImpl, {
+    ...settings, ...wait,
+    deadlineMs: Math.min(wait.deadlineMs ?? deadlineMs, deadlineMs),
+    planning: true
+  })
 }
 
 export async function completeGenerationTurn(
@@ -308,11 +351,13 @@ export async function completeAgentTurn(
     const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
     const controller = new AbortController()
     const started = Date.now()
+    let sawResponse = false
     let timer = setTimeout(() => controller.abort(), Math.min(firstByteMs, deadlineMs))
     const onParentAbort = () => controller.abort()
     wait.signal?.addEventListener('abort', onParentAbort, { once: true })
     if (wait.signal?.aborted) controller.abort()
     const bump = () => {
+      sawResponse = true
       clearTimeout(timer)
       const remaining = deadlineMs - (Date.now() - started)
       if (remaining <= 0) {
@@ -322,11 +367,11 @@ export async function completeAgentTurn(
       timer = setTimeout(() => controller.abort(), Math.min(idleMs, remaining))
     }
     try {
-      const turn = await generateVertexAgentTurn(messages, tools, provider.vertexTextModel, controller.signal, bump)
+      const turn = await untilAbort(generateVertexAgentTurn(messages, tools, provider.vertexTextModel, controller.signal, bump), controller.signal)
       if (!turn.content.trim() && turn.toolCalls.length === 0) return { content: '', toolCalls: [], message: 'Vertex AI did not return a generation tool call.', failed: true }
       return turn
     } catch (error) {
-      if (controller.signal.aborted) return { content: '', toolCalls: [], message: 'Vertex AI took too long to respond.', failed: true, timedOut: true }
+      if (controller.signal.aborted) return { content: '', toolCalls: [], message: wait.planning || wait.generation ? wait.signal?.aborted ? `Vertex AI ${wait.planning ? 'planning' : 'generation'} request cancelled.` : `Vertex AI ${wait.planning ? 'planning' : 'generation'} request timed out (${Date.now() - started >= deadlineMs ? 'request deadline' : sawResponse ? 'idle response' : 'first response'}).` : 'Vertex AI took too long to respond.', failed: true, timedOut: true }
       return { content: '', toolCalls: [], message: vertexErrorMessage(error), failed: true }
     } finally {
       clearTimeout(timer)
@@ -338,11 +383,13 @@ export async function completeAgentTurn(
   const deadlineMs = wait.deadlineMs ?? GENERATION_DEADLINE_MS
   const controller = new AbortController()
   const started = Date.now()
+  let sawResponse = false
   let timer = setTimeout(() => controller.abort(), Math.min(firstByteMs, deadlineMs))
   const onParentAbort = () => controller.abort()
   wait.signal?.addEventListener('abort', onParentAbort, { once: true })
   if (wait.signal?.aborted) controller.abort()
   const bump = () => {
+    sawResponse = true
     clearTimeout(timer)
     const remaining = deadlineMs - (Date.now() - started)
     if (remaining <= 0) {
@@ -371,7 +418,7 @@ export async function completeAgentTurn(
     if (!parsed) return { content: '', toolCalls: [], message: 'Ollama did not return a generation tool call.', failed: true }
     return parsed
   } catch (error) {
-    if (controller.signal.aborted) return { content: '', toolCalls: [], message: failureMessage(timeoutError()), failed: true, timedOut: true }
+    if (controller.signal.aborted) return { content: '', toolCalls: [], message: wait.planning || wait.generation ? wait.signal?.aborted ? `Ollama ${wait.planning ? 'planning' : 'generation'} request cancelled.` : `Ollama ${wait.planning ? 'planning' : 'generation'} request timed out (${Date.now() - started >= deadlineMs ? 'request deadline' : sawResponse ? 'idle response' : 'first response'}).` : failureMessage(timeoutError()), failed: true, timedOut: true }
     return { content: '', toolCalls: [], message: failureMessage(error), failed: true }
   } finally {
     clearTimeout(timer)
@@ -447,7 +494,7 @@ async function readAgentStream(response: Response, signal: AbortSignal, onBytes:
 }
 
 export async function judgeScreenshot(
-  input: { screenshot: Buffer; reference: Buffer; regions?: string },
+  input: { screenshot: Buffer; reference: Buffer; regions?: string; signal?: AbortSignal },
   fetchImpl: typeof fetch = fetch
 ): Promise<{ ok: true; match: boolean; differences: string[] } | { ok: false; message: string }> {
   const provider = readAIProviderConfig()
@@ -463,7 +510,7 @@ export async function judgeScreenshot(
           'Compare the browser screenshot with the Figma frame. Return JSON {"match":boolean,"differences":string[]}. match is true when the screenshot shows the same regions: sidebar, header, cards, charts, and sections, with the same colors and type. Spacing may differ. differences lists the missing or wrong regions, at most 8 items. Each item names the region and what is missing.',
           judgeUserMessage(correction, input.regions),
           [input.screenshot, input.reference],
-          { signal: AbortSignal.timeout(VISION_TIMEOUT_MS) }
+          { signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(VISION_TIMEOUT_MS)]) : AbortSignal.timeout(VISION_TIMEOUT_MS) }
         )
       } catch (error) {
         return { ok: false, message: vertexErrorMessage(error) }
@@ -511,7 +558,7 @@ export async function judgeScreenshot(
             }
           ]
         }),
-        signal: AbortSignal.timeout(VISION_TIMEOUT_MS)
+        signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(VISION_TIMEOUT_MS)]) : AbortSignal.timeout(VISION_TIMEOUT_MS)
       })
     } catch {
       return { ok: false, message: 'The screenshot could not be judged.' }

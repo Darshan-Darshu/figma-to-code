@@ -86,6 +86,11 @@ export function readSession(value: unknown): PlanningSession | null {
     sourceFingerprint: typeof value.sourceFingerprint === 'string' ? value.sourceFingerprint : undefined,
     proposedGaps: Array.isArray(value.proposedGaps) ? value.proposedGaps.filter((gap) => isRecord(gap) && typeof gap.id === 'string' && Array.isArray(gap.evidence)) as PlanningSession['proposedGaps'] : [],
     planningEvidence: readEvidence(value.planningEvidence),
+    planningCheckpoint: readCheckpoint(value.planningCheckpoint),
+    activeProgress: isRecord(value.activeProgress) && typeof value.activeProgress.stage === 'string' && typeof value.activeProgress.detail === 'string'
+      ? { stage: value.activeProgress.stage, detail: value.activeProgress.detail } : undefined,
+    planningElapsedMs: typeof value.planningElapsedMs === 'number' && Number.isFinite(value.planningElapsedMs) && value.planningElapsedMs >= 0 ? value.planningElapsedMs : undefined,
+    planningRetries: typeof value.planningRetries === 'number' && Number.isInteger(value.planningRetries) && value.planningRetries >= 0 ? value.planningRetries : undefined,
     status: value.status,
     completedStages: value.completedStages.filter((item): item is string => typeof item === 'string'),
     failedStage: readFailure(value.failedStage),
@@ -125,6 +130,35 @@ function readEvidence(value: unknown): PlanningSession['planningEvidence'] {
     notes.push(note)
   }
   return notes
+}
+
+function readCheckpoint(value: unknown): PlanningSession['planningCheckpoint'] {
+  if (!isRecord(value) || !isRecord(value.facts)) return undefined
+  const facts = value.facts
+  if (!isRecord(facts.screens) || !isRecord(facts.operations) || !isRecord(facts.documents) || !isRecord(facts.files) || !Array.isArray(facts.returned)) return undefined
+  const strings = (items: unknown): items is string[] => Array.isArray(items) && items.every((item) => typeof item === 'string')
+  const screens: NonNullable<PlanningSession['planningCheckpoint']>['facts']['screens'] = {}
+  const operations: NonNullable<PlanningSession['planningCheckpoint']>['facts']['operations'] = {}
+  for (const [id, screen] of Object.entries(facts.screens)) {
+    if (!isRecord(screen) || typeof screen.route !== 'string' || typeof screen.frame !== 'string' || !strings(screen.text)) return undefined
+    screens[id] = { route: screen.route, frame: screen.frame, text: screen.text }
+  }
+  for (const [id, operation] of Object.entries(facts.operations)) {
+    if (!isRecord(operation) || typeof operation.method !== 'string' || typeof operation.path !== 'string' || !strings(operation.fields)) return undefined
+    operations[id] = { method: operation.method, path: operation.path, fields: operation.fields }
+  }
+  const documents: Record<string, string> = {}
+  const files: Record<string, string> = {}
+  for (const [id, text] of Object.entries(facts.documents)) {
+    if (typeof text !== 'string') return undefined
+    documents[id] = text
+  }
+  for (const [id, text] of Object.entries(facts.files)) {
+    if (typeof text !== 'string') return undefined
+    files[id] = text
+  }
+  if (!strings(facts.returned)) return undefined
+  return { facts: { screens, operations, documents, files, returned: facts.returned }, ...(typeof value.plan === 'string' ? { plan: value.plan } : {}) }
 }
 
 function readUsage(value: unknown): PlanningSession['usage'] {

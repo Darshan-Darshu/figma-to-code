@@ -8,7 +8,7 @@ type VertexPart = {
   inlineData?: { mimeType: string; data: string }
   thoughtSignature?: string
   functionCall?: { id?: string; name?: string; args?: Record<string, unknown> }
-  functionResponse?: { name: string; response: Record<string, unknown> }
+  functionResponse?: { id?: string; name: string; response: Record<string, unknown> }
 }
 
 type VertexContent = { role: 'user' | 'model'; parts: VertexPart[] }
@@ -122,6 +122,7 @@ export async function generateVertexAgentTurn(
 
   let content = ''
   const toolCalls: AgentToolCall[] = []
+  const callsByProviderId = new Map<string, AgentToolCall>()
   let usage: AgentTurn['usage']
   for await (const chunk of stream) {
     onChunk()
@@ -137,22 +138,27 @@ export async function generateVertexAgentTurn(
     for (const part of parts) {
       if (typeof part.text === 'string') content += part.text
       const call = part.functionCall
-      if (!call?.name) continue
+      if (!call) continue
+      const existing = call.id ? callsByProviderId.get(call.id) : undefined
+      const name = call.name || existing?.name
+      if (!name) continue
       const args: Record<string, string> = {}
       for (const [key, value] of Object.entries(call.args ?? {})) {
         if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') args[key] = String(value)
       }
-      const existing = toolCalls.find((item) => item.name === call.name)
       if (existing) {
+        if (existing.name !== name) throw new Error(`Vertex AI reused function call ID ${call.id} for a different tool.`)
         Object.assign(existing.arguments, args)
         if (part.thoughtSignature) existing.thoughtSignature = part.thoughtSignature
       } else {
-        toolCalls.push({
+        const captured: AgentToolCall = {
           id: call.id || `vertex_call_${toolCalls.length + 1}`,
-          name: call.name,
+          name,
           arguments: args,
           ...(part.thoughtSignature ? { thoughtSignature: part.thoughtSignature } : {})
-        })
+        }
+        toolCalls.push(captured)
+        if (call.id) callsByProviderId.set(call.id, captured)
       }
     }
   }
@@ -187,11 +193,11 @@ function textContents(messages: { role: string; content: string }[]): { contents
 function agentContents(messages: AgentMessage[]): { contents: VertexContent[]; systemInstruction: string } {
   const systemInstruction = messages.filter((message) => message.role === 'system').map((message) => message.content).join('\n\n')
   const contents: VertexContent[] = []
-  for (const message of messages) {
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index]!
     if (message.role === 'system') continue
     if (message.role === 'tool') {
-      contents.push({ role: 'user', parts: [{ functionResponse: { name: message.name ?? 'tool', response: { result: message.content } } }] })
-      continue
+      throw new Error('Vertex AI tool result has no associated assistant call batch.')
     }
     const parts: VertexPart[] = []
     if (message.content) parts.push({ text: message.content })
@@ -204,6 +210,21 @@ function agentContents(messages: AgentMessage[]): { contents: VertexContent[]; s
       }
     }
     if (parts.length > 0) contents.push({ role: message.role === 'assistant' ? 'model' : 'user', parts })
+    const calls = message.role === 'assistant' ? message.toolCalls ?? [] : []
+    if (calls.length > 0) {
+      if (new Set(calls.map((call) => call.id)).size !== calls.length) throw new Error('Vertex AI assistant batch contains duplicate tool call IDs.')
+      const results = messages.slice(index + 1, index + 1 + calls.length)
+      const resultParts: VertexPart[] = []
+      const used = new Set<string>()
+      for (const call of calls) {
+        const result = results.find((item) => item.role === 'tool' && item.toolCallId === call.id)
+        if (!result || result.name !== call.name || used.has(call.id) || results.filter((item) => item.toolCallId === call.id).length !== 1) throw new Error(`Vertex AI tool call ${call.id} requires exactly one matching ${call.name} result before the next request.`)
+        used.add(call.id)
+        resultParts.push({ functionResponse: { id: call.id, name: call.name, response: { result: result.content } } })
+      }
+      contents.push({ role: 'user', parts: resultParts })
+      index += calls.length
+    }
   }
   return { contents, systemInstruction }
 }

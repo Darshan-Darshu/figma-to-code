@@ -466,6 +466,19 @@ export interface PlanningEvidenceNote {
 }
 
 export interface PlanningSession {
+  planningCheckpoint?: {
+    facts: {
+      screens: Record<string, { route: string; frame: string; text: string[] }>
+      operations: Record<string, { method: string; path: string; fields: string[] }>
+      documents: Record<string, string>
+      files: Record<string, string>
+      returned: string[]
+    }
+    plan?: string
+  }
+  activeProgress?: { stage: string; detail: string }
+  planningElapsedMs?: number
+  planningRetries?: number
   sourceFingerprint?: string
   proposedGaps?: ProjectGap[]
   planningEvidence?: PlanningEvidenceNote[]

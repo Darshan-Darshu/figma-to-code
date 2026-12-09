@@ -4,7 +4,7 @@ import { summarizeCodebase, type CodebaseSnapshot } from './codebase.js'
 import { renderPlanDocuments } from './documents.js'
 import { parseArchitecture, parseEnrichment, parseReview } from './enrichment.js'
 import { allowedEvidence, analyzeGaps, parseProposedGaps, unresolvedCritical } from './gaps.js'
-import { answerSource, compatibleKnowledge, emptyKnowledge, gapAnswer, remember } from './knowledge.js'
+import { answerSource, emptyKnowledge, gapAnswer, remember } from './knowledge.js'
 import { compilePlanModel } from './model.js'
 import { annotationScreenSource, planFacts, sourceIds } from './plan-draft.js'
 import { architectureMessages } from './prompts/architecture.js'
@@ -19,7 +19,7 @@ import { applyPlanUpdate } from './snapshot.js'
 import { scopedInput, scopeError } from './scope.js'
 import { sourceFingerprint } from './artifact.js'
 import { mergeArchitecture, mergeEnrichment, mergeNotes, mergeProposedGaps, PLANNING_FACT_LIMIT, planningPayload, splitPlanningFacts, type ArchitectureSlice } from './planning-batches.js'
-import { runPlanningHarness } from './planning-harness.js'
+import { runPlanningHarness, type CompletePlanningAgent } from './planning-harness.js'
 import type { AgentMessage, AgentTurn, ToolDefinition } from './agent-tools.js'
 
 export interface CompleteJson {
@@ -30,6 +30,7 @@ export interface CompleteJson {
 
 export interface PlanEvent {
   event: 'stage' | 'questions' | 'done'
+  state?: 'active' | 'done' | 'failed'
   stage?: string
   status: PlanningStatus
   detail?: string
@@ -56,9 +57,13 @@ export async function runPlanning(request: {
   action: 'start' | 'continue' | 'retry' | 'replan'
   codebase?: CodebaseSnapshot
   complete?: CompleteJson
-  completeAgent?: (messages: AgentMessage[], tools: ToolDefinition[]) => Promise<AgentTurn>
+  completeAgent?: CompletePlanningAgent
+  runBudgetMs?: number
+  now?: () => number
+  signal?: AbortSignal
   readCode?: (filePath: string) => string | null
   onEvent?: (event: PlanEvent) => void
+  onCheckpoint?: (session: PlanningSession) => Promise<void>
 }): Promise<PlanningResult> {
   const events: PlanEvent[] = []
   let input = scopedInput(request.input)
@@ -70,6 +75,7 @@ export async function runPlanning(request: {
     request.onEvent?.(event)
   }
   const finish = (code: number, message: string, documents: Record<string, string> | null, publish: boolean): PlanningResult => {
+    if (code !== 0 && session.failedStage) emit({ event: 'stage', stage: session.failedStage.stage, state: 'failed', status: session.status, detail: session.failedStage.message })
     emit({ event: 'done', status: session.status, message })
     return { code, message, input, session, knowledge, documents, events, publish, model: reviewedModel }
   }
@@ -81,20 +87,13 @@ export async function runPlanning(request: {
 
   if (request.action !== 'replan' && request.session && (request.session.specRevision !== input.project.revision || (request.session.sourceFingerprint && request.session.sourceFingerprint !== sourceFingerprint(input)))) {
     session = { ...request.session, status: 'stale', stale: true }
-    return finish(0, 'Figma or source context changed. Replan keeps accepted decisions that still apply.', null, false)
+    return finish(0, 'Figma or source context changed. Replan starts a fresh plan from the current sources.', null, false)
   }
   if (request.action === 'replan') {
-    knowledge = compatibleKnowledge(knowledge, sourceIds(input))
+    knowledge = emptyKnowledge()
     session = {
-      ...(request.session ?? session),
-      specRevision: input.project.revision,
-      stale: false,
-      status: 'initializing',
-      approval: 'pending',
-      completedStages: [],
-      failedStage: undefined,
-      proposedGaps: [],
-      planningEvidence: []
+      ...createSession(input.project.fileKey, input.project.revision),
+      activeFolder: session.activeFolder
     }
   }
   if (request.action === 'start' && session.status === 'awaiting_clarification' && session.pendingQuestions.length > 0) {
@@ -103,7 +102,7 @@ export async function runPlanning(request: {
   }
   if (request.action === 'start' && session.status === 'approved') return finish(0, 'The plan is approved.', null, false)
   if (!frameworkAdapter(input.project.plan.framework)) return finish(1, 'Select a framework before approving the plan.', null, false)
-  if (session.status !== 'initializing') session = { ...session, status: 'initializing' }
+  if (session.status !== 'initializing') session = { ...session, status: 'initializing', failedStage: undefined, activeProgress: undefined }
   session = { ...session, sourceFingerprint: sourceFingerprint(input) }
 
   session = must(moveSession(session, 'analyzing_sources'))
@@ -115,11 +114,12 @@ export async function runPlanning(request: {
   ] as const
   for (const [stage, detail] of sourceStages) {
     session = rememberStage(session, stage)
-    emit({ event: 'stage', stage, status: session.status, detail })
+    emit({ event: 'stage', stage, status: session.status, detail, state: 'done' })
   }
   session = must(moveSession(session, 'building_project_model'))
   const compiled = compilePlanModel(input, 'draft')
   session = must(moveSession(session, 'analyzing_gaps'))
+  emit({ event: 'stage', stage: 'gaps', status: session.status, state: 'active', detail: 'Checking source gaps' })
   let gaps = analyzeGaps(input, compiled, knowledge).concat((session.proposedGaps ?? []).map((gap) => ({ ...gap, accepted: Boolean(gapAnswer(knowledge, gap.id)) })))
   const questions = questionsFor(gaps, input, compiled)
   const critical = unresolvedCritical(gaps)
@@ -145,6 +145,8 @@ export async function runPlanning(request: {
     return failRun(session, 'architecture', message, (next) => { session = next; return finish(1, message, null, false) })
   }
   session = must(moveSession(session, 'planning_architecture'))
+  session = rememberStage(session, 'gaps')
+  emit({ event: 'stage', stage: 'gaps', status: session.status, state: 'done', detail: 'Source gaps checked' })
   let enrichment: PlanEnrichment | null = null
   let architecture: ArchitectureSlice | null = null
   let notes: string[] = []
@@ -160,11 +162,16 @@ export async function runPlanning(request: {
       allowed,
       skipHigh,
       completeAgent: request.completeAgent,
-      onPhase(phase) {
+      runBudgetMs: request.runBudgetMs,
+      now: request.now,
+      signal: request.signal,
+      async onPhase(phase) {
+        session = phase.session
+        if (phase.checkpoint) await request.onCheckpoint?.(session)
         const usage = phase.usage.prompt || phase.usage.completion || phase.usage.cached
           ? { prompt: phase.usage.prompt, completion: phase.usage.completion, ...(phase.usage.cached ? { cached: phase.usage.cached } : {}) }
           : undefined
-        emit({ event: 'stage', stage: phase.stage, status: session.status, detail: phase.detail, usage })
+        emit({ event: 'stage', stage: phase.stage, status: session.status, detail: phase.detail, usage, state: phase.state })
       }
     })
     session = outcome.session
@@ -181,7 +188,7 @@ export async function runPlanning(request: {
   } else {
   const complete = request.complete!
   const parts = split.parts
-  emit({ event: 'stage', stage: 'gaps', status: session.status, detail: `${gaps.length} gaps` })
+  emit({ event: 'stage', stage: 'gaps', status: session.status, state: 'done', detail: `${gaps.length} gaps` })
   let proposedGaps: ProjectGap[] = []
   for (const part of parts) {
     const proposed = await ask(complete, gapMessages(part.text, part.count), (body) => parseProposedGaps(body, allowed), session)
@@ -247,24 +254,27 @@ export async function runPlanning(request: {
   const model: PlanModel = { ...compiled, gaps, knowledge: knowledge.entries, enrichment: reviewedEnrichment, codebaseSummary: codebaseSummary || null, ...(cursorPlan ? { cursorPlan } : {}) }
   session = { ...session, reviewNotes: notes, codebaseSummary: codebaseSummary || null, enrichment: reviewedEnrichment, projectModelVersion: session.projectModelVersion + 1 }
   session = must(moveSession(session, 'generating_documents'))
+  emit({ event: 'stage', stage: 'documents', status: session.status, state: 'active', detail: 'Rendering documents' })
   const documents = renderPlanDocuments(model)
-  emit({ event: 'stage', stage: 'documents', status: session.status, detail: `${Object.keys(documents).length} documents` })
+  emit({ event: 'stage', stage: 'documents', status: session.status, state: 'done', detail: `${Object.keys(documents).length} documents` })
   session = rememberStage(session, 'documents')
   session = must(moveSession(session, 'generating_tasks'))
-  emit({ event: 'stage', stage: 'tasks', status: session.status, detail: `${model.graph.tasks.length} tasks` })
+  emit({ event: 'stage', stage: 'tasks', status: session.status, state: 'done', detail: `${model.graph.tasks.length} tasks` })
   session = rememberStage(session, 'tasks')
   session = must(moveSession(session, 'validating'))
+  emit({ event: 'stage', stage: 'validation', status: session.status, state: 'active', detail: 'Validating the generated plan' })
   const validation = validatePlan(model, documents, input)
   if (!validation.ok) {
     session = must(moveSession(session, 'needs_revision'))
-    emit({ event: 'stage', stage: 'validation', status: session.status, detail: validation.message })
+    emit({ event: 'stage', stage: 'validation', status: session.status, state: 'failed', detail: validation.message })
+    session = { ...session, failedStage: { stage: 'validation', message: validation.message, attempts: 1 } }
     return finish(1, validation.message, null, false)
   }
   session = rememberStage(session, 'validation')
   session = must(moveSession(session, 'awaiting_approval'))
   session = { ...session, artifactVersion: session.artifactVersion + 1, approval: 'pending' }
   reviewedModel = model
-  emit({ event: 'stage', stage: 'validation', status: session.status, detail: 'Valid' })
+  emit({ event: 'stage', stage: 'validation', status: session.status, state: 'done', detail: 'Valid' })
   return finish(0, validation.message, documents, true)
 }
 

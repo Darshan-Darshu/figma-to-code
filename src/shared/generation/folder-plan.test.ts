@@ -112,7 +112,7 @@ describe('plan panel folder mode', () => {
     }), 'approved')
   })
 
-  it('keeps a folder ready when it has plan files while another folder is awaiting approval', () => {
+  it('requires matching folder ownership before showing plan files as ready', () => {
     assert.equal(panelMode({
       hasFolder: true,
       hasBlueprint: true,
@@ -128,10 +128,10 @@ describe('plan panel folder mode', () => {
       planned: true,
       folder: oldFolder,
       status: status({ approved: false, ok: true, stale: false, sessionStatus: 'awaiting_approval', questions: [], planningFolder: newFolder })
-    }), 'review')
+    }), 'stale')
   })
 
-  it('shows the ready plan when this folder has plan files and the session no longer matches', () => {
+  it('requires recovery when local files have no matching saved session', () => {
     assert.equal(panelMode({
       hasFolder: true,
       hasBlueprint: true,
@@ -139,7 +139,7 @@ describe('plan panel folder mode', () => {
       planned: true,
       folder: newFolder,
       status: status({ approved: false, ok: true, stale: false, sessionStatus: 'initializing', questions: [], planningFolder: null, approvedFolder: null })
-    }), 'review')
+    }), 'stale')
   })
 
   it('shows Retry while the failed plan error is still open', () => {

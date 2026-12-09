@@ -145,7 +145,8 @@ async function prepareCapture(activePage) {
   })
 }
 
-function runTerminal(vscode, cwd, name, command, args, logsDir) {
+async function runTerminal(vscode, cwd, name, command, args, logsDir, signal) {
+  if (signal?.aborted) return Promise.resolve({ code: 1, text: 'Generation stopped.' })
   const stamp = `${Date.now()}-${Math.random().toString(16).slice(2)}`
   const dir = logsDir || path.join(cwd, '.generation')
   fs.mkdirSync(dir, { recursive: true })
@@ -153,8 +154,15 @@ function runTerminal(vscode, cwd, name, command, args, logsDir) {
   const logFile = path.join(dir, `log-${stamp}`)
   const script = withNode(`set -o pipefail; ${quote(command)} ${args.map(quote).join(' ')} 2>&1 | tee ${quote(logFile)}; echo \${PIPESTATUS[0]} > ${quote(codeFile)}`)
   const term = vscode.window.createTerminal({ name, cwd, shellPath: '/bin/bash', shellArgs: ['-lc', script] })
+  let closed
+  const quiesced = new Promise((resolve) => { closed = resolve })
+  const listener = vscode.window.onDidCloseTerminal?.((terminal) => { if (terminal === term) closed() })
   term.show(true)
-  return waitCode(codeFile, logFile)
+  try {
+    const result = await waitCode(codeFile, logFile, term, signal)
+    if (listener && (signal?.aborted || /timed out/.test(result.text))) await quiesced
+    return result
+  } finally { listener?.dispose() }
 }
 
 function startApp(vscode, cwd) {
@@ -280,19 +288,31 @@ async function closeBrowser() {
   try { browserView(editor).status('Browser session ended') } catch { /* the tab is optional */ }
 }
 
-function waitCode(codeFile, logFile) {
+function waitCode(codeFile, logFile, terminal, signal) {
   const start = Date.now()
   return new Promise((resolve) => {
+    let timer
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      resolve(result)
+    }
+    const abort = () => { terminal?.dispose(); finish({ code: 1, text: 'Generation stopped.' }) }
+    signal?.addEventListener('abort', abort, { once: true })
     const tick = () => {
+      if (signal?.aborted) return abort()
       if (!fs.existsSync(codeFile)) {
-        if (Date.now() - start > 10 * 60 * 1000) resolve({ code: 1, text: 'The command timed out.' })
-        else setTimeout(tick, 200)
+        if (Date.now() - start > 5 * 60 * 1000) { terminal?.dispose(); finish({ code: 1, text: 'The command timed out.' }) }
+        else timer = setTimeout(tick, 200)
         return
       }
       const raw = fs.readFileSync(codeFile, 'utf8').trim()
       const code = raw === '' ? NaN : Number(raw)
       const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim() : ''
-      resolve({ code: Number.isFinite(code) ? code : 1, text: commandResultText(Number.isFinite(code) ? code : 1, log) })
+      finish({ code: Number.isFinite(code) ? code : 1, text: commandResultText(Number.isFinite(code) ? code : 1, log) })
     }
     tick()
   })

@@ -31,6 +31,7 @@ function activate(context) {
     runGenerate: () => generation.start(),
     runPlan,
     runPlanLive,
+    isGenerating: () => Boolean(generation.child),
     planWritten,
     docFiles,
     updateArgs,
@@ -50,11 +51,13 @@ function activate(context) {
     }),
     vscode.commands.registerCommand('figmaGeneration.scaffold', () => runScaffold()),
     vscode.commands.registerCommand('figmaGeneration.generate', () => generation.start()),
-    vscode.commands.registerCommand('figmaGeneration.selectFolder', () => chooseProjectFolder())
+    vscode.commands.registerCommand('figmaGeneration.selectFolder', () => chooseProjectFolder()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => panel.render()),
+    panel
   )
   const project = process.env.FIGMA_PROJECT
   const folder = workspaceFolder()
-  if (project && fs.existsSync(project) && path.resolve(folder || '') !== path.resolve(project)) {
+  if (!folder && project && fs.existsSync(project)) {
     void vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(project), false)
     return
   }
@@ -79,7 +82,7 @@ function applyTheme() {
 }
 
 async function chooseProjectFolder() {
-  const blueprint = process.env.FIGMA_BLUEPRINT
+  const blueprint = blueprintDir()
   if (!blueprint || !fs.existsSync(path.join(blueprint, 'source', 'compile-input.json'))) {
     vscode.window.showErrorMessage('Open this project from the Figma app first.')
     return
@@ -102,15 +105,15 @@ async function chooseProjectFolder() {
 }
 
 function blueprintDir() {
-  const fromEnv = process.env.FIGMA_BLUEPRINT
-  if (fromEnv && fs.existsSync(path.join(fromEnv, 'source', 'compile-input.json'))) return fromEnv
   const folder = workspaceFolder()
-  if (!folder) return null
-  const pointer = path.join(folder, '.figma-blueprint.json')
-  if (!fs.existsSync(pointer)) return null
+  const pointer = folder && path.join(folder, '.figma-blueprint.json')
+  if (!pointer || !fs.existsSync(pointer)) {
+    const fromEnv = process.env.FIGMA_BLUEPRINT
+    return fromEnv && fs.existsSync(path.join(fromEnv, 'source', 'compile-input.json')) ? fromEnv : null
+  }
   try {
     const parsed = JSON.parse(fs.readFileSync(pointer, 'utf8'))
-    return typeof parsed.blueprintDir === 'string' ? parsed.blueprintDir : null
+    return typeof parsed.blueprintDir === 'string' && fs.existsSync(path.join(parsed.blueprintDir, 'source/compile-input.json')) ? parsed.blueprintDir : null
   } catch {
     return null
   }
@@ -143,11 +146,6 @@ function undoPlan(folder) {
   if (blueprint) {
     runPlan(['undo', '--blueprint', blueprint, '--target', folder])
     return
-  }
-  for (const relative of docFiles(folder)) {
-    const file = path.resolve(folder, 'docs', relative)
-    const root = path.resolve(folder, 'docs') + path.sep
-    if (file.startsWith(root)) fs.rmSync(file, { force: true })
   }
   fs.rmSync(path.join(folder, '.figma-plan.json'), { force: true })
 }
@@ -252,9 +250,10 @@ function parseStatus(stdout) {
   return null
 }
 
-function runPlanLive(args, onLine) {
+function runPlanLive(args, onLine, options = {}) {
   const repo = path.resolve(__dirname, '..')
   return new Promise((resolve) => {
+    if (options.signal?.aborted) return resolve({ code: 1, stderr: 'Planning cancelled.' })
     const child = spawn('node', [
       '--experimental-strip-types',
       '--import',
@@ -263,6 +262,13 @@ function runPlanLive(args, onLine) {
       ...args
     ], { cwd: repo, env: planEnv() })
     let stderr = ''
+    let killTimer
+    const cancel = () => {
+      child.kill('SIGTERM')
+      killTimer = setTimeout(() => child.kill('SIGKILL'), 1500)
+      killTimer.unref()
+    }
+    options.signal?.addEventListener('abort', cancel, { once: true })
     let buffer = ''
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString()
@@ -281,6 +287,8 @@ function runPlanLive(args, onLine) {
     const finish = (code, error) => {
       if (settled) return
       settled = true
+      clearTimeout(killTimer)
+      options.signal?.removeEventListener('abort', cancel)
       const line = buffer.trim()
       if (line) onLine(line)
       resolve({ code: code ?? 1, stderr: planError(error || stderr) })

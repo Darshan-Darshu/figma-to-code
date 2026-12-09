@@ -1,4 +1,5 @@
 const path = require('node:path')
+const fs = require('node:fs')
 
 const DEV_LINE = 'npm run dev -- --host 127.0.0.1 --port 5173 --strictPort'
 
@@ -29,7 +30,7 @@ function packageName(specifier) {
   return PACKAGE_NAME.test(name) ? name : null
 }
 
-const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design'])
+const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design', '.generation', 'dist', 'build', 'generation-state.json', '.figma-plan.json', '.figma-blueprint.json'])
 
 function reviewShell(role, command, args, config) {
   if (destructiveCommand(command, args)) return 'Rejected command.'
@@ -65,6 +66,11 @@ function reviewAgentPath(root, relative) {
   const normalized = String(relative).replace(/\\/g, '/')
   if (normalized === '.figma-blueprint.json') return `Rejected ${relative}.`
   if (normalized.split('/').some((part) => AGENT_BLOCKED.has(part))) return `Rejected ${relative}.`
+  const full = path.resolve(root, relative)
+  if (fs.existsSync(full)) {
+    const actual = path.relative(fs.realpathSync(root), fs.realpathSync(full))
+    if (!safeRelative(actual) || actual.split(path.sep).some((part) => AGENT_BLOCKED.has(part))) return `Rejected ${relative}.`
+  }
   return null
 }
 

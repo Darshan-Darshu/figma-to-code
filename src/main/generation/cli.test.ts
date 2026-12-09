@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
@@ -7,10 +7,17 @@ import { blueprintFiles, compileBlueprint } from '../../shared/generation/bluepr
 import { planFiles } from '../../shared/generation/snapshot.ts'
 import { loginGenerationInput } from '../../shared/generation/login-fixture.ts'
 import { writeFile, mkdir } from 'node:fs/promises'
-import { runCli } from './cli.ts'
+import { runCli, stdioSession } from './cli.ts'
+import { PassThrough } from 'node:stream'
+import { createRequire } from 'node:module'
+import { emptyAgentState, runAgentHarness } from '../../shared/generation/agent-harness.ts'
+import { reactConfig } from '../../shared/generation/config.ts'
+import { compileTaskGraph } from '../../shared/generation/task-graph.ts'
+import type { AgentTurn } from '../../shared/generation/agent-tools.ts'
 import { compileProjectSpec } from '../../shared/generation/spec.ts'
 import { prepareGeneration } from './prepare.ts'
 import { saveProjectFolder } from './project-folder.ts'
+import { workspaceBlueprint } from './workspace-plan.ts'
 import type { ChildProcess } from 'node:child_process'
 
 function groundedEnrichment() {
@@ -32,7 +39,273 @@ function groundedEnrichment() {
   }
 }
 
+async function statusOf(blueprint: string, target: string) {
+  let output = ''
+  const original = process.stdout.write
+  process.stdout.write = ((chunk: string | Uint8Array) => { output += String(chunk); return true }) as typeof process.stdout.write
+  try {
+    assert.equal(await runCli(['status', '--blueprint', blueprint, '--target', target]), 0)
+  } finally {
+    process.stdout.write = original
+  }
+  return JSON.parse(output.trim().split('\n').at(-1)!)
+}
+
 describe('runCli', () => {
+  it('streams deferred model and tool waits from the harness through stdio into the Generate panel', async () => {
+    const require = createRequire(import.meta.url)
+    const { createGenerationPanel } = require('../../../editor-extension/generation-host.js')
+    const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => '/app' })
+    panel.folder = '/app'; panel.blueprint = '/blue'
+    const input = new PassThrough()
+    const events: unknown[] = []
+    const tools: { id: string; name: string; input: Record<string, string> }[] = []
+    const spec = compileProjectSpec(loginGenerationInput())
+    const io = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', spec, '/blue', { input, write(message) {
+      const record = message as { type: string; id: string; name: string; input: Record<string, string>; event: unknown }
+      if (record.type === 'event') { events.push(record.event); panel.onLine(JSON.stringify(message)) }
+      if (record.type === 'tool') {
+        tools.push(record)
+        if (record.input.path !== 'docs/planning/task-breakdown.md') queueMicrotask(() => input.write(`${JSON.stringify({ type: 'result', id: record.id, ok: true, text: record.name === 'read_file' ? '/* tokens */' : 'ok' })}\n`))
+      }
+    } })
+    let release: (turn: AgentTurn) => void = () => {}
+    let entered: () => void = () => {}
+    const waiting = new Promise<void>((resolve) => { entered = resolve })
+    let requests = 0
+    io.completeAgent = async (messages) => {
+      requests += 1
+      assert.match(messages.map((message) => message.content).join('\n'), /Approved task: Set up the API client/)
+      if (requests === 1) { entered(); return new Promise((resolve) => { release = resolve }) }
+      return { content: '', toolCalls: [], failed: true, message: 'Vertex AI request failed: fetch failed' }
+    }
+    const cursorPlan = '---\nname: Portfolio\noverview: Build portfolio.\ntodos:\n  - id: api-client\n    content: Set up the API client\n    status: pending\n---\n## Overview\nNarrative only.\n## Decisions\nUse React.\n## Proposed Changes\n### api-client API Client Setup\nFiles: src/api/client.ts\nCheck: npm test\n## Tests\nAPI client works.'
+    const running = runAgentHarness({ spec, graph: compileTaskGraph(spec), config: reactConfig(spec.revision, 'approved'), state: { ...emptyAgentState(), emptyBuild: true }, cursorPlan, io })
+    await waiting
+    assert.match(panel.state.label, /api-client: Waiting for model/)
+    release({ content: '', toolCalls: [{ id: 'read', name: 'read_file', arguments: { path: 'docs/planning/task-breakdown.md' } }] })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.match(panel.state.label, /Waiting for read_file docs\/planning\/task-breakdown.md/)
+    const read = tools.find((tool) => tool.input.path === 'docs/planning/task-breakdown.md')!
+    input.write(`${JSON.stringify({ type: 'result', id: read.id, ok: true, text: 'Approved API task' })}\n`)
+    const result = await running
+    assert.equal(result.code, 1)
+    assert.equal(panel.state.mode, 'blocked')
+    assert.equal(panel.state.budgetExhausted, false)
+    assert.equal(panel.state.feed.some((entry: { line: string }) => entry.line.includes('Vertex AI request failed: fetch failed')), true)
+    assert.equal(requests, 3)
+    await writeFile('/tmp/generation-panel-real-events.json', JSON.stringify(events))
+    input.destroy()
+  })
+  it('bounds pending tool results and settles all calls on Stop or EOF', async () => {
+    const input = new PassThrough()
+    const messages: { type?: string; id?: string }[] = []
+    const io = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input, write: (message) => messages.push(message as { type?: string; id?: string }) })
+    const timeout = await io.call('read_file', { path: 'src/App.tsx' }, { deadlineMs: 10 })
+    assert.equal(timeout.code, 'timeout')
+    assert.equal(io.cancelled(), true)
+    assert.equal(messages.some((message) => message.type === 'cancel-tools'), true)
+    input.destroy()
+    const nextInput = new PassThrough()
+    const next = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input: nextInput, write() {} })
+    const first = next.call('read_file', { path: 'one' })
+    const second = next.call('read_file', { path: 'two' })
+    nextInput.write('{"type":"cancel"}\n')
+    assert.equal((await first).ok, false)
+    assert.equal((await second).ok, false)
+    nextInput.write('{"type":"result","id":"1","ok":true,"text":"Late"}\n')
+    assert.equal((await next.call('read_file', { path: 'three' })).ok, false)
+    nextInput.destroy()
+    const closed = new PassThrough()
+    const eof = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input: closed, write() {} })
+    const pending = eof.call('browser', { action: 'stop' })
+    closed.end()
+    assert.equal((await pending).ok, false)
+  })
+
+  it('persists worker progress and grounding facts before a later provider failure', async (context) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'planning-worker-progress-'))
+    context.after(() => rm(root, { recursive: true, force: true }))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    for (const [name, contents] of Object.entries(planFiles(input, 'draft').files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    let observed = false
+    let workerReads = 0
+    const code = await runCli(['plan', '--continue', '--blueprint', blueprint, '--target', target], {
+      completePlanAgent: async (messages, tools) => {
+        assert.equal(tools.some((tool) => tool.function.name === 'run_phase'), false)
+        const saved = JSON.parse(await readFile(path.join(workspaceBlueprint(blueprint, target), 'planning/session.json'), 'utf8'))
+        assert.equal(saved.completedStages.includes('requirements'), true)
+        assert.equal(saved.activeProgress.stage, messages[0]?.content.includes('phase: screen') ? 'research' : 'architecture')
+        if (messages[0]?.content.includes('phase: screen')) {
+          if (!messages.some((message) => message.name === 'read_screen')) {
+            workerReads += 1
+            const screenId = messages.find((message) => message.name === 'planning_brief')?.content.match(/Screen (\S+)/)?.[1] ?? 'screen-login'
+            return { content: '', toolCalls: [{ id: 'screen-read', name: 'read_screen', arguments: { screenId } }] }
+          }
+          return { content: '', toolCalls: [{ id: 'screen-note', name: 'report_note', arguments: { text: 'Read login screen.' } }] }
+        }
+        observed = true
+        assert.equal(saved.planningCheckpoint.facts.screens['screen-login'].route, '/login')
+        assert.equal(saved.planningEvidence.some((item: { batchId: string }) => item.batchId === 'screen:screen-login:1'), true)
+        return { content: '', toolCalls: [], failed: true, message: 'Vertex AI request failed: fetch failed' }
+      }
+    })
+    assert.equal(code, 1)
+    assert.equal(observed, true)
+    assert.equal(workerReads, input.project.screens.length)
+    const status = await statusOf(blueprint, target)
+    assert.equal(status.message, 'Vertex AI request failed: fetch failed')
+    assert.equal(status.canBuild, false)
+    assert.equal(status.stages.find((stage: { id: string }) => stage.id === 'architecture').state, 'failed')
+    await assert.rejects(readFile(path.join(target, '.figma-plan.json')), { code: 'ENOENT' })
+    let retryReads = 0
+    await runCli(['plan', '--retry', '--blueprint', blueprint, '--target', target], { completePlanAgent: async (messages) => {
+      if (messages[0]?.content.includes('phase: screen')) retryReads += 1
+      return { content: '', toolCalls: [], failed: true, message: 'Vertex AI authentication failed.' }
+    } })
+    assert.equal(retryReads, 0)
+  })
+
+  it('owns first-run questions and asks answered questions again on Replan', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'folder-plan-questions-'))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    input.project.screens[0]!.route = null
+    for (const [name, contents] of Object.entries(planFiles(input, 'draft').files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    let calls = 0
+    const completePlan = async () => { calls += 1; return { ok: false as const, message: 'Unexpected model call' } }
+    assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', target], { completePlan }), 0)
+    const asked = await statusOf(blueprint, target)
+    assert.equal(asked.mode, 'questions')
+    assert.equal(asked.activeFolder, target)
+    const route = asked.questions.find((question: { title: string }) => question.title.includes('What route'))
+    assert.ok(route)
+    assert.equal(await runCli(['answer', '--blueprint', blueprint, '--target', target, '--question', route.id, '--value', '/signed-in']), 0)
+    assert.equal((await statusOf(blueprint, target)).answers.length, 1)
+    assert.equal(await runCli(['plan', '--replan', '--blueprint', blueprint, '--target', target], { completePlan }), 0)
+    const fresh = await statusOf(blueprint, target)
+    assert.equal(fresh.mode, 'questions')
+    assert.deepEqual(fresh.answers, [])
+    assert.equal(fresh.questions.some((question: { id: string }) => question.id === route.id), true)
+    assert.equal(calls, 0)
+    assert.equal(await runCli(['undo', '--blueprint', blueprint, '--target', target]), 0)
+    assert.equal((await statusOf(blueprint, target)).canPlan, false)
+  })
+
+  it('keeps completed planning bundles independent when folders share one blueprint', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'folder-plan-isolation-'))
+    const blueprint = path.join(root, 'blueprint')
+    const first = path.join(root, 'a')
+    const second = path.join(root, 'b')
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    input.project.screens = []; input.project.bindings = []; input.project.annotations = []
+    input.selectedRootIds = ['2:1']
+    const screenId = compileProjectSpec(input).screens[0]!.id
+    for (const [name, contents] of Object.entries(planFiles(input, 'draft').files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    const completePlan = async () => ({ ok: true as const, body: { summary: [{ text: 'Preserve the selected layout.', sources: [`screen:${screenId}`] }], decisions: [{ topic: 'routing', choice: 'Use the screen route.', reasoning: 'Keep its recorded route.', sources: [`screen:${screenId}`] }] } })
+    assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', first], { completePlan }), 0)
+    const firstBundle = workspaceBlueprint(blueprint, first)
+    const session = await readFile(path.join(firstBundle, 'planning/session.json'), 'utf8')
+    const artifact = await readFile(path.join(firstBundle, 'planning/artifact.json'), 'utf8')
+    assert.equal(await runCli(['status', '--blueprint', blueprint, '--target', second]), 0)
+    const empty = await statusOf(blueprint, second)
+    assert.equal(empty.mode, 'briefing')
+    assert.equal(empty.canPlan, true)
+    assert.equal(empty.summary, '')
+    assert.equal(empty.stages.every((stage: { state: string }) => stage.state === 'waiting'), true)
+    await assert.rejects(readFile(path.join(second, 'docs/PROJECT_SPEC.md')), { code: 'ENOENT' })
+    await assert.rejects(readFile(path.join(workspaceBlueprint(blueprint, second), 'planning/session.json')), { code: 'ENOENT' })
+    assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', second], { completePlan }), 0)
+    assert.equal(await readFile(path.join(firstBundle, 'planning/session.json'), 'utf8'), session)
+    assert.equal(await readFile(path.join(firstBundle, 'planning/artifact.json'), 'utf8'), artifact)
+    assert.equal(await runCli(['approve', '--blueprint', blueprint, '--target', first]), 0)
+    assert.equal(JSON.parse(await readFile(path.join(firstBundle, 'planning/session.json'), 'utf8')).approvedFolder, first)
+    assert.equal(JSON.parse(await readFile(path.join(first, '.figma-blueprint.json'), 'utf8')).blueprintDir, blueprint)
+    assert.equal((await statusOf(blueprint, first)).canBuild, true)
+    assert.equal((await statusOf(blueprint, second)).canBuild, true)
+    const required = path.join(first, 'docs/specs/api-specification.md')
+    const apiDoc = await readFile(required, 'utf8')
+    await rm(required)
+    assert.equal((await statusOf(blueprint, first)).canBuild, false)
+    assert.equal((await statusOf(blueprint, first)).mode, 'stale')
+    await writeFile(required, apiDoc)
+    await writeFile(path.join(first, 'docs/notes.md'), 'Hand-written notes')
+    await writeFile(path.join(first, 'docs/specs/obsolete.md'), 'Old generated document')
+    const manifestFile = path.join(firstBundle, 'planning/owned-docs.json')
+    const manifest = JSON.parse(await readFile(manifestFile, 'utf8'))
+    manifest.documents.push('specs/obsolete.md')
+    await writeFile(manifestFile, JSON.stringify(manifest))
+    let checked = false
+    assert.equal(await runCli(['plan', '--replan', '--blueprint', blueprint, '--target', first], {
+      completePlan: async () => {
+        checked = true
+        await assert.rejects(readFile(path.join(first, 'docs/PROJECT_SPEC.md')), { code: 'ENOENT' })
+        await assert.rejects(readFile(path.join(first, 'docs/specs/obsolete.md')), { code: 'ENOENT' })
+        await assert.rejects(readFile(path.join(firstBundle, 'planning/artifact.json')), { code: 'ENOENT' })
+        assert.equal(await readFile(path.join(first, 'docs/notes.md'), 'utf8'), 'Hand-written notes')
+        assert.equal((await statusOf(blueprint, first)).canBuild, false)
+        assert.equal(await runCli(['plan', '--replan', '--blueprint', blueprint, '--target', first], { completePlan }), 1)
+        return { ok: false, message: 'Injected model failure' }
+      }
+    }), 1)
+    assert.equal(checked, true)
+    const failed = await statusOf(blueprint, first)
+    assert.equal(failed.mode, 'failed')
+    assert.equal(failed.canBuild, false)
+    assert.equal(failed.approved, false)
+    await assert.rejects(readFile(path.join(first, '.figma-plan.json')), { code: 'ENOENT' })
+    assert.equal((await statusOf(blueprint, second)).canBuild, true)
+    assert.equal(await runCli(['plan', '--retry', '--blueprint', blueprint, '--target', first], { completePlan }), 0)
+    assert.equal((await statusOf(blueprint, first)).canBuild, true)
+    assert.equal((await statusOf(blueprint, first)).approved, false)
+    await assert.rejects(readFile(path.join(first, 'docs/specs/obsolete.md')), { code: 'ENOENT' })
+    assert.equal(await readFile(path.join(first, 'docs/notes.md'), 'utf8'), 'Hand-written notes')
+    const interruptedFile = path.join(firstBundle, 'planning/session.json')
+    const interrupted = JSON.parse(await readFile(interruptedFile, 'utf8'))
+    await writeFile(interruptedFile, JSON.stringify({ ...interrupted, status: 'initializing', activeFolder: first, planningFolder: null }))
+    const recovery = await statusOf(blueprint, first)
+    assert.equal(recovery.canBuild, false)
+    assert.match(recovery.message, /interrupted/)
+    await writeFile(interruptedFile, JSON.stringify(interrupted))
+    let changed = false
+    assert.equal(await runCli(['plan', '--replan', '--blueprint', blueprint, '--target', first], {
+      completePlan: async () => {
+        if (!changed) {
+          changed = true
+          const sourceFile = path.join(blueprint, 'source/compile-input.json')
+          const source = JSON.parse(await readFile(sourceFile, 'utf8'))
+          source.design.nodes['2:2'].text = 'Changed during planning'
+          await writeFile(sourceFile, JSON.stringify(source))
+          assert.equal((await statusOf(blueprint, first)).canBuild, false)
+        }
+        return completePlan()
+      }
+    }), 1)
+    assert.equal(changed, true)
+    assert.equal((await statusOf(blueprint, first)).mode, 'stale')
+    await assert.rejects(readFile(path.join(first, '.figma-plan.json')), { code: 'ENOENT' })
+    assert.equal(await runCli(['undo', '--blueprint', blueprint, '--target', second]), 0)
+    assert.equal((await statusOf(blueprint, second)).canPlan, true)
+  })
+
   it('plans and approves Figma-only selection and preserves the artifact when the editor reopens', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'figma-only-plan-'))
     const blueprint = path.join(root, 'file', 'blueprint')
@@ -54,7 +327,8 @@ describe('runCli', () => {
       return { ok: true, body: { summary: [{ text: 'Preserve the selected Figma layout.', sources: [`screen:${screenId}`] }], decisions: [{ topic: 'routing', choice: 'Use the recorded route.', reasoning: 'The selected screen has a route.', sources: [`screen:${screenId}`] }] } }
     } }), 0)
     assert.equal(await runCli(['approve', '--blueprint', blueprint, '--target', target]), 0)
-    const artifact = await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8')
+    const bundle = workspaceBlueprint(blueprint, target)
+    const artifact = await readFile(path.join(bundle, 'planning/artifact.json'), 'utf8')
     const model = JSON.parse(artifact).model
     assert.equal(model.spec.screens.length, 1)
     assert.deepEqual(model.spec.operations, [])
@@ -64,8 +338,8 @@ describe('runCli', () => {
     const request = { action: 'open' as const, project: input.project, design: input.design, edits: null, knownIds: [...input.knownIds!], selectedRootIds: input.selectedRootIds }
     const opened = await prepareGeneration({ root, projectRoot: root, extensionPath: root, request, env: { FIGMA_CODE_EDITOR: editor }, exists: () => true, spawnProcess: () => ({ unref() {} }) as ChildProcess })
     assert.equal(opened.ok, true)
-    assert.equal(await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8'), artifact)
-    assert.equal(JSON.parse(await readFile(path.join(blueprint, 'generation/generation-config.json'), 'utf8')).status, 'approved')
+    assert.equal(await readFile(path.join(bundle, 'planning/artifact.json'), 'utf8'), artifact)
+    assert.equal(JSON.parse(await readFile(path.join(bundle, 'generation/generation-config.json'), 'utf8')).status, 'approved')
   })
 
   it('scaffolds from an approved plan and then verifies the login form task', async () => {
@@ -210,11 +484,12 @@ describe('runCli', () => {
     assert.equal(pointer.blueprintDir, blueprint)
     const marker = JSON.parse(await readFile(path.join(target, '.figma-plan.json'), 'utf8')) as { written: boolean }
     assert.equal(marker.written, true)
-    const artifactBefore = await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8')
+    const bundle = workspaceBlueprint(blueprint, target)
+    const artifactBefore = await readFile(path.join(bundle, 'planning/artifact.json'), 'utf8')
     assert.equal(await runCli(['approve', '--blueprint', blueprint, '--target', target]), 0)
-    assert.equal(await readFile(path.join(blueprint, 'planning/artifact.json'), 'utf8'), artifactBefore)
-    assert.match(await readFile(path.join(blueprint, 'PROJECT_SPEC.md'), 'utf8'), /keyboard/)
-    assert.equal(await readFile(path.join(blueprint, 'PROJECT_SPEC.md'), 'utf8'), await readFile(path.join(target, 'docs/PROJECT_SPEC.md'), 'utf8'))
+    assert.equal(await readFile(path.join(bundle, 'planning/artifact.json'), 'utf8'), artifactBefore)
+    assert.match(await readFile(path.join(bundle, 'PROJECT_SPEC.md'), 'utf8'), /keyboard/)
+    assert.equal(await readFile(path.join(bundle, 'PROJECT_SPEC.md'), 'utf8'), await readFile(path.join(target, 'docs/PROJECT_SPEC.md'), 'utf8'))
     const changed = JSON.parse(await readFile(path.join(blueprint, 'source/compile-input.json'), 'utf8'))
     changed.design.nodes['2:2'].text = 'Changed without annotation revision'
     await writeFile(path.join(blueprint, 'source/compile-input.json'), JSON.stringify(changed))
@@ -286,7 +561,9 @@ describe('runCli', () => {
     const unbound = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null }
     assert.equal(unbound.approvedFolder, null)
     assert.equal(await runCli(['status', '--blueprint', blueprint, '--target', approved]), 0)
-    const bound = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string }
+    const approvedBundle = workspaceBlueprint(blueprint, approved)
+    const freshBundle = workspaceBlueprint(blueprint, fresh)
+    const bound = JSON.parse(await readFile(path.join(approvedBundle, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string }
     assert.equal(bound.approvedFolder, approved)
 
     const stderr: string[] = []
@@ -305,25 +582,25 @@ describe('runCli', () => {
     assert.equal(await runCli(['plan', '--blueprint', blueprint, '--target', fresh], {
       completePlan: async () => ({ ok: false, message: 'The model stopped.' })
     }), 0)
-    const paused = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null; suspendedFolder: string; approval: string }
+    const paused = JSON.parse(await readFile(path.join(freshBundle, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null; suspendedFolder: string | null; approval: string }
     assert.equal(paused.approvedFolder, null)
-    assert.equal(paused.suspendedFolder, approved)
+    assert.equal(paused.suspendedFolder, null)
     assert.equal(paused.approval, 'pending')
-    const drafted = JSON.parse(await readFile(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
+    const drafted = JSON.parse(await readFile(path.join(freshBundle, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
     assert.equal(drafted.status, 'draft')
 
     assert.equal(await runCli(['plan', '--continue', '--blueprint', blueprint, '--target', fresh], {
       completePlan: async () => ({ ok: false, message: 'The model stopped.' })
     }), 1)
-    const restored = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string; approval: string; suspendedFolder: string | null }
+    const restored = JSON.parse(await readFile(path.join(approvedBundle, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string; approval: string; suspendedFolder: string | null }
     assert.equal(restored.approvedFolder, approved)
     assert.equal(restored.approval, 'approved')
     assert.equal(restored.suspendedFolder, null)
-    const config = JSON.parse(await readFile(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
+    const config = JSON.parse(await readFile(path.join(approvedBundle, 'generation', 'generation-config.json'), 'utf8')) as { status: string }
     assert.equal(config.status, 'approved')
 
     assert.equal(await runCli(['undo', '--blueprint', blueprint, '--target', approved]), 0)
-    const cleared = JSON.parse(await readFile(path.join(blueprint, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null; approval: string }
+    const cleared = JSON.parse(await readFile(path.join(approvedBundle, 'planning', 'session.json'), 'utf8')) as { approvedFolder: string | null; approval: string }
     assert.equal(cleared.approvedFolder, null)
     assert.equal(cleared.approval, 'pending')
     await assert.rejects(readFile(path.join(approved, '.figma-plan.json'), 'utf8'))

@@ -6,6 +6,7 @@ const STAGES = [
   ['api', 'APIs'],
   ['requirements', 'Requirements'],
   ['gaps', 'Gaps'],
+  ['research', 'Research'],
   ['architecture', 'Architecture'],
   ['documents', 'Documents'],
   ['tasks', 'Tasks'],
@@ -30,6 +31,7 @@ class PlanPanel {
     this.activity = null
     this.status = null
     this.error = ''
+    this.runId = 0
   }
 
   resolveWebviewView(webviewView) {
@@ -41,6 +43,7 @@ class PlanPanel {
 
   onMessage(message) {
     if (!message?.command) return
+    if (message.identity && message.identity !== this.identity()) return
     if (message.command === 'select-folder') {
       void this.host.chooseProjectFolder()
       return
@@ -161,6 +164,10 @@ class PlanPanel {
   }
 
   build(args, folder) {
+    if (this.running || this.status?.canBuild === false) {
+      this.host.vscode.window.showErrorMessage('Finish a valid plan for this folder before building.')
+      return
+    }
     const approvedHere = this.status?.approved && this.sameFolder(folder, this.status.approvedFolder)
     if (!approvedHere) {
       if (!this.host.planWritten(folder)) {
@@ -176,7 +183,16 @@ class PlanPanel {
   }
 
   async runAgent(message, args, folder) {
-    if (this.running) return
+    const identity = this.identity()
+    if (this.status?.generating || this.host.isGenerating?.()) return
+    if (this.running) {
+      if (message.command !== 'replan' || this.restarting) return
+      this.restarting = true
+      this.abort?.abort()
+      await this.pendingRun
+      this.restarting = false
+      if (identity !== this.identity()) return
+    }
     if (message.command === 'continue' && message.question) {
       const before = this.status
       const saved = this.host.runPlan(['answer', ...args, '--question', String(message.question), '--value', String(message.value || '')])
@@ -194,15 +210,44 @@ class PlanPanel {
     }
     this.activity = this.stages
     this.error = ''
+    const runId = ++this.runId
+    const abort = new AbortController()
+    this.abort = abort
     this.render()
-    const result = await this.host.runPlanLive(planArgs, (line) => this.onPlanLine(line))
-    this.running = false
-    this.checking = false
-    if (result.code !== 0) {
-      this.error = result.stderr.trim()
-      this.host.vscode.window.showErrorMessage(this.error || 'The plan could not be written.')
+    try {
+      this.pendingRun = this.host.runPlanLive(planArgs, (line) => {
+        if (this.runId === runId && identity === this.identity() && !abort.signal.aborted) this.onPlanLine(line)
+      }, { signal: abort.signal })
+      const result = await this.pendingRun
+      if (this.runId !== runId || identity !== this.identity() || abort.signal.aborted) return
+      if (result.code !== 0) {
+        this.error = String(result.stderr || '').trim()
+        this.host.vscode.window.showErrorMessage(this.error || 'The plan could not be written.')
+      }
+    } catch (error) {
+      if (this.runId === runId && identity === this.identity() && !abort.signal.aborted) {
+        this.error = error.message || 'The plan could not be written.'
+        this.host.vscode.window.showErrorMessage(this.error)
+      }
+    } finally {
+      if (this.runId === runId && identity === this.identity()) {
+        this.running = false
+        this.checking = false
+        this.activity = null
+        this.stages = null
+        this.abort = null
+        this.render()
+      }
     }
-    this.render()
+  }
+
+  identity() {
+    return JSON.stringify([this.host.workspaceFolder(), this.host.blueprintDir()])
+  }
+
+  dispose() {
+    this.runId += 1
+    this.abort?.abort()
   }
 
   onPlanLine(line) {
@@ -214,16 +259,27 @@ class PlanPanel {
     }
     if (event.event !== 'stage' || !Array.isArray(this.stages)) {
       if (event && event.sessionStatus) this.status = event
+      if (event.event === 'done' && (event.status === 'failed' || event.status === 'needs_revision')) {
+        this.error = event.message || 'The plan failed.'
+        this.stages = (this.stages || []).map((stage) => stage.state === 'active' ? { ...stage, state: 'failed', detail: this.error } : stage)
+        this.activity = this.stages
+      }
+      if (event.event === 'questions') this.checking = false
+      if (event.event === 'questions' || event.event === 'done' || event.sessionStatus) this.render()
       return
     }
     const failed = event.status === 'failed' || event.status === 'needs_revision'
-    let seen = false
+    if (!this.stages.some((stage) => stage.id === event.stage)) return
+    if (event.state) {
+      this.stages = this.stages.map((stage) => stage.id === event.stage ? { ...stage, state: event.state, detail: event.detail || '' } : stage)
+      this.activity = this.stages
+      this.render()
+      return
+    }
     this.stages = this.stages.map((stage) => {
       if (stage.id === event.stage) {
-        seen = true
         return { ...stage, state: failed ? 'failed' : 'active', detail: event.detail || '' }
       }
-      if (!seen && stage.state !== 'failed') return { ...stage, state: 'done' }
       return stage
     })
     this.activity = this.stages
@@ -232,6 +288,21 @@ class PlanPanel {
 
   render() {
     if (!this.view) return
+    const identity = this.identity()
+    if (identity !== this.identityKey) {
+      this.dispose()
+      this.identityKey = identity
+      this.running = false
+      this.checking = false
+      this.status = null
+      this.stages = null
+      this.activity = null
+      this.error = ''
+      this.openQuestion = ''
+      this.constraintOpen = false
+      this.inventoryOpen = false
+      this.selected = 'PROJECT_SPEC.md'
+    }
     const folder = this.host.workspaceFolder()
     const blueprint = folder ? this.host.blueprintDir() : null
     if (folder && blueprint && !this.host.fs.existsSync(this.host.path.join(folder, 'context', 'figma.md'))) {
@@ -255,6 +326,7 @@ class PlanPanel {
     this.selected = selected
     const html = renderPlan({
       hasFolder: Boolean(folder),
+      identity,
       folder,
       status: this.status,
       running: this.running,

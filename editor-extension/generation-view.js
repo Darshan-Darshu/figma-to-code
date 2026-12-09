@@ -8,6 +8,8 @@ function applyGenerationEvent(state, event) {
   if (event.kind === 'status') {
     next.mode = event.mode || next.mode
     next.label = event.label || next.label
+    next.budgetExhausted = event.budgetExhausted === true
+    next.pendingOperation = next.mode === 'running' && event.operation ? { taskId: event.taskId, operation: event.operation, id: event.id, elapsedMs: event.elapsedMs, limitMs: event.limitMs } : null
     return next
   }
   if (event.kind === 'feed' || event.kind === 'trace') {
@@ -35,7 +37,7 @@ function renderGeneration(state) {
     </header>
     <div class="body">${feedOf(state.feed)}</div>
     <footer class="footer">${footer(state)}</footer>
-    ${clientScript()}
+    ${clientScript(state.runId)}
   `)
 }
 
@@ -55,7 +57,7 @@ function feedOf(feed) {
 
 function footer(state) {
   if (state.mode === 'running') return primary('Stop', 'stop')
-  if (state.mode === 'blocked' || state.mode === 'stuck') return primary('Retry', 'retry')
+  if (state.mode === 'blocked' || state.mode === 'stuck') return primary('Retry', 'retry') + (state.budgetExhausted ? '<button type="button" class="row" data-action="restart" id="restart">Restart generation</button>' : '')
   if (state.mode === 'verified') return primary('Open app', 'open-app')
   return primary('Generate', 'generate')
 }
@@ -64,10 +66,10 @@ function primary(label, action) {
   return `<button type="button" class="primary" id="primary" data-action="${escapeHtml(action)}">${escapeHtml(label)}</button>`
 }
 
-function clientScript() {
+function clientScript(runId) {
   return `<script>
     const vscode = acquireVsCodeApi()
-    const send = (command, extra = {}) => vscode.postMessage({ command, ...extra })
+    const send = (command, extra = {}) => vscode.postMessage({ command, runId: ${Number(runId) || 0}, ...extra })
     const body = document.querySelector('.body')
     if (body) body.scrollTop = body.scrollHeight
     document.getElementById('primary')?.addEventListener('click', () => {
@@ -75,6 +77,7 @@ function clientScript() {
       send(action)
     })
     document.querySelectorAll('[data-file]').forEach((button) => button.addEventListener('click', () => send('open-file', { file: button.dataset.file })))
+    document.getElementById('restart')?.addEventListener('click', () => send('restart'))
   </script>`
 }
 
@@ -94,7 +97,9 @@ function layout(body) {
   p { margin: 0 0 8px; }
   .header, .footer { padding: 10px 12px; }
   .footer { border-top: 1px solid var(--vscode-widget-border); }
-  .body { flex: 1; overflow: auto; padding: 4px 12px 12px; }
+  .body { flex: 1; min-height: 0; overflow: auto; padding: 4px 12px 12px; overflow-wrap: anywhere; }
+  .title-row .meta { max-width: 75%; overflow-wrap: anywhere; }
+  .row { overflow-wrap: anywhere; min-width: 0; }
   .title-row, .row { display: flex; align-items: center; gap: 8px; }
   .grow { flex: 1; }
   .meta { color: var(--vscode-descriptionForeground); font-size: 11px; }

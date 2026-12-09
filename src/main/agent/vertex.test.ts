@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import type { GoogleGenAI } from '@google/genai'
 import type { AgentMessage, ToolDefinition } from '../../shared/generation/agent-tools.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { completeAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
+import { completeAgentTurn, completePlanningAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
 import { setVertexClientFactoryForTesting } from './vertex.ts'
 
 const envKeys = ['CLOUD_PROVIDER', 'VERTEX_AI_PROJECT', 'VERTEX_AI_LOCATION', 'VERTEX_AI_TEXT_MODEL', 'VERTEX_AI_VISION_MODEL', 'VERTEX_AI_EMBEDDING_MODEL', 'VERTEX_AI_PLANNING_TIMEOUT_MS'] as const
@@ -15,6 +15,49 @@ interface FakeModels {
 }
 
 describe('Vertex AI provider', () => {
+  it('preserves separate same-name calls, merges only explicit-ID fragments, and batches matching results', async (context) => {
+    const requests: Record<string, unknown>[] = []
+    useCloud(context, { generateContentStream: async function* (request) {
+      requests.push(request)
+      yield { candidates: [{ content: { parts: [
+        { functionCall: { id: 'page-1', name: 'read_document', args: { documentId: 'requirements' } }, thoughtSignature: 'sig-1' },
+        { functionCall: { id: 'page-2', name: 'read_document', args: { documentId: 'requirements', offset: 12000 } }, thoughtSignature: 'sig-2' },
+        { functionCall: { name: 'read_nodes', args: { parentId: '1' } } },
+        { functionCall: { name: 'read_nodes', args: { parentId: '2' } } }
+      ] } }] }
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'page-1', args: { offset: 0 } } }] } }] }
+    } })
+    const turn = await completeAgentTurn([{ role: 'user', content: 'Read sources.' }], [])
+    assert.equal(turn.toolCalls.length, 4)
+    assert.deepEqual(turn.toolCalls.map((call) => call.arguments), [
+      { documentId: 'requirements', offset: '0' }, { documentId: 'requirements', offset: '12000' }, { parentId: '1' }, { parentId: '2' }
+    ])
+    const history: AgentMessage[] = [
+      { role: 'user', content: 'Read sources.' }, { role: 'assistant', content: '', toolCalls: turn.toolCalls },
+      ...turn.toolCalls.map((call) => ({ role: 'tool' as const, name: call.name, toolCallId: call.id, content: `Result ${call.id}` }))
+    ]
+    await completeAgentTurn(history, [])
+    const contents = requests[1]?.contents as { role: string; parts: { thoughtSignature?: string; functionResponse?: { id: string } }[] }[]
+    assert.equal(contents.length, 3)
+    assert.deepEqual(contents[1]?.parts.map((part) => part.thoughtSignature), ['sig-1', 'sig-2', undefined, undefined])
+    assert.deepEqual(contents[2]?.parts.map((part) => part.functionResponse?.id), turn.toolCalls.map((call) => call.id))
+    const missing = await completeAgentTurn(history.slice(0, -1), [])
+    assert.equal(missing.failed, true)
+    assert.match(missing.message ?? '', /exactly one matching/)
+    const invalid = await completeAgentTurn([...history.slice(0, -1), { role: 'tool', name: 'wrong', toolCallId: turn.toolCalls.at(-1)?.id, content: 'Wrong result' }], [])
+    assert.equal(invalid.failed, true)
+    assert.equal(requests.length, 2)
+  })
+
+  it('honors the Vertex planning deadline even when the SDK ignores abort', async (context) => {
+    useCloud(context, { generateContentStream: async () => new Promise(() => {}) })
+    process.env.VERTEX_AI_PLANNING_TIMEOUT_MS = '15'
+    const turn = await completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [], fetch, { firstByteMs: 100, idleMs: 100, deadlineMs: 100 })
+    assert.equal(turn.failed, true)
+    assert.equal(turn.timedOut, true)
+    assert.match(turn.message ?? '', /Vertex AI planning request timed out.*request deadline/)
+  })
+
   it('routes JSON planning and annotation through Vertex without calling Ollama', async (context) => {
     const requests: Record<string, unknown>[] = []
     const mentions = JSON.stringify({ mentions: [{ kind: 'control', label: 'Continue', event: 'click' }] })

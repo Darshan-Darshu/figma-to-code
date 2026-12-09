@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import readline from 'node:readline'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { completeAgentTurn, completeGenerationTurn, completeJson, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
+import { lockWorkspace, resolveWorkspaceBlueprint, sourceBlueprint, workspaceOperation, workspaceSourceChanged } from './workspace-plan.js'
+import { completeAgentTurn, completeBoundedGenerationAgent, generationWaitSettings, completeGenerationTurn, completeJson, completePlanningAgentTurn, planningWaitSettings, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
 import { agentStateText, readAgentState, runAgentHarness, type AgentIO } from '../../shared/generation/agent-harness.js'
 import { parseInbound, type ToolResult } from '../../shared/generation/protocol.js'
 import { compileDesignContract } from '../../shared/generation/design-contract.js'
@@ -14,11 +15,12 @@ import { readRunState, stateText, type GenerationRunState, type SessionIO } from
 import { runGenerationTask, type AgentWorkspace } from '../../shared/generation/agent-loop.js'
 import { contextDocuments } from '../../shared/generation/plan-draft.js'
 import { runScaffold } from '../../shared/generation/scaffold.js'
-import { linkProjectFolder, publishPlanDocs } from '../../shared/generation/publish.js'
+import { linkProjectFolder, planDocumentPath, publishPlanDocs, removeGeneratedPlanDocs } from '../../shared/generation/publish.js'
 import { applyPlanUpdate, keepFramework, planFiles, readSnapshot, snapshotText, type PlanUpdate } from '../../shared/generation/snapshot.js'
-import { acceptArchitectureDecision, applyPlanningAnswer, runPlanning, type CompleteJson } from '../../shared/generation/orchestrator.js'
+import { acceptArchitectureDecision, applyPlanningAnswer, runPlanning, type CompleteJson, type PlanningResult } from '../../shared/generation/orchestrator.js'
 import { emptyKnowledge, knowledgeText, readKnowledge } from '../../shared/generation/knowledge.js'
-import { readSession, sessionText } from '../../shared/generation/session.js'
+import { createSession, readSession, sessionText } from '../../shared/generation/session.js'
+import { renderPlanDocuments } from '../../shared/generation/documents.js'
 import { buildPlanStatus } from '../../shared/generation/panel.js'
 import { allowFolderGeneration, applyPlanResult, approveFolderPlan, beginFolderPlan, bindApprovedFolder, shouldBeginFolderPlan, undoFolderPlan } from '../../shared/generation/folder-plan.js'
 import { frameworkAdapter } from '../../shared/generation/adapter.js'
@@ -28,6 +30,7 @@ import { effectiveDesign } from '../../shared/generation/effective-design.js'
 import { taskContext } from '../../shared/generation/context.js'
 import { scopedInput } from '../../shared/generation/scope.js'
 import type { AgentMessage, AgentTurn, ToolDefinition } from '../../shared/generation/agent-tools.js'
+import type { CompletePlanningAgent } from '../../shared/generation/planning-harness.js'
 import type { CodebaseSnapshot } from '../../shared/generation/codebase.js'
 import type { DesignFile } from '../../shared/design.js'
 import type { CompileInput, CompleteTurn, GenerationConfig, KnowledgeFile, PlanningSession, ProjectSpec, RunCommand, TaskContext, TaskGraph } from '../../shared/generation/types.js'
@@ -43,7 +46,24 @@ interface CliDeps {
 export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number> {
   const [command, ...rest] = argv
   const flags = readFlags(rest)
-  const blueprint = flags.blueprint
+  let release: (() => Promise<void>) | undefined
+  try {
+    if (flags.blueprint && flags.target && !['status', 'link', 'context'].includes(command!)) {
+      release = await lockWorkspace(flags.blueprint, flags.target, command!)
+    }
+    return await runCliCommand(argv, deps)
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : 'The planning operation failed.'}\n`)
+    return 1
+  } finally {
+    await release?.()
+  }
+}
+
+async function runCliCommand(argv: string[], deps: CliDeps): Promise<number> {
+  const [command, ...rest] = argv
+  const flags = readFlags(rest)
+  let blueprint = flags.blueprint
   const target = flags.target
   if (!blueprint || ((command === 'scaffold' || command === 'task' || command === 'publish' || command === 'link' || command === 'context' || command === 'plan' || command === 'run' || command === 'undo') && !target)) {
     process.stderr.write('Pass --blueprint and --target.\n')
@@ -60,9 +80,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return 0
   }
   if (command === 'context') return writeContext(blueprint, target)
+  if (target) blueprint = await resolveWorkspaceBlueprint(blueprint, target, command !== 'status')
   if (command === 'undo') return undoCommand(blueprint, target)
   if (command === 'plan') {
-    const completeAgent = deps.completePlan ? undefined : deps.completePlanAgent ?? completeAgentTurn
+    const completeAgent: CompletePlanningAgent | undefined = deps.completePlan ? undefined : deps.completePlanAgent ?? ((messages, tools, context) => completePlanningAgentTurn(messages, tools, fetch, { deadlineMs: context?.remainingMs, signal: context?.signal }))
     return runPlanCommand(blueprint, target, flags, deps.completePlan ?? completeJson, completeAgent)
   }
   if (command === 'answer') return answerCommand(blueprint, flags)
@@ -74,12 +95,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
     return 1
   }
   const run = deps.run ?? spawnCommand
-  if (command === 'run') return runSessionCommand(blueprint, target, stored, deps)
+  if (command === 'run') return runSessionCommand(blueprint, target, stored, deps, flags.restart === 'true')
   if (command === 'scaffold') {
     const result = await runScaffold({ spec: stored.spec, config: stored.config, targetDir: target, run })
     process.stderr.write(`${result.message}\n`)
     if (!result.ok) return 1
-    await writeFile(path.join(target, '.figma-blueprint.json'), `${JSON.stringify({ blueprintDir: path.resolve(blueprint) }, null, 2)}\n`)
+    await linkProjectFolder(await sourceBlueprint(blueprint), target)
     return 0
   }
   if (command === 'task') {
@@ -135,6 +156,13 @@ async function planCommand(command: string, blueprint: string, flags: Record<str
     }
     input = { ...input, project: applied.project }
     await writePlan(blueprint, planFiles(input, 'draft').files)
+    if (flags.target) {
+      const baseline = readSnapshot(await readFile(path.join(blueprint, 'source/planning-input.json'), 'utf8').then(JSON.parse).catch(() => null)) ?? snapshot
+      const sourceUpdate = applyPlanUpdate(baseline.project, update)
+      if ('project' in sourceUpdate) await writePlan(blueprint, { 'source/planning-input.json': snapshotText({ ...baseline, project: sourceUpdate.project }) })
+      const updates = await readFile(path.join(blueprint, 'source/updates.json'), 'utf8').then(JSON.parse).catch(() => ({ items: [] }))
+      await writePlan(blueprint, { 'source/updates.json': JSON.stringify({ items: [...updates.items, update] }) })
+    }
     const session = await readSessionFile(blueprint)
     if (session?.enrichment) await writePlan(blueprint, { 'planning/session.json': sessionText({ ...session, status: 'stale', stale: true, approval: 'pending' }) })
   }
@@ -158,15 +186,15 @@ async function planCommand(command: string, blueprint: string, flags: Record<str
         process.stderr.write('Plan this folder before approving.\n')
         return 1
       }
-      const decided = approveFolderPlan(session, flags.target, await planMarker(flags.target))
+      const decided = approveFolderPlan(session, flags.target, await planMarker(flags.target, artifact))
       if (!decided.ok) {
         process.stderr.write(`${decided.message}\n`)
         return 1
       }
       await writePlan(blueprint, compiled.files)
       if (!await writeDocs(flags.target, compiled.bundle.documents)) return 1
-      await writeFile(path.join(flags.target, '.figma-plan.json'), `${JSON.stringify({ written: true, artifactId: artifact?.id })}\n`)
       await writePlan(blueprint, { 'planning/session.json': sessionText(decided.session) })
+      await writePlanMarker(blueprint, flags.target, artifact?.id, compiled.bundle.documents)
       process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, true))}\n`)
       return 0
     }
@@ -208,59 +236,101 @@ async function writeContext(blueprint: string, target: string): Promise<number> 
   return 0
 }
 
-async function runPlanCommand(blueprint: string, target: string, flags: Record<string, string>, complete: CompleteJson, completeAgent?: (messages: AgentMessage[], tools: ToolDefinition[]) => Promise<AgentTurn>): Promise<number> {
-  const loaded = await readCompileInput(blueprint)
+async function runPlanCommand(blueprint: string, target: string, flags: Record<string, string>, complete: CompleteJson, completeAgent?: CompletePlanningAgent): Promise<number> {
+  const action = flags.replan === 'true' ? 'replan' : flags.retry === 'true' ? 'retry' : flags.continue === 'true' ? 'continue' : 'start'
+  const baseline = action === 'replan' ? readSnapshot(await readFile(path.join(blueprint, 'source/planning-input.json'), 'utf8').then(JSON.parse).catch(() => null)) : null
+  const loaded = baseline ?? await readCompileInput(blueprint)
   if (!loaded) {
     process.stderr.write('The generation plan could not be read.\n')
     return 1
   }
   const input = await withSavedFramework(blueprint, loaded)
-  const action = flags.replan === 'true' ? 'replan' : flags.retry === 'true' ? 'retry' : flags.continue === 'true' ? 'continue' : 'start'
   let session = await readSessionFile(blueprint)
+  if (action === 'replan') {
+    session = beginFolderPlan(createSession(input.project.fileKey, input.project.revision), target)
+    await writePlan(blueprint, {
+      'planning/session.json': sessionText(session),
+      'planning/knowledge.json': knowledgeText(emptyKnowledge()),
+      'source/compile-input.json': snapshotText(input),
+      'planning/reset.json': '{}'
+    })
+    await setConfigStatus(blueprint, 'draft')
+  }
+  if (existsSync(path.join(blueprint, 'planning/reset.json'))) await clearGeneratedPlan(blueprint, target)
   const revisionChanged = session !== null && action !== 'replan' && (session.specRevision !== input.project.revision || Boolean(session.sourceFingerprint && session.sourceFingerprint !== sourceFingerprint(input)))
   if (!revisionChanged && session && action === 'start' && !shouldBeginFolderPlan(session, target, action)) {
     process.stdout.write(`${JSON.stringify(await panelStatus(blueprint, input, true))}\n`)
     return 0
   }
-  if (!revisionChanged && session && shouldBeginFolderPlan(session, target, action)) {
+  if (!revisionChanged && (!session || shouldBeginFolderPlan(session, target, action))) {
+    session ??= createSession(input.project.fileKey, input.project.revision)
     session = beginFolderPlan(session, target)
     await writePlan(blueprint, { 'planning/session.json': sessionText(session) })
     await setConfigStatus(blueprint, 'draft')
   }
-  const result = await runPlanning({
-    input,
-    session,
-    knowledge: await readKnowledgeFile(blueprint),
-    action,
-    codebase: await readCodebase(target),
-    readCode: (filePath) => readProjectFile(target, filePath),
-    complete,
-    completeAgent,
-    onEvent(event) {
-      if (event.event === 'done') return
-      process.stdout.write(`${JSON.stringify(event)}\n`)
+  let result: PlanningResult
+  try {
+    result = await runPlanning({
+      input,
+      session,
+      knowledge: await readKnowledgeFile(blueprint),
+      action,
+      codebase: await readCodebase(target),
+      readCode: (filePath) => readProjectFile(target, filePath),
+      complete,
+      completeAgent,
+      runBudgetMs: planningWaitSettings().runMs,
+      async onCheckpoint(next) {
+        session = next
+        try {
+          await writePlan(blueprint, { 'planning/session.json': sessionText(next) })
+        } catch (error) {
+          throw new Error(`Planning checkpoint could not be saved: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      },
+      onEvent(event) {
+        if (event.event === 'done' && event.status === 'awaiting_approval') return
+        process.stdout.write(`${JSON.stringify(event)}\n`)
+      }
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Planning failed.'
+    if (session) {
+      const failed = { ...session, status: 'failed' as const, activeProgress: undefined, failedStage: { stage: session.activeProgress?.stage ?? 'research', message, attempts: 1 } }
+      await writePlan(blueprint, { 'planning/session.json': sessionText(failed) }).catch(() => undefined)
     }
-  })
+    process.stdout.write(`${JSON.stringify({ event: 'done', status: 'failed', message })}\n`)
+    process.stderr.write(`${message}\n`)
+    return 1
+  }
   const published = Boolean(result.publish && result.documents && result.model)
+  if (published && await workspaceSourceChanged(blueprint)) {
+    await writePlan(blueprint, { 'planning/session.json': sessionText({ ...result.session, status: 'stale', stale: true, approval: 'pending' }) })
+    process.stderr.write('The source changed during planning. Replan from the current sources.\n')
+    return 1
+  }
   const next = applyPlanResult(result.session, target, published, result.code)
   if (published && result.documents && result.model) {
     try {
-      await linkProjectFolder(blueprint, target)
+      await linkProjectFolder(await sourceBlueprint(blueprint), target)
     } catch (error) {
       process.stderr.write(`${error instanceof Error ? error.message : 'The plan could not be written.'}\n`)
       return 1
     }
     const artifact = createArtifact(result.input, result.model)
     const files = artifactFiles(artifact, result.input, 'draft').files
+    files['planning/owned-docs.json'] = JSON.stringify({ documents: Object.keys(result.documents) })
     await writePlan(blueprint, files)
     if (!await writeDocs(target, result.documents)) return 1
-    await writeFile(path.join(target, '.figma-plan.json'), `${JSON.stringify({ written: true, artifactId: artifact.id }, null, 2)}\n`)
   }
   if (!published && result.code !== 0 && next.approval === 'approved' && next.approvedFolder) await setConfigStatus(blueprint, 'approved')
   await writePlan(blueprint, {
     'planning/session.json': sessionText(next),
     'planning/knowledge.json': knowledgeText(result.knowledge)
   })
+  if (published && result.documents && result.model) {
+    await writePlanMarker(blueprint, target, createArtifact(result.input, result.model).id, result.documents)
+  }
   if (result.code !== 0) {
     process.stderr.write(`${result.message}\n`)
     return 1
@@ -321,10 +391,44 @@ async function panelStatus(blueprint: string, input: CompileInput, approved: boo
   const status = await storedStatus(blueprint, input.project.revision)
   const compiled = artifact ? artifactFiles(artifact, input, status) : planFiles(input, status)
   let session = await readSessionFile(blueprint)
-  if (session?.sourceFingerprint && session.sourceFingerprint !== sourceFingerprint(input)) session = { ...session, status: 'stale', stale: true, approval: 'pending' }
+  if (session && (await workspaceSourceChanged(blueprint) || session.sourceFingerprint && session.sourceFingerprint !== sourceFingerprint(input))) session = { ...session, status: 'stale', stale: true, approval: 'pending' }
   const knowledge = await readKnowledgeFile(blueprint)
   const docFiles = Object.keys(compiled.files).filter((file) => file.endsWith('.md'))
-  return buildPlanStatus(input, compiled.bundle.model, compiled.bundle.validation, session, knowledge.entries, docFiles, approved && compiled.bundle.validation.ok && !session?.stale)
+  const statusResult = buildPlanStatus(input, compiled.bundle.model, compiled.bundle.validation, session, knowledge.entries, docFiles, approved && compiled.bundle.validation.ok && !session?.stale)
+  const origin = await readFile(path.join(blueprint, 'source/workspace.json'), 'utf8').then(JSON.parse).catch(() => null)
+  const target: string | null = origin?.target ?? null
+  if (!target) return statusResult
+  const operation = await workspaceOperation(blueprint)
+  const written = await planMarker(target, artifact)
+  const hasMarker = existsSync(path.join(target, '.figma-plan.json'))
+  const reviewed = artifact || !existsSync(path.join(blueprint, 'planning/artifact.json')) && !session?.enrichment && input.selectedRootIds === undefined
+  const ready = reviewed && written && statusResult.ok && !statusResult.stale && Boolean(session) && (
+    session!.status === 'awaiting_approval' && session!.planningFolder === target ||
+    session!.status === 'approved' && session!.approvedFolder === target
+  ) && !session!.pendingQuestions.some((question) => question.mandatory && !session!.answers.some((answer) => answer.questionId === question.id))
+  const interrupted = !operation && Boolean(session?.activeFolder) && !['awaiting_clarification', 'failed', 'needs_revision', 'stale'].includes(session!.status)
+  const running = operation?.command === 'plan' && operation.pid !== process.pid
+  const generating = ['run', 'scaffold', 'task'].includes(operation?.command ?? '')
+  const empty = !session || session.status === 'initializing' && !session.activeFolder && session.completedStages.length === 0
+  const mode = running ? 'running' : statusResult.stale ? 'stale' :
+    interrupted || session?.status === 'failed' ? 'failed' : hasMarker && !ready ? 'stale' :
+    session?.status === 'awaiting_clarification' ? 'questions' :
+    session?.status === 'needs_revision' ? 'review' :
+    ready ? statusResult.approved ? 'approved' : 'review' : 'briefing'
+  return {
+    ...statusResult,
+    target,
+    workspaceBlueprint: blueprint,
+    mode,
+    message: interrupted ? 'Planning was interrupted. Retry or start a fresh Replan.' : !session ? 'Ready to plan.' : statusResult.message,
+    approved: statusResult.approved && ready,
+    canBuild: ready && !operation,
+    canPlan: empty && !hasMarker && !operation,
+    canReplan: Boolean(session || hasMarker) && !operation,
+    canContinue: mode === 'questions' && !operation,
+    canRetry: (mode === 'failed' || session?.status === 'needs_revision') && !operation,
+    generating
+  }
 }
 
 async function readSessionFile(blueprint: string): Promise<PlanningSession | null> {
@@ -408,21 +512,45 @@ async function collectEntries(root: string, relative: string, depth: number, ent
 }
 
 async function writeDocs(target: string, documents: Record<string, string>): Promise<boolean> {
-  const root = path.resolve(target, 'docs') + path.sep
   for (const [name, contents] of Object.entries(documents)) {
-    if (name.split(/[\\/]/).includes('..')) {
-      process.stderr.write('The plan could not be written.\n')
-      return false
-    }
-    const file = path.resolve(target, 'docs', name)
-    if (!file.startsWith(root)) {
-      process.stderr.write('The plan could not be written.\n')
-      return false
-    }
+    const file = await planDocumentPath(target, name)
     await mkdir(path.dirname(file), { recursive: true })
     await writeFile(file, contents)
   }
   return true
+}
+
+async function writePlanMarker(blueprint: string, target: string, artifactId: string | undefined, documents: Record<string, string>): Promise<void> {
+  const marker = { written: true, artifactId, documents: Object.keys(documents) }
+  await writePlan(blueprint, { 'planning/owned-docs.json': JSON.stringify(marker) })
+  const temporary = path.join(target, '.figma-plan.json.tmp')
+  await writeFile(temporary, `${JSON.stringify(marker, null, 2)}\n`)
+  await rename(temporary, path.join(target, '.figma-plan.json'))
+}
+
+async function clearGeneratedPlan(blueprint: string, target: string): Promise<void> {
+  const manifestFile = path.join(blueprint, 'planning/owned-docs.json')
+  let manifest = await readFile(manifestFile, 'utf8').then(JSON.parse).catch(() => null)
+  if (!manifest) {
+    const artifact = await readArtifactFile(blueprint)
+    const marker = await readFile(path.join(target, '.figma-plan.json'), 'utf8').then(JSON.parse).catch(() => null)
+    if (artifact && marker?.artifactId === artifact.id) {
+      manifest = { documents: Object.keys(renderPlanDocuments(artifact.model)) }
+      await writePlan(blueprint, { 'planning/owned-docs.json': JSON.stringify(manifest) })
+    }
+  }
+  await rm(path.join(target, '.figma-plan.json'), { force: true })
+  if (manifest && (!Array.isArray(manifest.documents) || !manifest.documents.every((name: unknown) => typeof name === 'string'))) throw new Error('The generated document ownership record is invalid.')
+  const documents: string[] = manifest?.documents ?? []
+  await removeGeneratedPlanDocs(target, documents)
+  for (const name of documents) {
+    const file = path.resolve(blueprint, name)
+    if (!file.startsWith(path.resolve(blueprint) + path.sep)) throw new Error('Invalid generated document ownership.')
+    await rm(file, { force: true })
+  }
+  await rm(path.join(blueprint, 'planning/artifact.json'), { force: true })
+  await rm(manifestFile, { force: true })
+  await rm(path.join(blueprint, 'planning/reset.json'), { force: true })
 }
 
 function readUpdate(flags: Record<string, string>): PlanUpdate | null {
@@ -436,11 +564,14 @@ function readUpdate(flags: Record<string, string>): PlanUpdate | null {
 }
 
 async function undoCommand(blueprint: string, target: string): Promise<number> {
-  await removePlanDocs(target)
+  await clearGeneratedPlan(blueprint, target)
   const session = await readSessionFile(blueprint)
   const cleared = session ? undoFolderPlan(session, target) : null
   if (cleared) {
-    await writePlan(blueprint, { 'planning/session.json': sessionText(cleared) })
+    await writePlan(blueprint, {
+      'planning/session.json': sessionText(createSession(cleared.fileKey, cleared.specRevision)),
+      'planning/knowledge.json': knowledgeText(emptyKnowledge())
+    })
     if (cleared.approval === 'pending') await setConfigStatus(blueprint, 'draft')
   }
   return 0
@@ -454,11 +585,14 @@ async function bindFolder(blueprint: string, target: string): Promise<void> {
   await writePlan(blueprint, { 'planning/session.json': sessionText(bound) })
 }
 
-async function planMarker(folder: string): Promise<boolean> {
+async function planMarker(folder: string, artifact?: PlanningArtifact | null): Promise<boolean> {
   try {
-    const marker = JSON.parse(await readFile(path.join(folder, '.figma-plan.json'), 'utf8')) as { written?: unknown }
+    const marker = JSON.parse(await readFile(path.join(folder, '.figma-plan.json'), 'utf8')) as { written?: unknown; artifactId?: string }
     if (marker.written !== true) return false
-    await readFile(path.join(folder, 'docs', 'PROJECT_SPEC.md'))
+    if (artifact && marker.artifactId !== artifact.id) return false
+    for (const name of artifact ? Object.keys(renderPlanDocuments(artifact.model)) : ['PROJECT_SPEC.md']) {
+      await readFile(await planDocumentPath(folder, name))
+    }
     return true
   } catch {
     return false
@@ -473,25 +607,6 @@ async function setConfigStatus(blueprint: string, status: GenerationConfig['stat
     await writeFile(file, `${JSON.stringify(config, null, 2)}\n`)
   } catch {
     return
-  }
-}
-
-async function removePlanDocs(target: string): Promise<void> {
-  await removeMarkdown(path.resolve(target, 'docs'))
-  await rm(path.join(target, '.figma-plan.json'), { force: true })
-}
-
-async function removeMarkdown(dir: string): Promise<void> {
-  let entries: { name: string; isDirectory: () => boolean }[]
-  try {
-    entries = await readdir(dir, { withFileTypes: true })
-  } catch {
-    return
-  }
-  for (const entry of entries) {
-    const file = path.join(dir, entry.name)
-    if (entry.isDirectory()) await removeMarkdown(file)
-    else if (entry.name.endsWith('.md')) await rm(file, { force: true })
   }
 }
 
@@ -529,7 +644,10 @@ async function writePlan(blueprint: string, files: Record<string, string>): Prom
     const file = path.resolve(blueprint, name)
     if (!file.startsWith(path.resolve(blueprint) + path.sep)) throw new Error('The generation plan could not be written.')
     await mkdir(path.dirname(file), { recursive: true })
-    await writeFile(file, contents)
+    if (name === 'planning/session.json') {
+      await writeFile(`${file}.tmp`, contents)
+      await rename(`${file}.tmp`, file)
+    } else await writeFile(file, contents)
   }
 }
 
@@ -571,7 +689,8 @@ async function runSessionCommand(
   blueprint: string,
   target: string,
   stored: { spec: ProjectSpec; config: GenerationConfig; graph: TaskGraph },
-  deps: CliDeps
+  deps: CliDeps,
+  restart = false
 ): Promise<number> {
   const artifact = await readArtifactFile(blueprint)
   const snapshot = await readCompileInput(blueprint)
@@ -587,7 +706,7 @@ async function runSessionCommand(
     stored = { spec: approved.spec, graph: approved.graph, config: approved.config }
   }
   await bindFolder(blueprint, target)
-  const folderGate = allowFolderGeneration(await readSessionFile(blueprint), target, await planMarker(target))
+  const folderGate = allowFolderGeneration(await readSessionFile(blueprint), target, await planMarker(target, artifact))
   if (!folderGate.ok) {
     process.stderr.write(`${folderGate.message}\n`)
     return 1
@@ -597,7 +716,15 @@ async function runSessionCommand(
     process.stderr.write(`${gate.message}\n`)
     return 1
   }
-  const io = deps.sessionIo ?? stdioSession(deps.complete ?? completeGenerationTurn, blueprint, target, stored.spec)
+  const io = deps.sessionIo ?? stdioSession(deps.complete ?? completeGenerationTurn, blueprint, target, stored.spec, await sourceBlueprint(blueprint))
+  const state = await readAgentFile(target)
+  if (restart) {
+    state.elapsedMs = 0; state.phaseElapsedMs = 0; state.phaseRetries = 0
+    if (state.budgetArtifactId && state.budgetArtifactId !== (stored.config.artifactId ?? 'legacy')) state.screenNotes = []
+    state.budgetArtifactId = stored.config.artifactId ?? 'legacy'
+    state.taskContextKey = undefined
+    io.emit({ kind: 'feed', tone: 'note', line: 'Started a new generation time budget. Existing project files and completed work are preserved and checks will run again.' })
+  }
   const result = await runAgentHarness({
     spec: stored.spec,
     config: stored.config,
@@ -605,24 +732,42 @@ async function runSessionCommand(
     contexts: artifact ? Object.fromEntries(stored.graph.tasks.map((task) => [task.id, taskContext(artifact.model, task.id) ?? undefined])) : Object.fromEntries(await Promise.all(stored.graph.tasks.map(async (task) => [task.id, await readContext(blueprint, task.id)]))),
     planning: artifact ? { artifactId: artifact.id, enrichment: artifact.model.enrichment, knowledge: artifact.model.knowledge, requirements: artifact.model.requirements } : undefined,
     cursorPlan: artifact?.model.cursorPlan || undefined,
-    state: await readAgentFile(target),
+    state,
     io,
+    limits: generationWaitSettings(),
     persist: async (next) => {
-      await writeFile(path.join(target, 'generation-state.json'), agentStateText(next))
+      const file = path.join(target, 'generation-state.json')
+      const temporary = `${file}.${process.pid}.tmp`
+      try {
+        await writeFile(temporary, agentStateText(next), { flag: 'wx' })
+        await rename(temporary, file)
+      } finally {
+        await rm(temporary, { force: true })
+      }
     }
   })
   process.stderr.write(`${result.message}\n`)
   return result.code
 }
 
-function stdioSession(complete: CompleteTurn, blueprint: string, target: string, spec: ProjectSpec): SessionIO & AgentIO {
+export function stdioSession(complete: CompleteTurn, blueprint: string, target: string, spec: ProjectSpec, imageBlueprint = blueprint, transport: { input?: NodeJS.ReadableStream; write?: (message: unknown) => void } = {}): SessionIO & AgentIO {
   const pending = new Map<string, (result: ToolResult) => void>()
+  const controller = new AbortController()
+  const write = transport.write ?? ((message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`))
   let seq = 0
   let cancelled = false
   let answer = ''
   let waiting: (() => void) | null = null
   let activeModel: AbortController | null = null
-  const lines = readline.createInterface({ input: process.stdin })
+  const lines = readline.createInterface({ input: transport.input ?? process.stdin })
+  const cancel = () => {
+    cancelled = true
+    controller.abort()
+    activeModel?.abort()
+    waiting?.()
+    for (const settle of [...pending.values()]) settle({ ok: false, code: 'failed', text: 'Generation stopped before the tool result arrived.' })
+    write({ type: 'cancel-tools' })
+  }
   let designNodes: DesignFile['nodes'] | null | undefined
   let designStyles: DesignFile['styles'] = []
   const nodes = () => {
@@ -639,7 +784,7 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
   }
   const imageFor = (screenId: string) => {
     if (!/^[A-Za-z0-9_-]+$/.test(screenId)) return null
-    const file = path.join(blueprint, 'design', 'frames', `${screenId}.png`)
+    const file = path.join(imageBlueprint, 'design', 'frames', `${screenId}.png`)
     return existsSync(file) ? file : null
   }
   lines.on('line', (line) => {
@@ -649,22 +794,32 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
       pending.get(message.id)?.({ ok: message.ok, text: message.text, ...(message.code ? { code: message.code } : {}) })
       pending.delete(message.id)
     } else if (message.type === 'cancel') {
-      cancelled = true
-      activeModel?.abort()
-      waiting?.()
+      cancel()
     } else if (message.type === 'answer') {
       answer = message.text
       waiting?.()
     }
   })
+  lines.on('close', cancel)
   return {
+    signal: controller.signal,
     emit(event) {
-      process.stdout.write(`${JSON.stringify({ type: 'event', event })}\n`)
+      write({ type: 'event', event: { ...event, target, blueprint } })
     },
-    call(name, input) {
+    call(name, input, wait?: { deadlineMs: number }) {
+      if (cancelled) return Promise.resolve({ ok: false, code: 'failed', text: 'Generation stopped.' })
       const id = String(++seq)
-      process.stdout.write(`${JSON.stringify({ type: 'tool', id, name, input })}\n`)
-      return new Promise((resolve) => pending.set(id, resolve))
+      const settings = generationWaitSettings()
+      const cap = name === 'browser' && input.action === 'stop' ? settings.cleanupMs : name === 'shell' || name === 'run_command' ? settings.shellMs : name === 'browser' ? settings.browserMs : settings.toolMs
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          settle({ ok: false, code: 'timeout', text: `${name}${input.path ? ` ${input.path}` : ''}: tool result deadline expired.` })
+          cancel()
+        }, Math.max(1, Math.min(wait?.deadlineMs ?? cap, cap)))
+        const settle = (result: ToolResult) => { clearTimeout(timer); pending.delete(id); resolve(result) }
+        pending.set(id, settle)
+        write({ type: 'tool', id, name, input })
+      })
     },
     complete(messages) {
       if (cancelled) return Promise.resolve({ message: 'Stopped.', failed: true })
@@ -675,17 +830,17 @@ function stdioSession(complete: CompleteTurn, blueprint: string, target: string,
         if (activeModel === controller) activeModel = null
       })
     },
-    completeAgent(messages, tools) {
+    completeAgent(messages, tools, wait) {
       if (cancelled) return Promise.resolve({ content: '', toolCalls: [], message: 'Stopped.', failed: true })
       const controller = new AbortController()
       activeModel = controller
-      return completeAgentTurn(messages, tools, fetch, { signal: controller.signal }).finally(() => {
+      return completeBoundedGenerationAgent(messages, tools, fetch, { deadlineMs: wait?.deadlineMs, signal: wait ? AbortSignal.any([controller.signal, wait.signal]) : controller.signal }).finally(() => {
         if (activeModel === controller) activeModel = null
       })
     },
-    async judge(screenshot, reference, regions) {
+    async judge(screenshot, reference, regions, wait?: { signal: AbortSignal }) {
       try {
-        return await judgeScreenshot({ screenshot: await readFile(path.resolve(target, screenshot)), reference: await readFile(reference), regions })
+        return await judgeScreenshot({ screenshot: await readFile(path.resolve(target, screenshot)), reference: await readFile(reference), regions, signal: wait?.signal ?? controller.signal })
       } catch {
         return { ok: false, message: 'The screenshot could not be judged.' }
       }

@@ -3,9 +3,31 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { describe, it } = require('node:test')
-const { globFiles, grepRepo, readFile, writeNewFile } = require('./tools')
+const { executeTool, globFiles, grepRepo, readFile, writeNewFile } = require('./tools')
 
 describe('agent search tools', () => {
+  it('hides internal state consistently while allowing source, assets, and planning docs', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-search-'))
+    try {
+      const hidden = ['generation-state.json', '.figma-plan.json', '.figma-blueprint.json', '.generation/log.txt', 'dist/index.js', 'build/index.js']
+      const visible = ['src/App.tsx', 'assets/logo.svg', 'docs/planning/task-breakdown.md']
+      for (const file of [...hidden, ...visible]) {
+        fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true })
+        fs.writeFileSync(path.join(folder, file), 'SearchNeedle')
+      }
+      fs.symlinkSync(path.join(folder, 'generation-state.json'), path.join(folder, 'alias.json'))
+      const glob = globFiles(folder, '**/*').text
+      const grep = grepRepo(folder, 'SearchNeedle', '.').text
+      const tree = await executeTool(null, folder, '/blue', { name: 'list_tree', input: { path: '.' } })
+      for (const file of [...hidden, 'alias.json']) {
+        assert.equal(readFile(folder, file).ok, false)
+        assert.equal(glob.includes(file), false)
+        assert.equal(grep.includes(file), false)
+      }
+      assert.equal(tree.text.includes('generation-state'), false)
+      for (const file of visible) { assert.equal(readFile(folder, file).ok, true); assert.equal(glob.includes(file), true); assert.equal(grep.includes(file), true) }
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
   it('finds a line and a nested tsx file, and skips node_modules', () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-search-'))
     fs.mkdirSync(path.join(folder, 'src', 'components'), { recursive: true })

@@ -11,6 +11,7 @@ import { compileTaskGraph } from './task-graph.ts'
 import { compileBlueprint } from './blueprint.ts'
 import { taskContext } from './context.ts'
 import type { ToolResult } from './protocol.ts'
+import { readCursorPlan, cursorPlanError } from './planning-tools.ts'
 
 const MEASURED = JSON.stringify([{ nodeId: '2:2', x: 10, y: 20, width: 80, height: 24, fontSize: '16px' }])
 const WIDE = JSON.stringify([{ nodeId: '2:2', x: 10, y: 20, width: 200, height: 24, fontSize: '16px' }])
@@ -90,6 +91,60 @@ function call(name: string, args: Record<string, string>, id = name): AgentToolC
 }
 
 describe('runAgentHarness', () => {
+  it('stops a pending model immediately without starting another request', async () => {
+    const ready = setup()
+    const controller = new AbortController()
+    let entered: () => void = () => {}
+    const pending = new Promise<void>((resolve) => { entered = resolve })
+    const box = harness(() => { entered(); return new Promise(() => {}) })
+    box.io.signal = controller.signal
+    box.io.cancelled = () => controller.signal.aborted
+    const running = runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    await pending
+    controller.abort()
+    const result = await running
+    assert.equal(result.code, 0)
+    assert.equal(result.message, 'Stopped.')
+    assert.equal(box.calls, 1)
+    assert.equal(box.events.at(-1)?.label, 'Stopped')
+  })
+  it('bounds a stalled model and browser cleanup, and persists consumed Retry time', async () => {
+    const ready = setup()
+    const box = harness(() => new Promise(() => {}))
+    const original = box.io.call
+    box.io.call = (name, args) => name === 'browser' && args.action === 'stop' ? new Promise(() => {}) : original(name, args)
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true, elapsedMs: 35 }, io: box.io, limits: { deadlineMs: 10, cleanupMs: 5 } })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /request deadline expired/)
+    assert.equal(result.state.elapsedMs! >= 45, true)
+    const restored = readAgentState(JSON.parse(agentStateText(result.state)))
+    assert.equal(restored.elapsedMs, result.state.elapsedMs)
+    const retry = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'must not run' }))
+    const expired = await runAgentHarness({ ...ready, state: restored, io: retry.io, limits: { runMs: 1 } })
+    assert.equal(retry.calls, 0)
+    assert.match(expired.message, /budget exhausted/)
+    assert.equal((retry.events.at(-1) as { budgetExhausted?: boolean }).budgetExhausted, true)
+  })
+
+  it('allows only one transient retry per phase and preserves that allowance on Retry', async () => {
+    const ready = setup()
+    const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'fetch failed: ECONNRESET' }))
+    const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(box.calls, 2)
+    assert.equal(result.state.phaseRetries, 1)
+    const retry = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'fetch failed: ECONNRESET' }))
+    await runAgentHarness({ ...ready, state: readAgentState(JSON.parse(agentStateText(result.state))), io: retry.io })
+    assert.equal(retry.calls, 1)
+  })
+
+  it('reports failed state saves instead of claiming successful completion', async () => {
+    const ready = setup()
+    const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'Unused' }))
+    await assert.rejects(runAgentHarness({ ...ready, state: emptyAgentState(), io: box.io, persist: async () => { throw new Error('disk full') } }), /Could not save generation-state.json: disk full/)
+    assert.equal(box.events.at(-1)?.label, 'State save failed')
+    assert.equal(box.calls, 0)
+  })
+
   it('rejects matching screenshots when runtime errors are present', async () => {
     const ready = setup()
     const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'stop' }), (name, input) => name === 'browser' && input.action === 'errors' ? { ok: true, text: '[{"kind":"pageerror","message":"broken interaction"}]' } : null)
@@ -402,7 +457,7 @@ describe('runAgentHarness', () => {
     const ready = setup()
     const box = harness(async () => turn([call('read_file', { path: 'src/App.tsx' })]))
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 17)
+    assert.equal(box.calls, 16)
     assert.equal(result.code, 1)
     assert.match(result.message, /no screen-code edit/)
     assert.equal(result.state.blocked?.taskId, 'agent')
@@ -643,7 +698,7 @@ describe('runAgentHarness', () => {
     assert.equal(sent.some((message) => message.name === 'design_context'), true)
   })
 
-  it('retries one timeout and records it in the feed', async () => {
+  it('does not silently retry a timed-out generation request', async () => {
     const ready = setup()
     const script: AgentTurn[] = [
       { content: '', toolCalls: [], failed: true, timedOut: true, message: 'Ollama took too long to respond.' },
@@ -652,9 +707,9 @@ describe('runAgentHarness', () => {
     ]
     const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 5)
-    assert.equal(result.message, 'stop the script')
-    assert.equal(box.events.filter((event) => event.line === TIMEOUT_TEXT).length, 1)
+    assert.equal(box.calls, 1)
+    assert.match(result.message, /took too long/)
+    assert.equal(box.events.filter((event) => event.line?.includes('took too long')).length, 1)
   })
 
   it('blocks on a second timeout and leaves the notice in the feed', async () => {
@@ -662,11 +717,11 @@ describe('runAgentHarness', () => {
     const timeout: AgentTurn = { content: '', toolCalls: [], failed: true, timedOut: true, message: 'Ollama took too long to respond.' }
     const box = harness(async () => timeout)
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 3)
+    assert.equal(box.calls, 1)
     assert.equal(result.code, 1)
-    assert.equal(result.message, TIMEOUT_TEXT)
-    assert.equal(result.state.blocked?.reason, TIMEOUT_TEXT)
-    assert.equal(box.events.filter((event) => event.line === TIMEOUT_TEXT).length, 2)
+    assert.match(result.message, /took too long/)
+    assert.match(result.state.blocked?.reason ?? '', /took too long/)
+    assert.equal(box.events.filter((event) => event.line?.includes('took too long')).length, 1)
   })
 
   it('persists the compacted transcript for the next retry', async () => {
@@ -861,7 +916,7 @@ describe('runAgentHarness', () => {
       return null
     })
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true, edits: 1, screenEdits: 1 }, io: box.io })
-    assert.equal(box.calls, 17)
+    assert.equal(box.calls, 16)
     assert.equal(shells, 1)
     assert.equal(result.code, 1)
     assert.match(result.message, /repeated/)
@@ -947,7 +1002,7 @@ describe('runAgentHarness', () => {
     assert.equal(result.state.leadMessages.map((message) => message.content).join('\n').includes('UNIQUE_FILE_BODY'), false)
   })
 
-  it('rejects run_phase for a screen that is not next', async () => {
+  it('selects the next screen without asking a lead model', async () => {
     const ready = setup()
     const box = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'stop the script' }), undefined, emptyAgentState(), { autoLead: false })
     box.io.completeAgent = async (messages, tools) => {
@@ -959,12 +1014,14 @@ describe('runAgentHarness', () => {
       return { content: '', toolCalls: [], failed: true, message: 'stop the script' }
     }
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.match(result.state.leadMessages.map((message) => message.content).join('\n'), /Run screen-login next/)
+    assert.match(result.state.leadMessages.map((message) => message.content).join('\n'), /Next screen: screen-login/)
+    assert.doesNotMatch(result.state.leadMessages.map((message) => message.content).join('\n'), /screen-other|skip/)
     assert.equal(result.message, 'stop the script')
   })
 
   it('runs one browser repair after a failed phase and does not start a third', async () => {
     const ready = setup()
+    ready.spec.screens = ready.spec.screens.slice(0, 1)
     const source = firstScreenFile(ready)
     let repairCalls = 0
     let codingCalls = 0
@@ -1108,7 +1165,79 @@ describe('agent tool helpers', () => {
 })
 
 describe('runAgentHarness plan file', () => {
-  it('gives the lead the first todo id from a two-todo plan', async () => {
+  it('rebuilds obsolete active-task context on Retry without losing completed work', async () => {
+    const ready = setup()
+    let sent = ''
+    let tools: string[] = []
+    const box = harness(async (messages, available) => {
+      sent = messages.map((message) => message.content).join('\n')
+      tools = available.map((tool) => tool.function.name)
+      return { content: '', toolCalls: [], failed: true, message: 'Script ended' }
+    })
+    const saved = {
+      ...emptyAgentState(), emptyBuild: true, activeScreen: 'session-check', iteration: 5,
+      edits: 7, screenEdits: 6, createdFiles: ['src/auth/login.tsx', 'src/auth/session.ts'],
+      scaffoldSteps: ready.graph.tasks.filter((task) => task.kind === 'scaffold').map((task) => task.id),
+      screenNotes: [{ screenId: 'login-ui', status: 'pass' as const, note: 'Measured and checked', attempts: 1 }],
+      messages: [{ role: 'system' as const, content: 'obsolete-context' }, { role: 'user' as const, content: '## Overview\nSELF_STATE_HISTORY' }],
+      phaseElapsedMs: 25, elapsedMs: 80, phaseRetries: 1
+    }
+    const result = await runAgentHarness({ ...ready, cursorPlan: twoTodoPlan(), state: readAgentState(JSON.parse(agentStateText(saved))), io: box.io })
+    assert.match(sent, /Approved task: Cover the login test/)
+    assert.match(sent, /Files: src\/auth\/session.ts/)
+    assert.equal(sent.includes('SELF_STATE_HISTORY'), false)
+    assert.equal(sent.includes('obsolete-context'), false)
+    assert.equal(tools.includes('measure_screen'), false)
+    assert.equal(result.state.edits, 7)
+    assert.deepEqual(result.state.createdFiles, saved.createdFiles)
+    assert.deepEqual(result.state.scaffoldSteps, saved.scaffoldSteps)
+    assert.equal(result.state.screenNotes[0].screenId, 'login-ui')
+    assert.equal(result.state.screenNotes[0].status, 'pass')
+    assert.equal(result.state.phaseRetries, 1)
+    assert.equal(result.state.phaseElapsedMs! >= 25, true)
+    assert.equal(box.calls, 1)
+  })
+  it('maps nested Portfolio tasks instead of Overview and preserves multiline YAML', () => {
+    const plan = `---
+name: Portfolio
+overview: Ship portfolio.
+todos:
+  - id: setup-api-client
+    content: >-
+      Set up the API client
+      and implement all endpoints.
+    status: pending
+  - id: implement-portfolio-screen
+    content: Build portfolio.
+    status: pending
+---
+# Portfolio
+## Overview
+General introduction.
+## Decisions
+Use React.
+## Proposed Changes
+### 1. API Client Setup
+Edit src/lib/api/client.ts. Use the recorded base URL.
+Check: npm run build
+### 2. Portfolio Screen
+Edit src/App.tsx for screen:portfolio.
+## Tests
+- Verify the UI.
+`
+    const todos = readCursorPlan(plan)
+    assert.ok(todos)
+    assert.match(todos[0]!.section, /API Client Setup/)
+    assert.doesNotMatch(todos[0]!.section, /General introduction|Portfolio Screen/)
+    assert.equal(todos[0]!.content, 'Set up the API client and implement all endpoints.')
+    assert.equal(todos[0]!.check, 'npm run build')
+    assert.equal(todos[1]!.screenId, 'portfolio')
+    const canonical = plan.replace('### 1. API Client Setup', '### implement-portfolio-screen').replace('### 2. Portfolio Screen', '### setup-api-client')
+    assert.match(readCursorPlan(canonical)![0]!.section, /src\/App.tsx/)
+    assert.match(cursorPlanError(plan.replace('### 2. Portfolio Screen', '### 1. API Client Setup')) ?? '', /unique/)
+  })
+
+  it('starts the first todo directly with its approved instructions', async () => {
     const ready = setup()
     let instruction = ''
     const box = harness(async (messages) => {
@@ -1116,18 +1245,21 @@ describe('runAgentHarness plan file', () => {
       return { content: '', toolCalls: [], failed: true, message: 'stop' }
     }, undefined, emptyAgentState(), { autoLead: false })
     await runAgentHarness({ ...ready, cursorPlan: twoTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.match(instruction, /Next todo: login-ui/)
-    assert.doesNotMatch(instruction, /Next todo: session-check/)
-    assert.doesNotMatch(instruction, /Next screen:/)
+    assert.match(instruction, /Implement todo login-ui/)
+    assert.match(instruction, /Approved task:/)
+    assert.doesNotMatch(instruction, /Implement todo session-check|Next screen:/)
   })
 
   it('rejects a screen todo until measure_screen passes, then starts the next todo', async () => {
     const ready = setup()
     let brief = ''
     let workerTools: string[] = []
+    let sawEarlyRejection = false
     const box = harness(async (messages, tools) => {
       const names = tools.map((tool) => tool.function.name)
       const text = messages.map((message) => message.content).join('\n')
+      sawEarlyRejection ||= /Call measure_screen for screen-login before report_phase/.test(text)
+      if (text.includes('Implement todo session-check.')) return { content: '', toolCalls: [], failed: true, message: 'second todo' }
       if (names.includes('run_phase')) {
         const next = [...text.matchAll(/Next todo: (\S+)/g)].at(-1)?.[1] ?? ''
         if (next !== 'login-ui') return { content: '', toolCalls: [], failed: true, message: 'second todo' }
@@ -1151,7 +1283,7 @@ describe('runAgentHarness plan file', () => {
     assert.equal(workerTools.includes('measure_screen'), true)
     assert.equal(workerTools.includes('get_nodes'), true)
     assert.equal(workerTools.includes('get_tokens'), true)
-    assert.match(result.state.messages.map((message) => message.content).join('\n'), /Call measure_screen for screen-login before report_phase/)
+    assert.equal(sawEarlyRejection, true)
     const next = result.state.leadMessages.map((message) => message.content).filter((content) => content.startsWith('Next todo:'))
     assert.deepEqual(next, ['Next todo: login-ui', 'Next todo: session-check'])
   })
