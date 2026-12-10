@@ -74,19 +74,22 @@ function planFromBrief(brief: string): string {
   const used = [...steps, ...documentSteps]
   const planned = used.length > 0 ? used : [{ id: 'feature', title: 'Feature', read: '', line: 'Implement the recorded behavior.' }]
   const operationLine = operations.map((operation) => `${operation.method} ${operation.path} fields ${operation.fields.join(' ')} (${`operation:${operation.id}`})`).join('\n')
-  const todos = planned.map((step) => `  - id: ${step.id}\n    content: Implement ${step.title}.\n    status: pending`).join('\n')
+  const todos = planned.map((step) => `  - id: ${step.id}\n    behavior: ${step.id}\n    content: Implement ${step.title}.\n    status: pending`).join('\n')
   const sections = planned.map((step) => [
-    `## ${step.id} ${step.title}`,
+    `## Behavior ${step.id}`,
     '',
-    step.read ? `Read: ${step.read}` : 'Read: the attached source.',
-    `Context: docs/PROJECT_SPEC.md ${step.read}`,
+    'Decision: d-plan',
+    `Goal: ${step.line || 'Implement the recorded behavior.'}`,
+    '',
+    `### ${step.id} ${step.title}`,
+    '',
+    `Use: ${step.read || 'the attached source.'} ${step.line}`.trim(),
     'Files: src/App.tsx',
-    `Acceptance: ${step.line}`,
+    `Goal: ${step.line || 'Implement the recorded behavior.'}`,
     step.line,
-    operationLine,
-    step.read.startsWith('screen:') ? `Check: measure ${step.read}.` : 'Check: npm run build.'
+    operationLine
   ].filter(Boolean).join('\n')).join('\n\n')
-  const validation = ['- build', ...planned.filter((step) => step.read.startsWith('screen:')).map((step) => `- measure ${step.read}`)]
+  const validation = ['- build: The project builds.', ...planned.filter((step) => step.read.startsWith('screen:')).map((step) => `- measure ${step.read}: The recorded screen matches.`)]
   const checks = planned.map((step) => step.read.startsWith('screen:') ? `- measure ${step.read}` : '- npm run build')
   return [
     '---',
@@ -101,7 +104,7 @@ function planFromBrief(brief: string): string {
     '',
     '## Decisions',
     '',
-    '- Framework stays the selected one.',
+    '- d-plan: Framework stays the selected one.',
     '',
     sections,
     '',

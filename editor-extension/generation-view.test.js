@@ -62,4 +62,18 @@ describe('generation view', () => {
     assert.match(matched, /data-action="open-app"/)
     assert.match(matched, /Matched/)
   })
+
+  it('groups file todos under a behavior and keeps the goal out of the file count', () => {
+    let state = applyGenerationEvent(emptyView(), { kind: 'tasks', artifactId: 'approved', tasks: [
+      { id: 'login-form', title: 'Render the form', behaviorId: 'login-submit', role: 'file' },
+      { id: 'goal:login-submit', title: 'Show the API error', behaviorId: 'login-submit', role: 'goal' }
+    ] })
+    state = applyGenerationEvent(state, { kind: 'task', id: 'login-form', stage: 'completed' })
+    state = applyGenerationEvent(state, { kind: 'task', id: 'goal:login-submit', stage: 'validating' })
+    const html = renderGeneration(state)
+    assert.match(html, /1 \/ 1 completed/)
+    assert.match(html, /data-behavior="login-submit"/)
+    assert.match(html, /Show the API error/)
+    assert.match(html, /Validating/)
+  })
 })

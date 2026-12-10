@@ -130,7 +130,11 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   }, ['summary']),
   tool('report_phase', 'End this screen phase. The harness measures the screen and keeps the verdict.', {
     summary: stringParam('What this phase changed.')
-  }, ['summary'])
+  }, ['summary']),
+  tool('report_goal', 'Judge the behavior goal after reading the created files and the Decisions section. Do not edit files.', {
+    outcome: stringParam('pass or fail.'),
+    summary: stringParam('Why the behavior goal passed or failed.')
+  }, ['outcome', 'summary'])
 ]
 
 export const BROWSER_TOOLS: ToolDefinition[] = [

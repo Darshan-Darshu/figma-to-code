@@ -48,7 +48,7 @@ class GenerationPanel {
         this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: 'Saved generation belongs to another approved artifact. Restart generation to use this plan; existing files are preserved.' })
         return
       }
-      this.state = applyGenerationEvent(this.state, { kind: 'tasks', artifactId: marker.artifactId, tasks: Object.entries(saved.agentTodos).map(([id, todo]) => ({ id, title: typeof todo?.title === 'string' ? todo.title : id })) })
+      this.state = applyGenerationEvent(this.state, { kind: 'tasks', artifactId: marker.artifactId, tasks: Object.entries(saved.agentTodos).map(([id, todo]) => ({ id, title: typeof todo?.title === 'string' ? todo.title : id, ...(typeof todo?.behaviorId === 'string' ? { behaviorId: todo.behaviorId } : {}), ...(todo?.role === 'goal' || todo?.role === 'file' ? { role: todo.role } : {}) })) })
       for (const [id, todo] of Object.entries(saved.agentTodos)) {
         if (!todo || typeof todo !== 'object') continue
         this.state = applyGenerationEvent(this.state, { kind: 'task', id, stage: todo.stage, line: saved.blocked?.taskId === id ? saved.blocked.reason : '' })

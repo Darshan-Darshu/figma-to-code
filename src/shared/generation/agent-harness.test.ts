@@ -2053,3 +2053,179 @@ function bloatedHistory(body: string): AgentMessage[] {
   }
   return messages
 }
+
+function behaviorPlan(readCheck = false): string {
+  return `---
+name: Login
+overview: Ship login.
+todos:
+  - id: login-form
+    behavior: login-submit
+    content: Render the login form
+    status: pending
+  - id: login-api
+    behavior: login-submit
+    content: Call the login API
+    status: pending
+---
+## Decisions
+- d-auth: Show the API error under the form.
+## Behavior login-submit
+Decision: d-auth
+Goal: The form posts email and password and shows the API error under the form.
+### login-form
+Use: TextField and Button
+Files: src/auth/LoginForm.tsx
+Goal: Renders Email, Password, and Sign in.
+### login-api
+Depends on: login-form
+Use: POST /api/auth/login with email and password
+Files: src/auth/login-api.ts, src/auth/login-api.test.ts
+Goal: Returns the API error text for the form.
+## Validation
+- build: The auth files compile.
+${readCheck ? '- read: The API error is visible under the form. Decision: d-auth. Files: src/auth/LoginForm.tsx\n' : ''}## Tests
+- The form shows the API error.
+`
+}
+
+describe('behavior generation', () => {
+  it('writes both file todos, rejects an early report, and passes the goal only after the created files and decision are read', async () => {
+    const ready = setup()
+    const rejected: string[] = []
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      if (text.includes('Write every file for this todo')) rejected.push(text)
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (text.includes('Behavior goal for')) {
+        if (!wrote('goal-early')) return turn([call('report_goal', { outcome: 'pass', summary: 'too early' }, 'goal-early')])
+        if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+        if (!wrote('read-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'read-form')])
+        if (!wrote('read-api')) return turn([call('read_file', { path: 'src/auth/login-api.ts' }, 'read-api')])
+        if (!wrote('read-test')) return turn([call('read_file', { path: 'src/auth/login-api.test.ts' }, 'read-test')])
+        return turn([call('report_goal', { outcome: 'pass', summary: 'The API error is shown.' }, 'goal-pass')])
+      }
+      if (text.includes('Implement todo login-form')) {
+        if (!wrote('report-form-early')) return turn([call('report_phase', { summary: 'early' }, 'report-form-early')])
+        if (!wrote('write-form')) return turn([call('write_file', { path: 'src/auth/LoginForm.tsx', contents: 'export {}\n' }, 'write-form')])
+        return turn([call('report_phase', { summary: 'form' }, 'report-form')])
+      }
+      if (!wrote('write-api')) return turn([call('write_file', { path: 'src/auth/login-api.ts', contents: 'export {}\n' }, 'write-api')])
+      if (!wrote('report-api-early')) return turn([call('report_phase', { summary: 'early api' }, 'report-api-early')])
+      if (!wrote('write-test')) return turn([call('write_file', { path: 'src/auth/login-api.test.ts', contents: 'test("api", () => {})\n' }, 'write-test')])
+      return turn([call('report_phase', { summary: 'api' }, 'report-api')])
+    }, (name, input) => {
+      if (name === 'write_file' || name === 'edit_file') return { ok: true, text: `Wrote ${input.path}.` }
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.match(rejected.join('\n'), /Write every file for this todo before report_phase: src\/auth\/login-api\.test\.ts/)
+    assert.equal(result.state.behaviors['login-submit']?.stage, 'completed')
+    assert.equal(result.state.screenNotes.find((note) => note.screenId === 'goal:login-submit')?.status, 'pass')
+  })
+
+  it('repairs a failed behavior goal once', async () => {
+    const ready = setup()
+    let goals = 0
+    let formWrites = 0
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (text.includes('Behavior goal for')) {
+        if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+        if (!wrote('read-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'read-form')])
+        if (!wrote('read-api')) return turn([call('read_file', { path: 'src/auth/login-api.ts' }, 'read-api')])
+        if (!wrote('read-test')) return turn([call('read_file', { path: 'src/auth/login-api.test.ts' }, 'read-test')])
+        goals += 1
+        return turn([call('report_goal', { outcome: goals === 1 ? 'fail' : 'pass', summary: goals === 1 ? 'The error is missing.' : 'The error is shown.' }, `goal-${goals}`)])
+      }
+      if (text.includes('Implement todo login-form')) {
+        formWrites += 1
+        if (!wrote('write-form')) return turn([call('write_file', { path: 'src/auth/LoginForm.tsx', contents: `export const version = ${formWrites}\n` }, 'write-form')])
+        return turn([call('report_phase', { summary: 'form' }, 'report-form')])
+      }
+      if (!wrote('write-api')) return turn([call('write_file', { path: 'src/auth/login-api.ts', contents: 'export {}\n' }, 'write-api')])
+      if (!wrote('write-test')) return turn([call('write_file', { path: 'src/auth/login-api.test.ts', contents: 'test("api", () => {})\n' }, 'write-test')])
+      return turn([call('report_phase', { summary: 'api' }, 'report-api')])
+    }, (name, input) => name === 'write_file' ? { ok: true, text: `Wrote ${input.path}.` } : null, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(goals, 2)
+    assert.equal(formWrites >= 2, true)
+  })
+
+  it('resumes a goal checkpoint without replaying a completed file todo', async () => {
+    const ready = setup()
+    const seen: string[] = []
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      seen.push(text)
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+      if (!wrote('read-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'read-form')])
+      if (!wrote('read-api')) return turn([call('read_file', { path: 'src/auth/login-api.ts' }, 'read-api')])
+      if (!wrote('read-test')) return turn([call('read_file', { path: 'src/auth/login-api.test.ts' }, 'read-test')])
+      return turn([call('report_goal', { outcome: 'pass', summary: 'The API error is shown.' }, 'goal-pass')])
+    }, () => null, emptyAgentState(), { autoLead: false })
+    const saved = {
+      ...emptyAgentState(),
+      emptyBuild: true,
+      phaseKind: 'goal' as const,
+      activeScreen: 'goal:login-submit',
+      behaviors: { 'login-submit': { stage: 'goal' as const, written: ['src/auth/LoginForm.tsx', 'src/auth/login-api.ts', 'src/auth/login-api.test.ts'], summary: '' } },
+      screenNotes: [
+        { screenId: 'login-form', status: 'pass' as const, note: 'written', attempts: 1 },
+        { screenId: 'login-api', status: 'pass' as const, note: 'written', attempts: 1 }
+      ],
+      messages: [{ role: 'user' as const, name: 'design_context' as const, content: 'Behavior goal for login-submit.\nGoal: Show the API error under the form.' }]
+    }
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: readAgentState(JSON.parse(agentStateText(saved))), io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(seen.some((text) => text.includes('Implement todo login-form')), false)
+    assert.equal(result.state.screenNotes.find((note) => note.screenId === 'login-form')?.attempts, 1)
+  })
+
+  it('sends a failed read check outcome to the validation fix worker', async () => {
+    const ready = setup()
+    let readPasses = 0
+    let fixText = ''
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (text.includes('The plan validation failed')) {
+        fixText = text
+        if (!wrote('fix-form')) return turn([call('edit_file', { path: 'src/auth/LoginForm.tsx', old_string: 'export {}', new_string: 'export const error = true\n' }, 'fix-form')])
+        return turn([call('report_phase', { summary: 'fixed' }, 'report-fixed')])
+      }
+      if (text.includes('Read these validation checks')) {
+        if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+        if (!wrote('read-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'read-form')])
+        readPasses += 1
+        return turn([call('report_phase', { summary: readPasses === 1 ? 'fail: missing error' : 'pass' }, `read-${readPasses}`)])
+      }
+      if (text.includes('Behavior goal for')) {
+        if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+        if (!wrote('read-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'read-form')])
+        if (!wrote('read-api')) return turn([call('read_file', { path: 'src/auth/login-api.ts' }, 'read-api')])
+        if (!wrote('read-test')) return turn([call('read_file', { path: 'src/auth/login-api.test.ts' }, 'read-test')])
+        return turn([call('report_goal', { outcome: 'pass', summary: 'shown' }, 'goal-pass')])
+      }
+      if (text.includes('Implement todo login-form')) {
+        if (!wrote('write-form')) return turn([call('write_file', { path: 'src/auth/LoginForm.tsx', contents: 'export {}\n' }, 'write-form')])
+        return turn([call('report_phase', { summary: 'form' }, 'report-form')])
+      }
+      if (!wrote('write-api')) return turn([call('write_file', { path: 'src/auth/login-api.ts', contents: 'export {}\n' }, 'write-api')])
+      if (!wrote('write-test')) return turn([call('write_file', { path: 'src/auth/login-api.test.ts', contents: 'test("api", () => {})\n' }, 'write-test')])
+      return turn([call('report_phase', { summary: 'api' }, 'report-api')])
+    }, (name, input) => {
+      if (name === 'write_file' || name === 'edit_file') return { ok: true, text: `Wrote ${input.path}.` }
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(true), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.match(fixText, /The API error is visible under the form/)
+    assert.equal(readPasses >= 2, true)
+  })
+})
+

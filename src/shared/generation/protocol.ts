@@ -7,7 +7,7 @@ export interface GenerationEvent {
   kind: 'status' | 'tasks' | 'task' | 'trace' | 'question' | 'feed'
   mode?: RunMode
   label?: string
-  tasks?: { id: string; title: string }[]
+  tasks?: { id: string; title: string; behaviorId?: string; role?: 'file' | 'goal' }[]
   id?: string
   state?: TaskVisualState
   taskId?: string

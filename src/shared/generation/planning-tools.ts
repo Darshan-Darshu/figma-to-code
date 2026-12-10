@@ -216,13 +216,14 @@ export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framewo
   const blocks = planSections(parsed.body)
   if (!blocks.some((block) => block.title === 'Decisions')) return 'The plan needs a Decisions section.'
   if (!blocks.some((block) => block.title === 'Tests')) return 'The plan needs a Tests section.'
-  const mapped = taskSections(parsed.body, parsed.todos)
-  if ('error' in mapped) return mapped.error
+  if (!isBehaviorPlan(parsed.body)) return 'The plan must group file todos under Behavior sections.'
+  const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+  if ('error' in analyzed) return analyzed.error
   const validation = readPlanValidation(markdown)
   if ('error' in validation) return validation.error
-  const steps = mapped.steps
-  const dependencyError = taskDependencyError(readCursorPlan(markdown) ?? [])
-  if (dependencyError) return dependencyError
+  const decisionError = validationDecisionError(parsed.body, validation.checks)
+  if (decisionError) return decisionError
+  const steps = analyzed.steps
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''
   if (!/^[-*] /m.test(tests)) return 'The Tests section needs a check.'
   const cited = citations(markdown)
@@ -263,7 +264,7 @@ function namesOtherFramework(markdown: string, framework: string): boolean {
   return false
 }
 
-function parseFrontmatter(markdown: string): { name: string; overview: string; todos: { id: string; content: string; status: string }[]; body: string } | { error: string } {
+function parseFrontmatter(markdown: string): { name: string; overview: string; todos: { id: string; content: string; status: string; behavior: string }[]; body: string } | { error: string } {
   const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
   if (!match) return { error: 'The plan needs frontmatter.' }
   const body = match[2] ?? ''
@@ -274,11 +275,16 @@ function parseFrontmatter(markdown: string): { name: string; overview: string; t
   const name = typeof data.name === 'string' ? data.name.trim() : ''
   const overview = typeof data.overview === 'string' ? data.overview.trim() : ''
   if (!name || !overview) return { error: 'The plan needs a name and an overview.' }
-  const todos: { id: string; content: string; status: string }[] = []
+  const todos: { id: string; content: string; status: string; behavior: string }[] = []
   for (const item of Array.isArray(data.todos) ? data.todos : []) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return { error: 'Each todo must be an object.' }
     const todo = item as Record<string, unknown>
-    todos.push({ id: typeof todo.id === 'string' ? todo.id.trim() : '', content: typeof todo.content === 'string' ? todo.content.trim() : '', status: typeof todo.status === 'string' ? todo.status : '' })
+    todos.push({
+      id: typeof todo.id === 'string' ? todo.id.trim() : '',
+      content: typeof todo.content === 'string' ? todo.content.trim() : '',
+      status: typeof todo.status === 'string' ? todo.status : '',
+      behavior: typeof todo.behavior === 'string' ? todo.behavior.trim() : ''
+    })
   }
   if (todos.length === 0) return { error: 'The plan needs at least one todo.' }
   if (todos.some((todo) => !todo.id || !todo.content || todo.status !== 'pending')) return { error: 'Each todo needs content and status pending.' }
@@ -300,7 +306,158 @@ function planSections(body: string): { title: string; text: string; depth: numbe
   })
 }
 
-function taskSections(body: string, todos: { id: string }[]): { steps: ReturnType<typeof planSections> } | { error: string } {
+const TEST_FILE = /\.(?:test|spec)\.tsx?$/
+const SOURCE_FILE = /^(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+$/
+
+function isBehaviorPlan(body: string): boolean {
+  return planSections(body).some((block) => block.depth === 2 && /^behavior\s+\S+/i.test(block.title))
+}
+
+function headingId(title: string, id: string): boolean {
+  return new RegExp(`(^|[^a-zA-Z0-9_-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^a-zA-Z0-9_-])`).test(title)
+}
+
+function behaviorTitleId(title: string): string {
+  return title.replace(/^behavior\s+/i, '').trim()
+}
+
+function preamble(text: string): string {
+  const index = text.search(/^###\s+/m)
+  return (index === -1 ? text : text.slice(0, index)).trim()
+}
+
+function labeled(section: string, label: string): string {
+  return section.match(new RegExp(`^${label}:\\s*(.+)$`, 'mi'))?.[1]?.trim() ?? ''
+}
+
+function splitIds(value: string): string[] {
+  return value.split(/[,\s]+/).map((item) => item.trim()).filter((item) => item && item !== 'none')
+}
+
+function listedFiles(section: string): string[] {
+  return [...new Set(splitIds(labeled(section, 'Files')).filter((item) => SOURCE_FILE.test(item)))]
+}
+
+function decisionEntries(body: string): { id: string; statement: string }[] | { error: string } {
+  const block = planSections(body).find((section) => section.depth === 2 && /^decisions$/i.test(section.title))
+  if (!block) return { error: 'The plan needs a Decisions section.' }
+  const decisions: { id: string; statement: string }[] = []
+  for (const raw of block.text.split('\n')) {
+    const trimmed = raw.trim()
+    if (!/^[-*]\s+/.test(trimmed)) continue
+    const line = trimmed.replace(/^[-*]\s+/, '')
+    const match = line.match(/^([A-Za-z0-9_-]+):\s+(.+)$/)
+    if (!match?.[1] || !match[2]) continue
+    decisions.push({ id: match[1], statement: match[2].trim() })
+  }
+  return decisions
+}
+
+export interface PlanBehavior {
+  id: string
+  decisionId: string
+  goal: string
+  dependsOn: string[]
+  fileIds: string[]
+  section: string
+}
+
+function analyzeBehaviorPlan(body: string, todos: { id: string; content: string; behavior: string }[]): { todos: CursorTodo[]; behaviors: PlanBehavior[]; steps: ReturnType<typeof planSections> } | { error: string } {
+  const blocks = planSections(body)
+  const groups = blocks.filter((block) => block.depth === 2 && /^behavior\s+\S+/i.test(block.title))
+  const decisions = decisionEntries(body)
+  if ('error' in decisions) return decisions
+  if (decisions.length === 0) return { error: 'Each behavior needs a decision id from the Decisions section.' }
+  if (new Set(decisions.map((item) => item.id)).size !== decisions.length) return { error: 'Decision ids must be unique.' }
+  const decisionIds = new Set(decisions.map((item) => item.id))
+  if (todos.some((todo) => !todo.behavior)) return { error: 'Each todo needs a behavior id.' }
+  const fileBlocks = blocks.filter((block) => block.depth === 3 && groups.some((group) => block.start > group.start && block.start < group.end))
+  if (fileBlocks.length !== todos.length) return { error: 'Each todo needs exactly one task section under its Behavior.' }
+  const behaviors: PlanBehavior[] = groups.map((group) => ({
+    id: behaviorTitleId(group.title),
+    decisionId: '',
+    goal: '',
+    dependsOn: [] as string[],
+    fileIds: [] as string[],
+    section: preamble(group.text)
+  }))
+  if (behaviors.some((behavior) => !behavior.id) || new Set(behaviors.map((behavior) => behavior.id)).size !== behaviors.length) return { error: 'Behavior headings must have unique ids.' }
+  for (const behavior of behaviors) {
+    const intro = behavior.section
+    behavior.decisionId = labeled(intro, 'Decision')
+    behavior.goal = labeled(intro, 'Goal')
+    behavior.dependsOn = splitIds(labeled(intro, 'Depends on') || labeled(intro, 'Depends'))
+    if (!behavior.decisionId || !decisionIds.has(behavior.decisionId)) return { error: `Behavior ${behavior.id} needs a Decision from the Decisions section.` }
+    if (!behavior.goal) return { error: `Behavior ${behavior.id} needs a Goal.` }
+  }
+  const steps: ReturnType<typeof planSections> = []
+  const built: CursorTodo[] = []
+  const behaviorSequence: string[] = []
+  for (const todo of todos) {
+    const matches = fileBlocks.filter((block) => headingId(block.title, todo.id))
+    if (matches.length !== 1) return { error: `Todo ${todo.id} needs one uniquely identified task section.` }
+    const block = matches[0]!
+    const group = [...groups].reverse().find((item) => block.start > item.start && block.start < item.end)
+    const behaviorId = group ? behaviorTitleId(group.title) : ''
+    if (!group || behaviorId !== todo.behavior) return { error: `Todo ${todo.id} belongs to behavior ${todo.behavior || behaviorId}.` }
+    if (behaviorSequence.at(-1) !== behaviorId) {
+      if (behaviorSequence.includes(behaviorId)) return { error: 'Behavior todos must stay together in YAML order.' }
+      behaviorSequence.push(behaviorId)
+    }
+    const section = `### ${block.title}\n${block.text}`.trim()
+    if (/^Check:/m.test(section) || /^Kind:\s*verification/mi.test(section)) return { error: `Todo ${todo.id} only writes files. Move checks to Validation.` }
+    const use = labeled(section, 'Use')
+    const goal = labeled(section, 'Goal')
+    const files = listedFiles(section)
+    if (!use || !goal) return { error: `Todo ${todo.id} needs Use and Goal.` }
+    if (files.length < 1 || files.length > 2 || TEST_FILE.test(files[0] ?? '') || (files.length === 2 && !TEST_FILE.test(files[1] ?? ''))) return { error: `Todo ${todo.id} needs one source file and an optional test file.` }
+    const behavior = behaviors.find((item) => item.id === behaviorId)!
+    behavior.fileIds.push(todo.id)
+    const decision = decisions.find((item) => item.id === behavior.decisionId)
+    steps.push(block)
+    built.push({
+      id: todo.id,
+      content: todo.content,
+      kind: 'code',
+      section,
+      screenId: citedValues(section, 'screen')[0] ?? null,
+      screenIds: citedValues(section, 'screen'),
+      operationIds: citedValues(section, 'operation'),
+      check: '',
+      checks: [],
+      documents: [...new Set([...section.matchAll(/(?:[\w.-]+\/)*[\w.-]+\.md\b/gi)].map((match) => match[0]))],
+      dependsOn: splitIds(labeled(section, 'Depends on') || labeled(section, 'Depends')),
+      files,
+      behaviorId,
+      behaviorGoal: behavior.goal,
+      decisionId: behavior.decisionId,
+      decision: decision?.statement ?? '',
+      use,
+      goal
+    })
+  }
+  const ordered = behaviorSequence.map((id) => behaviors.find((behavior) => behavior.id === id)!)
+  const earlierBehaviors = new Set<string>()
+  for (const behavior of ordered) {
+    if (behavior.fileIds.length < 1 || behavior.fileIds.length > 4) return { error: `Behavior ${behavior.id} needs 1 to 4 file todos.` }
+    for (const dependency of behavior.dependsOn) {
+      if (!earlierBehaviors.has(dependency)) return { error: `Behavior ${behavior.id} depends on ${dependency}, which is not an earlier behavior.` }
+    }
+    earlierBehaviors.add(behavior.id)
+    const earlierFiles = new Set<string>()
+    for (const fileId of behavior.fileIds) {
+      const todo = built.find((item) => item.id === fileId)!
+      for (const dependency of todo.dependsOn) {
+        if (!earlierFiles.has(dependency)) return { error: `Todo ${todo.id} depends on ${dependency}, which is not an earlier TODO. Keep dependencies in execution order.` }
+      }
+      earlierFiles.add(fileId)
+    }
+  }
+  if (behaviors.some((behavior) => behavior.fileIds.length === 0)) return { error: 'Each behavior needs a file todo.' }
+  return { todos: built, behaviors: ordered, steps }
+}
+
+function taskSections(body: string, todos: { id: string; behavior?: string }[]): { steps: ReturnType<typeof planSections> } | { error: string } {
   const blocks = planSections(body)
   const container = blocks.find((block) => /^proposed changes$/i.test(block.title))
   const reserved = /^(overview|decisions|tests|proposed changes|validation)$/i
@@ -323,9 +480,48 @@ function taskSections(body: string, todos: { id: string }[]): { steps: ReturnTyp
 }
 
 export type PlanCheck =
-  | { kind: 'build' }
-  | { kind: 'test' }
-  | { kind: 'measure'; screenId: string }
+  | { kind: 'build'; outcome?: string; decisionId?: string; files?: string[] }
+  | { kind: 'test'; outcome?: string; decisionId?: string; files?: string[] }
+  | { kind: 'measure'; screenId: string; outcome?: string; decisionId?: string; files?: string[] }
+  | { kind: 'read'; outcome: string; decisionId: string; files: string[] }
+
+function parseValidationLine(line: string): PlanCheck | { error: string } {
+  let body = line.trim()
+  let files: string[] | undefined
+  let decisionId: string | undefined
+  const filesMatch = body.match(/^(.*?)(?:\.\s+|\s+)Files:\s*(.+)$/i)
+  if (filesMatch) {
+    body = (filesMatch[1] ?? '').trim().replace(/\.$/, '').trim()
+    files = [...new Set((filesMatch[2] ?? '').split(',').map((item) => item.trim()).filter((item) => SOURCE_FILE.test(item)))]
+  }
+  const decisionMatch = body.match(/^(.*?)(?:\.\s+|\s+)Decision:\s*([A-Za-z0-9_-]+)\s*\.?$/i)
+  if (decisionMatch) {
+    body = (decisionMatch[1] ?? '').trim().replace(/\.$/, '').trim()
+    decisionId = decisionMatch[2]
+  }
+  const extra = { ...(decisionId ? { decisionId } : {}), ...(files && files.length > 0 ? { files } : {}) }
+  if (body === 'build' || body === 'test') return { kind: body, ...extra }
+  const named = body.match(/^(build|test):\s*(.+)$/)
+  if (named?.[1] && named[2]) return { kind: named[1] as 'build' | 'test', outcome: named[2].trim(), ...extra }
+  const measuredOutcome = body.match(/^measure\s+screen:([A-Za-z0-9_.#/-]+):\s*(.+)$/)
+  if (measuredOutcome?.[1] && measuredOutcome[2]) return { kind: 'measure', screenId: measuredOutcome[1], outcome: measuredOutcome[2].trim(), ...extra }
+  const measured = body.match(/^measure\s+screen:([A-Za-z0-9_.:/#-]+)$/)
+  if (measured?.[1]) return { kind: 'measure', screenId: measured[1], ...extra }
+  const read = body.match(/^read:\s*(.+)$/)
+  if (read?.[1]) {
+    if (!decisionId || !files || files.length === 0) return { error: `A read check needs a Decision and Files: ${line}` }
+    return { kind: 'read', outcome: read[1].trim(), decisionId, files }
+  }
+  return { error: `Unknown validation check: ${line}` }
+}
+
+function validationDecisionError(body: string, checks: PlanCheck[]): string | null {
+  const decisions = decisionEntries(body)
+  if ('error' in decisions) return decisions.error
+  const ids = new Set(decisions.map((item) => item.id))
+  for (const check of checks) if (check.decisionId && !ids.has(check.decisionId)) return `Unknown decision ${check.decisionId}.`
+  return null
+}
 
 export function readPlanValidation(markdown: string): { checks: PlanCheck[] } | { error: string } {
   const parsed = parseFrontmatter(markdown)
@@ -336,16 +532,9 @@ export function readPlanValidation(markdown: string): { checks: PlanCheck[] } | 
   for (const raw of block.text.split('\n')) {
     const line = raw.trim().replace(/^[-*]\s+/, '')
     if (!line) continue
-    if (line === 'build' || line === 'test') {
-      checks.push({ kind: line })
-      continue
-    }
-    const measured = line.match(/^measure\s+screen:([A-Za-z0-9_.:/#-]+)$/)
-    if (measured?.[1]) {
-      checks.push({ kind: 'measure', screenId: measured[1] })
-      continue
-    }
-    return { error: `Unknown validation check: ${line}` }
+    const parsedLine = parseValidationLine(line)
+    if ('error' in parsedLine) return parsedLine
+    checks.push(parsedLine)
   }
   if (checks.length === 0) return { error: 'The Validation section needs a check.' }
   return { checks }
@@ -354,10 +543,18 @@ export function readPlanValidation(markdown: string): { checks: PlanCheck[] } | 
 export function cursorPlanError(markdown: string): string | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return parsed.error
-  const mapped = taskSections(parsed.body, parsed.todos)
-  if ('error' in mapped) return mapped.error
+  if (isBehaviorPlan(parsed.body)) {
+    const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+    if ('error' in analyzed) return analyzed.error
+  } else {
+    const mapped = taskSections(parsed.body, parsed.todos)
+    if ('error' in mapped) return mapped.error
+  }
   const validation = readPlanValidation(markdown)
-  return 'error' in validation ? validation.error : taskDependencyError(readCursorPlan(markdown) ?? [])
+  if ('error' in validation) return validation.error
+  const decisionError = validationDecisionError(parsed.body, validation.checks)
+  if (decisionError) return decisionError
+  return isBehaviorPlan(parsed.body) ? null : taskDependencyError(readCursorPlan(markdown) ?? [])
 }
 
 export interface CursorTodo {
@@ -373,11 +570,36 @@ export interface CursorTodo {
   documents: string[]
   dependsOn: string[]
   files: string[]
+  behaviorId: string
+  behaviorGoal: string
+  decisionId: string
+  decision: string
+  use: string
+  goal: string
+}
+
+export function readPlanDecisions(markdown: string): { id: string; statement: string }[] {
+  const parsed = parseFrontmatter(markdown)
+  if ('error' in parsed) return []
+  const decisions = decisionEntries(parsed.body)
+  return 'error' in decisions ? [] : decisions
+}
+
+export function readPlanBehaviors(markdown: string): PlanBehavior[] | null {
+  const parsed = parseFrontmatter(markdown)
+  if ('error' in parsed) return null
+  if (!isBehaviorPlan(parsed.body)) return []
+  const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+  return 'error' in analyzed ? null : analyzed.behaviors
 }
 
 export function readCursorPlan(markdown: string): CursorTodo[] | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return null
+  if (isBehaviorPlan(parsed.body)) {
+    const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+    return 'error' in analyzed ? null : analyzed.todos
+  }
   const mapped = taskSections(parsed.body, parsed.todos)
   if ('error' in mapped) return null
   const steps = mapped.steps
@@ -392,7 +614,7 @@ export function readCursorPlan(markdown: string): CursorTodo[] | null {
     const kind = /^Kind:\s*verification\s*$/mi.test(section) ? 'verification' as const : 'code' as const
     const documents = [...new Set([...section.matchAll(/(?:[\w.-]+\/)*[\w.-]+\.md\b/gi)].map((match) => match[0]))]
     const dependsOn = (section.match(/^Depends(?: on)?:\s*(.+)$/mi)?.[1] ?? '').split(/[,\s]+/).filter(Boolean).filter((id) => id !== 'none')
-    return { id: todo.id, content: todo.content, kind, section, screenId: screenIds[0] ?? null, screenIds, operationIds, check, checks, documents, dependsOn, files }
+    return { id: todo.id, content: todo.content, kind, section, screenId: screenIds[0] ?? null, screenIds, operationIds, check, checks, documents, dependsOn, files, behaviorId: '', behaviorGoal: '', decisionId: '', decision: '', use: '', goal: '' }
   })
 }
 
