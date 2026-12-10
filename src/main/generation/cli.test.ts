@@ -79,7 +79,7 @@ describe('runCli', () => {
       if (requests === 1) { entered(); return new Promise((resolve) => { release = resolve }) }
       return { content: '', toolCalls: [], failed: true, message: 'Vertex AI request failed: fetch failed' }
     }
-    const cursorPlan = '---\nname: Portfolio\noverview: Build portfolio.\ntodos:\n  - id: api-client\n    content: Set up the API client\n    status: pending\n---\n## Overview\nNarrative only.\n## Decisions\nUse React.\n## Proposed Changes\n### api-client API Client Setup\nFiles: src/api/client.ts\nCheck: npm test\n## Tests\nAPI client works.'
+    const cursorPlan = '---\nname: Portfolio\noverview: Build portfolio.\ntodos:\n  - id: api-client\n    content: Set up the API client\n    status: pending\n---\n## Overview\nNarrative only.\n## Decisions\nUse React.\n## Proposed Changes\n### api-client API Client Setup\nFiles: src/api/client.ts\nCheck: npm test\n## Validation\n- test\n## Tests\nAPI client works.'
     const running = runAgentHarness({ spec, graph: compileTaskGraph(spec), config: reactConfig(spec.revision, 'approved'), state: { ...emptyAgentState(), emptyBuild: true }, cursorPlan, io })
     await waiting
     assert.match(panel.state.label, /api-client: Waiting for model/)

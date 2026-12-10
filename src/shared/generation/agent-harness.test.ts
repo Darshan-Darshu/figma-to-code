@@ -460,7 +460,7 @@ describe('runAgentHarness', () => {
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
     assert.equal(box.calls, 16)
     assert.equal(result.code, 1)
-    assert.match(result.message, /no screen-code edit/)
+    assert.match(result.message, /same tool call was repeated/)
     assert.equal(result.state.blocked?.taskId, 'agent')
   })
 
@@ -468,22 +468,10 @@ describe('runAgentHarness', () => {
     const ready = setup()
     const persisted: AgentState[] = []
     let restrictedTools: string[] = []
-    let readAttempts = 0
-    let attemptedUnlistedRead = false
     const box = harness(async (messages, tools) => {
       restrictedTools = tools.map((item) => item.function.name)
-      if (!attemptedUnlistedRead) {
-        attemptedUnlistedRead = true
-        return turn([call('read_file', { path: 'context/figma.md' })])
-      }
-      assert.match(messages.find((message) => message.role === 'tool' && message.name === 'read_file')?.content ?? '', /Repository exploration is paused/)
+      assert.match(messages.map((message) => message.content).join('\n'), /enough context/)
       return { content: '', toolCalls: [], failed: true, message: 'stop after checking tools' }
-    }, (name, input) => {
-      if (name === 'read_file' && input.path === 'context/figma.md') {
-        readAttempts += 1
-        return { ok: true, text: '# Figma' }
-      }
-      return null
     })
     const state: AgentState = {
       ...emptyAgentState(),
@@ -497,10 +485,9 @@ describe('runAgentHarness', () => {
     }
     await runAgentHarness({ ...ready, state, io: box.io, persist: async (next) => { persisted.push(next) } })
     assert.equal(restrictedTools.includes('read_file'), true)
-    assert.equal(restrictedTools.includes('list_dir'), false)
-    assert.equal(restrictedTools.includes('grep_repo'), false)
+    assert.equal(restrictedTools.includes('list_dir'), true)
+    assert.equal(restrictedTools.includes('grep_repo'), true)
     assert.equal(restrictedTools.includes('edit_file'), true)
-    assert.equal(readAttempts, 0)
     assert.equal(persisted.at(-1)?.implementationRequired, true)
     assert.equal(readAgentState(JSON.parse(agentStateText(persisted.at(-1)!))).implementationRequired, true)
   })
@@ -546,8 +533,8 @@ describe('runAgentHarness', () => {
     assert.equal(saved.implementationRequired, true)
     await runAgentHarness({ ...ready, state: saved, io: box.io, persist: async (state) => { snapshots.push(state) } })
     assert.equal(sourceReads, 1)
-    assert.equal(contextReads, 0)
-    assert.equal(tokenEditTools.includes('list_dir'), false)
+    assert.equal(contextReads, 1)
+    assert.equal(tokenEditTools.includes('list_dir'), true)
     assert.equal(snapshots.at(-1)?.screenEdits, 1)
     assert.equal(snapshots.at(-1)?.implementationRequired, false)
     assert.equal(postScreenEditTools.includes('list_dir'), true)
@@ -699,7 +686,7 @@ describe('runAgentHarness', () => {
     assert.equal(sent.some((message) => message.name === 'design_context'), true)
   })
 
-  it('does not silently retry a timed-out generation request', async () => {
+  it('retries a timed-out generation request once', async () => {
     const ready = setup()
     const script: AgentTurn[] = [
       { content: '', toolCalls: [], failed: true, timedOut: true, message: 'Ollama took too long to respond.' },
@@ -708,8 +695,8 @@ describe('runAgentHarness', () => {
     ]
     const box = harness(async () => script.shift() ?? { content: '', toolCalls: [], failed: true, message: 'stop the script' })
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 1)
-    assert.match(result.message, /took too long/)
+    assert.equal(box.calls, 3)
+    assert.equal(result.message, 'stop the script')
     assert.equal(box.events.filter((event) => event.line?.includes('took too long')).length, 1)
   })
 
@@ -718,11 +705,11 @@ describe('runAgentHarness', () => {
     const timeout: AgentTurn = { content: '', toolCalls: [], failed: true, timedOut: true, message: 'Ollama took too long to respond.' }
     const box = harness(async () => timeout)
     const result = await runAgentHarness({ ...ready, state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(box.calls, 1)
+    assert.equal(box.calls, 2)
     assert.equal(result.code, 1)
     assert.match(result.message, /took too long/)
     assert.match(result.state.blocked?.reason ?? '', /took too long/)
-    assert.equal(box.events.filter((event) => event.line?.includes('took too long')).length, 1)
+    assert.equal(box.events.filter((event) => event.line?.includes('took too long')).length, 2)
   })
 
   it('persists the compacted transcript for the next retry', async () => {
@@ -1223,6 +1210,10 @@ Edit src/lib/api/client.ts. Use the recorded base URL.
 Check: npm run build
 ### 2. Portfolio Screen
 Edit src/App.tsx for screen:portfolio.
+## Validation
+
+- build
+
 ## Tests
 - Verify the UI.
 `
@@ -1232,6 +1223,8 @@ Edit src/App.tsx for screen:portfolio.
     assert.doesNotMatch(todos[0]!.section, /General introduction|Portfolio Screen/)
     assert.equal(todos[0]!.content, 'Set up the API client and implement all endpoints.')
     assert.equal(todos[0]!.check, 'npm run build')
+    assert.equal(todos.length, 2)
+    assert.equal(cursorPlanError(plan), null)
     assert.equal(todos[1]!.screenId, 'portfolio')
     const canonical = plan.replace('### 1. API Client Setup', '### implement-portfolio-screen').replace('### 2. Portfolio Screen', '### setup-api-client')
     assert.match(readCursorPlan(canonical)![0]!.section, /src\/App.tsx/)
@@ -1251,15 +1244,13 @@ Edit src/App.tsx for screen:portfolio.
     assert.doesNotMatch(instruction, /Implement todo session-check|Next screen:/)
   })
 
-  it('rejects a screen todo until measure_screen passes, then starts the next todo', async () => {
+  it('ends a screen todo without measuring, then starts the next todo', async () => {
     const ready = setup()
     let brief = ''
     let workerTools: string[] = []
-    let sawEarlyRejection = false
-    const box = harness(async (messages, tools) => {
+      const box = harness(async (messages, tools) => {
       const names = tools.map((tool) => tool.function.name)
       const text = messages.map((message) => message.content).join('\n')
-      sawEarlyRejection ||= /Call measure_screen for screen-login before report_phase/.test(text)
       if (text.includes('Implement todo session-check.')) return { content: '', toolCalls: [], failed: true, message: 'second todo' }
       if (names.includes('run_phase')) {
         const next = [...text.matchAll(/Next todo: (\S+)/g)].at(-1)?.[1] ?? ''
@@ -1271,20 +1262,16 @@ Edit src/App.tsx for screen:portfolio.
         workerTools = names
       }
       const wrote = messages.some((message) => message.role === 'tool' && message.name === 'write_file')
-      const reported = messages.some((message) => message.role === 'tool' && message.name === 'report_phase')
-      const measured = messages.some((message) => message.role === 'tool' && message.name === 'measure_screen' && message.content.includes('matches the Figma reference'))
       if (!wrote) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}\n' }, 'write-login')])
-      if (!reported) return turn([call('report_phase', { summary: 'early' }, 'report-early')])
-      if (!measured) return turn([call('measure_screen', { screenId: 'screen-login' }, 'measure-login')])
       return turn([call('report_phase', { summary: 'done' }, 'report-done')])
     }, undefined, emptyAgentState(), { autoLead: false })
     const result = await runAgentHarness({ ...ready, cursorPlan: twoTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
     assert.match(brief, /src\/auth\/login\.tsx/)
     assert.doesNotMatch(brief, /src\/auth\/session\.ts/)
-    assert.equal(workerTools.includes('measure_screen'), true)
+    assert.equal(workerTools.includes('measure_screen'), false)
     assert.equal(workerTools.includes('get_nodes'), true)
     assert.equal(workerTools.includes('get_tokens'), true)
-    assert.equal(sawEarlyRejection, true)
+    assert.equal(result.state.messages.some((message) => message.name === 'measure_screen'), false)
     const next = result.state.leadMessages.map((message) => message.content).filter((content) => content.startsWith('Next todo:'))
     assert.deepEqual(next, ['Next todo: login-ui', 'Next todo: session-check'])
   })
@@ -1334,9 +1321,7 @@ Edit src/App.tsx for screen:portfolio.
         return turn([call('run_phase', { screenId: next, brief: '' })])
       }
       const wrote = messages.some((message) => message.role === 'tool' && message.name === 'write_file')
-      const measured = messages.some((message) => message.role === 'tool' && message.name === 'measure_screen' && message.content.includes('matches the Figma reference'))
       if (!wrote) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}\n' }, 'write-login')])
-      if (!measured) return turn([call('measure_screen', { screenId: 'screen-login' }, 'measure-login')])
       return turn([call('report_phase', { summary: 'done' }, 'report-login')])
     }, (name, input) => {
       if (name === 'browser' && input.action === 'open') urls.push(input.url ?? '')
@@ -1457,12 +1442,12 @@ operation:op-login
     const ready = setup()
     const reads: string[] = []
     const box = harness(async (messages) => {
-      const paused = messages.some((message) => message.content.includes('Repository exploration is paused'))
       const design = messages.some((message) => message.toolCallId === 'design-doc')
       const nodes = messages.some((message) => message.toolCallId === 'cited-nodes')
+      const other = messages.some((message) => message.toolCallId === 'other-file')
       if (!design) return turn([call('read_file', { path: 'docs/specs/design-specification.md' }, 'design-doc')])
       if (!nodes) return turn([call('get_nodes', { screenId: 'screen-login' }, 'cited-nodes')])
-      if (!paused) return turn([call('read_file', { path: 'src/unrelated.ts' }, 'other-file')])
+      if (!other) return turn([call('read_file', { path: 'src/unrelated.ts' }, 'other-file')])
       return { content: '', toolCalls: [], failed: true, message: 'stop' }
     }, (name, input) => {
       if (name === 'read_file') reads.push(input.path ?? '')
@@ -1475,42 +1460,64 @@ operation:op-login
       agentMessages: [{ role: 'user', content: 'earlier' }]
     })
     const result = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state, io: box.io })
-    assert.deepEqual(reads, ['docs/specs/design-specification.md'])
+    assert.deepEqual(reads, ['docs/specs/design-specification.md', 'src/unrelated.ts'])
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /enough context/)
     assert.match(result.state.messages.find((message) => message.toolCallId === 'cited-nodes')?.content ?? '', /Unknown section|Email/)
-    assert.match(result.state.messages.find((message) => message.toolCallId === 'other-file')?.content ?? '', /Repository exploration is paused/)
+    assert.equal(result.state.messages.find((message) => message.toolCallId === 'other-file')?.content.includes('Repository exploration is paused'), false)
   })
 
-  it('repairs a screen todo against the cited screen id', async () => {
+  it('returns a failed validation to the same fix worker and matches on the next pass', async () => {
     const ready = setup()
-    const urls: string[] = []
-    let tools: string[] = []
-    const box = harness(async (messages, available) => {
-      tools = available.map((tool) => tool.function.name)
+    let fixTools: string[] = []
+    let measures = 0
+    const box = harness(async (messages, tools) => {
       const text = messages.map((message) => message.content).join('\n')
-      if (!text.includes('Rejected login-ui')) return turn([call('browser_open', { screenId: 'login-ui' }, 'open-todo')])
-      if (!text.includes('matches the Figma reference') && !messages.some((message) => message.toolCallId === 'measure-cited')) {
-        return turn([call('measure_screen', { screenId: 'screen-login' }, 'measure-cited')])
-      }
-      if (!messages.some((message) => message.toolCallId === 'open-cited')) return turn([call('browser_open', { screenId: 'screen-login' }, 'open-cited')])
-      return { content: '', toolCalls: [], failed: true, message: 'stop' }
+      if (text.includes('width')) fixTools = tools.map((tool) => tool.function.name)
+      const wrote = messages.some((message) => message.toolCallId === 'write-login')
+      const fixed = messages.some((message) => message.toolCallId === 'fix-login')
+      if (!wrote) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}\n' }, 'write-login')])
+      if (!text.includes('width')) return turn([call('report_phase', { summary: 'written' }, 'report-written')])
+      if (!fixed) return turn([call('edit_file', { path: 'src/auth/login.tsx', old_string: 'export {}', new_string: 'export const login = true\n' }, 'fix-login')])
+      return turn([call('report_phase', { summary: 'fixed' }, 'report-fixed')])
     }, (name, input) => {
-      if (name === 'browser' && input.action === 'open') urls.push(input.url ?? '')
+      if (name === 'write_file' || name === 'edit_file') return { ok: true, text: `Wrote ${input.path}.` }
+      if (name === 'browser' && input.action === 'measure') {
+        measures += 1
+        return { ok: true, text: measures === 1 ? WIDE : MEASURED }
+      }
       return null
     }, emptyAgentState(), { autoLead: false })
-    await runAgentHarness({
+    const result = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.matched, true)
+    assert.equal(measures >= 2, true)
+    assert.equal(fixTools.includes('measure_screen'), false)
+    assert.equal(fixTools.includes('get_nodes'), true)
+    assert.equal(fixTools.includes('edit_file'), true)
+    assert.equal(result.state.messages.some((message) => message.name === 'report_phase' && message.content.includes('match the design')), true)
+    assert.equal(result.state.messages.some((message) => message.toolCallId === 'fix-login'), true)
+  })
+
+  it('blocks before todos when the Validation section is missing or unknown', async () => {
+    const ready = setup()
+    const missing = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'should not run' }))
+    const missingResult = await runAgentHarness({
       ...ready,
-      cursorPlan: loginTodoPlan(),
-      state: {
-        ...emptyAgentState(),
-        emptyBuild: true,
-        screenNotes: [{ screenId: 'login-ui', status: 'fail', note: 'layout', attempts: 1 }]
-      },
-      io: box.io
+      cursorPlan: loginTodoPlan().replace(/## Validation[\s\S]*$/, '## Tests\n\n- login renders Email\n'),
+      state: { ...emptyAgentState(), emptyBuild: true },
+      io: missing.io
     })
-    assert.equal(tools.includes('get_nodes'), true)
-    assert.equal(tools.includes('browser_open'), true)
-    assert.equal(urls.some((url) => url.includes('/login')), true)
-    assert.equal(urls.some((url) => url.includes('login-ui')), false)
+    assert.equal(missing.calls, 0)
+    assert.match(missingResult.message, /Validation section/)
+    const unknown = harness(async () => ({ content: '', toolCalls: [], failed: true, message: 'should not run' }))
+    const unknownResult = await runAgentHarness({
+      ...ready,
+      cursorPlan: loginTodoPlan().replace('- measure screen:screen-login', '- lint'),
+      state: { ...emptyAgentState(), emptyBuild: true },
+      io: unknown.io
+    })
+    assert.equal(unknown.calls, 0)
+    assert.match(unknownResult.message, /Unknown validation check: lint/)
   })
 })
 
@@ -1544,6 +1551,11 @@ Check: measure screen:screen-login
 Files: src/auth/session.ts
 Check: npm test
 
+## Validation
+
+- measure screen:screen-login
+- test
+
 ## Tests
 
 - login renders Email
@@ -1572,6 +1584,10 @@ Visible text Email
 Files: src/auth/login.tsx
 Check: measure screen:screen-login
 
+## Validation
+
+- measure screen:screen-login
+
 ## Tests
 
 - login renders Email
@@ -1596,6 +1612,11 @@ Keep the React app.
 
 Files: src/auth/session.ts
 Check: npm test
+
+## Validation
+
+- build
+- test
 
 ## Tests
 

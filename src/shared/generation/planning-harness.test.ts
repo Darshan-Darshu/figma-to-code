@@ -83,6 +83,7 @@ function planFromBrief(brief: string): string {
     operationLine,
     step.read.startsWith('screen:') ? `Check: measure ${step.read}.` : 'Check: npm run build.'
   ].filter(Boolean).join('\n')).join('\n\n')
+  const validation = ['- build', ...planned.filter((step) => step.read.startsWith('screen:')).map((step) => `- measure ${step.read}`)]
   const checks = planned.map((step) => step.read.startsWith('screen:') ? `- measure ${step.read}` : '- npm run build')
   return [
     '---',
@@ -100,6 +101,10 @@ function planFromBrief(brief: string): string {
     '- Framework stays the selected one.',
     '',
     sections,
+    '',
+    '## Validation',
+    '',
+    validation.join('\n'),
     '',
     '## Tests',
     '',
@@ -276,6 +281,8 @@ describe('planning harness', () => {
     assert.match(result.documents?.['planning/implementation-plan.md'] ?? '', /Email/)
     assert.match(result.documents?.['planning/implementation-plan.md'] ?? '', /POST \/api\/auth\/login/)
     assert.match(result.documents?.['planning/implementation-plan.md'] ?? '', /email/)
+    assert.match(result.documents?.['planning/implementation-plan.md'] ?? '', /## Validation/)
+    assert.match(result.documents?.['planning/implementation-plan.md'] ?? '', /- measure screen:screen-login/)
   })
 
   it('rejects an unread citation and accepts the corrected plan', async () => {

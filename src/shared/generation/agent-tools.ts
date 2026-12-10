@@ -153,9 +153,8 @@ export function leadTools(): ToolDefinition[] {
   }, ['screenId', 'brief'])]
 }
 
-export function agentTools(closure: boolean, implementationRequired = false): ToolDefinition[] {
+export function agentTools(closure: boolean, _implementationRequired = false): ToolDefinition[] {
   if (closure) return AGENT_TOOLS.filter((item) => item.function.name === 'attempt_completion')
-  if (implementationRequired) return AGENT_TOOLS.filter((item) => !READ_ONLY_TOOLS.has(item.function.name) || item.function.name === 'read_file')
   return AGENT_TOOLS
 }
 

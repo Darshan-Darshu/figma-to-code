@@ -218,6 +218,8 @@ export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framewo
   if (!blocks.some((block) => block.title === 'Tests')) return 'The plan needs a Tests section.'
   const mapped = taskSections(parsed.body, parsed.todos)
   if ('error' in mapped) return mapped.error
+  const validation = readPlanValidation(markdown)
+  if ('error' in validation) return validation.error
   const steps = mapped.steps
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''
   if (!/^[-*] /m.test(tests)) return 'The Tests section needs a check.'
@@ -298,7 +300,7 @@ function planSections(body: string): { title: string; text: string; depth: numbe
 function taskSections(body: string, todos: { id: string }[]): { steps: ReturnType<typeof planSections> } | { error: string } {
   const blocks = planSections(body)
   const container = blocks.find((block) => /^proposed changes$/i.test(block.title))
-  const reserved = /^(overview|decisions|tests|proposed changes)$/i
+  const reserved = /^(overview|decisions|tests|proposed changes|validation)$/i
   const candidates = container
     ? blocks.filter((block) => block.start > container.start && block.start < container.end && block.depth === container.depth + 1 && !reserved.test(block.title))
     : blocks.filter((block) => block.depth === 2 && !reserved.test(block.title))
@@ -317,11 +319,42 @@ function taskSections(body: string, todos: { id: string }[]): { steps: ReturnTyp
   return { steps }
 }
 
+export type PlanCheck =
+  | { kind: 'build' }
+  | { kind: 'test' }
+  | { kind: 'measure'; screenId: string }
+
+export function readPlanValidation(markdown: string): { checks: PlanCheck[] } | { error: string } {
+  const parsed = parseFrontmatter(markdown)
+  if ('error' in parsed) return parsed
+  const block = planSections(parsed.body).find((section) => section.depth === 2 && /^validation$/i.test(section.title))
+  if (!block) return { error: 'The plan needs a Validation section.' }
+  const checks: PlanCheck[] = []
+  for (const raw of block.text.split('\n')) {
+    const line = raw.trim().replace(/^[-*]\s+/, '')
+    if (!line) continue
+    if (line === 'build' || line === 'test') {
+      checks.push({ kind: line })
+      continue
+    }
+    const measured = line.match(/^measure\s+screen:([A-Za-z0-9_.:/#-]+)$/)
+    if (measured?.[1]) {
+      checks.push({ kind: 'measure', screenId: measured[1] })
+      continue
+    }
+    return { error: `Unknown validation check: ${line}` }
+  }
+  if (checks.length === 0) return { error: 'The Validation section needs a check.' }
+  return { checks }
+}
+
 export function cursorPlanError(markdown: string): string | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return parsed.error
   const mapped = taskSections(parsed.body, parsed.todos)
-  return 'error' in mapped ? mapped.error : null
+  if ('error' in mapped) return mapped.error
+  const validation = readPlanValidation(markdown)
+  return 'error' in validation ? validation.error : null
 }
 
 export interface CursorTodo {

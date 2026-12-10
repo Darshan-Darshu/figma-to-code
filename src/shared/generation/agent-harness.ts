@@ -6,7 +6,7 @@ import { browserExpectMiss, browserScript, browserStepIssue, lineChange, screens
 import { generationAllowed } from './config.js'
 import { errorLocations, formatExcerpt, missedPatchExcerpt, prependExcerpts, sourceWindow } from './error-context.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
-import { readCursorPlan, cursorPlanError, type CursorTodo } from './planning-tools.js'
+import { readCursorPlan, readPlanValidation, cursorPlanError, type CursorTodo, type PlanCheck } from './planning-tools.js'
 import { declarationsFromContracts, invalidCustomProperties, renderTokenCss } from './token-css.js'
 import type { GenerationEvent, ToolResult } from './protocol.js'
 import {
@@ -17,7 +17,6 @@ import {
   EXPLORE_NUDGE_TEXT,
   EXPLORE_STREAK,
   IMPLEMENTATION_STALLED_TEXT,
-  IMPLEMENTATION_TURN_LIMIT,
   CHARS_PER_TOKEN,
   MAX_ITERATIONS,
   NO_EDIT_TEXT,
@@ -100,7 +99,7 @@ export interface AgentState {
   verdictRepeats: number
   usage: { prompt: number; completion: number; cached: number }
   phaseUsage: { prompt: number; completion: number }
-  phaseKind: '' | 'coding' | 'repair'
+  phaseKind: '' | 'coding' | 'repair' | 'validate'
   activeScreen: string
   phaseFiles: string[]
   finalRepair: boolean
@@ -164,7 +163,7 @@ export function readAgentState(value: unknown): AgentState {
     screenNotes: readScreenNotes(record.agentScreenNotes),
     usage: readTokenUsage(record.agentUsage),
     phaseUsage: readPhaseUsage(record.agentPhaseUsage),
-    phaseKind: record.agentPhaseKind === 'coding' || record.agentPhaseKind === 'repair' ? record.agentPhaseKind : '',
+    phaseKind: record.agentPhaseKind === 'coding' || record.agentPhaseKind === 'repair' || record.agentPhaseKind === 'validate' ? record.agentPhaseKind : '',
     activeScreen: typeof record.agentActiveScreen === 'string' ? record.agentActiveScreen : '',
     phaseFiles: strings(record.agentPhaseFiles),
     finalRepair: record.agentFinalRepair === true
@@ -352,6 +351,15 @@ export async function runAgentHarness(input: {
   const planText = input.cursorPlan?.trim() ?? ''
   const planTodos = planText ? readCursorPlan(planText) : null
   if (planText && !planTodos) return finish(1, cursorPlanError(planText) ?? 'The approved plan could not be read.', 'blocked', 'Blocked')
+  const validation = planText ? readPlanValidation(planText) : { checks: [] as PlanCheck[] }
+  if ('error' in validation) return finish(1, validation.error, 'blocked', 'Blocked')
+  for (const check of validation.checks) {
+    if (check.kind === 'measure' && !input.spec.screens.some((screen) => screen.id === check.screenId)) {
+      return finish(1, `The plan cites ${check.screenId} but that screen is not in the spec.`, 'blocked', 'Blocked')
+    }
+  }
+  const planChecks = validation.checks
+  let validationBaseline = 0
   const todos = planTodos ?? []
   if (todos.length === 0 && input.config.artifactId && (input.planning?.artifactId !== input.config.artifactId || input.graph.tasks.some((task) => !input.contexts?.[task.id]))) return finish(1, 'The approved planning context is missing or does not match the artifact.', 'blocked', 'Blocked')
 
@@ -409,7 +417,7 @@ export async function runAgentHarness(input: {
     state.matched = false
     io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
     const checked = todos.length > 0
-      ? await verifyCited(todos, false)
+      ? await runPlanChecks(planChecks)
       : await measureScreens(input.spec, input.config, io, false, state)
     if (checked.ok) {
       state.matched = true
@@ -445,11 +453,7 @@ export async function runAgentHarness(input: {
     if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
     if (fatalToolFailure) return { kind: 'exit', result: await finish(1, fatalToolFailure, 'blocked', 'Blocked') }
     if (remaining() <= 0) return { kind: 'exit', result: await finish(1, `Generation ${state.elapsedMs! >= limits.runMs ? 'run' : 'phase'} time budget exhausted during ${state.activeScreen || 'setup'}. Restart generation to begin a new budget; existing files are preserved.`, 'blocked', 'Blocked') }
-    if (state.implementationRequired && state.implementationTurns >= IMPLEMENTATION_TURN_LIMIT) {
-      state.blocked = { taskId: 'agent', reason: IMPLEMENTATION_STALLED_TEXT }
-      return { kind: 'exit', result: await finish(1, IMPLEMENTATION_STALLED_TEXT, 'blocked', 'Blocked') }
-    }
-    if (state.phaseKind && phaseOverBudget(state)) return { kind: 'phase', status: 'fail', budget: true }
+    if (state.phaseKind && state.phaseKind !== 'validate' && phaseOverBudget(state)) return { kind: 'phase', status: 'fail', budget: true }
     const stationarity = stationarityAction(streak)
     if (stationarity === 'stop') {
       state.blocked = { taskId: 'agent', reason: 'The same tool call was repeated.' }
@@ -459,20 +463,24 @@ export async function runAgentHarness(input: {
     state.implementationRequired ||= state.screenEdits === 0 && (state.iteration >= EXPLORE_STREAK || explorationStreak(names))
     const notes = [
       stationarity === 'nudge' ? STATIONARITY_NUDGE_TEXT : '',
-      !checkFailed && explorationStreak(names) ? EXPLORE_NUDGE_TEXT : '',
+      !checkFailed && (explorationStreak(names) || (state.implementationRequired && state.screenEdits === 0)) ? EXPLORE_NUDGE_TEXT : '',
       !checkFailed && searchScatter(names, streak) ? SEARCH_SCATTER_TEXT : '',
-      checkFailed ? BUILD_FAILED_TEXT : (iterationNudge(iteration, stepLimit === PHASE_STEP_LIMIT ? PHASE_STEP_LIMIT : MAX_ITERATIONS) ?? '')
+      checkFailed ? BUILD_FAILED_TEXT : (iterationNudge(iteration, stepLimit) ?? '')
     ].filter(Boolean)
     for (const note of notes) state.messages.push({ role: 'user', content: note })
-    const closure = closureOnly(iteration) && state.builtEdits === state.edits && state.screenEdits > 0
-    const tools = toolsForTodo(state.phaseKind === 'repair' ? repairTools() : agentTools(closure, state.implementationRequired), activeTodo, closure)
+    const planWork = Boolean(activeTodo) || state.phaseKind === 'validate'
+    const closure = planWork ? closureOnly(iteration, stepLimit) : closureOnly(iteration) && state.builtEdits === state.edits && state.screenEdits > 0
+    const tools = state.phaseKind === 'validate'
+      ? validationTools(planChecks, closure)
+      : toolsForTodo(state.phaseKind === 'repair' ? repairTools() : agentTools(closure, false), activeTodo, closure)
     state.messages = compactMessages(state.messages)
     await save()
     let turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: Math.min(limits.deadlineMs, remaining()), taskId: state.activeScreen, waitKind: waitKind() })
     rememberPhaseUsage(turn)
-    if (turn.failed && !turn.timedOut && !io.cancelled() && (state.phaseRetries ?? 0) < 1 && remaining() > 0 && /fetch failed|ECONNRESET|ETIMEDOUT|\b50[23]\b|\b429\b|network/i.test(turn.message ?? '') && !/auth|credential|permission|configuration/i.test(turn.message ?? '')) {
+    const transient = /fetch failed|ECONNRESET|ETIMEDOUT|\b50[23]\b|\b429\b|network/i.test(turn.message ?? '') && !/auth|credential|permission|configuration/i.test(turn.message ?? '')
+    if (turn.failed && !io.cancelled() && (state.phaseRetries ?? 0) < 1 && remaining() > 0 && (turn.timedOut || transient)) {
       state.phaseRetries = (state.phaseRetries ?? 0) + 1
-      io.emit({ kind: 'feed', tone: 'note', line: `${state.activeScreen}: retrying transient provider failure (1/1): ${turn.message}` })
+      io.emit({ kind: 'feed', tone: 'note', line: `${state.activeScreen}: retrying provider failure (1/1): ${turn.message}` })
       await save()
       turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: Math.min(limits.deadlineMs, remaining()), taskId: state.activeScreen, waitKind: waitKind() })
       rememberPhaseUsage(turn)
@@ -501,7 +509,7 @@ export async function runAgentHarness(input: {
       await save()
       continue
     }
-    const outcome = await applyCalls(turn, closure, input, state, io, streak, names, screenFiles, activeTodo)
+    const outcome = await applyCalls(turn, closure, input, state, io, streak, names, screenFiles, activeTodo, state.phaseKind === 'validate' ? completeValidation : undefined)
     if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
     if (fatalToolFailure) return { kind: 'exit', result: await finish(1, fatalToolFailure, 'blocked', 'Blocked') }
     state.iteration = iteration
@@ -510,13 +518,18 @@ export async function runAgentHarness(input: {
     if ('phase' in outcome) return { kind: 'phase', status: outcome.phase, budget: false }
     if (outcome.done && 'result' in outcome) return { kind: 'exit', result: outcome.result }
   }
-  if (stepLimit === PHASE_STEP_LIMIT) return { kind: 'phase', status: 'fail', budget: true }
+  if (state.phaseKind === 'validate') {
+    state.blocked = { taskId: 'agent', reason: 'The iteration budget was used.' }
+    return { kind: 'exit', result: await finish(1, state.blocked.reason, 'blocked', 'Blocked') }
+  }
+  if (stepLimit === PHASE_STEP_LIMIT || activeTodo) return { kind: 'phase', status: 'fail', budget: true }
   state.blocked = { taskId: 'agent', reason: 'The iteration budget was used.' }
   return { kind: 'exit', result: await finish(1, state.blocked.reason, 'blocked', 'Blocked') }
   }
 
   if (!hadTranscript) return todos.length > 0 ? runTodoLead() : runLead()
-  const resumed = await runWorker(activeTodo ? PHASE_STEP_LIMIT : MAX_ITERATIONS)
+  if (todos.length > 0 && state.phaseKind === 'validate') return runFixWorker(true, state.lastVerdict)
+  const resumed = await runWorker(activeTodo ? MAX_ITERATIONS : MAX_ITERATIONS)
   if (resumed.kind === 'exit') return resumed.result
   if (activeTodo) {
     const prior = state.screenNotes.find((note) => note.screenId === activeTodo!.id)
@@ -528,40 +541,99 @@ export async function runAgentHarness(input: {
   }
   return finish(1, 'The screen phase ended.', 'blocked', 'Blocked')
 
-  async function verifyCited(plan: CursorTodo[], freshBuild: boolean): Promise<{ ok: true } | { ok: false; issue: string }> {
-    if (!freshBuild) {
-      const built = await shellStep(io, input.config.verify)
-      if (!built.ok) return { ok: false, issue: built.detail }
-      state.builtEdits = state.edits
+  async function completeValidation(call: AgentToolCall): Promise<'pass' | 'fail' | 'retry'> {
+    if (state.edits <= validationBaseline) {
+      remember(state, call, { ok: false, text: 'Edit a file before the checks run again.', code: 'rejected' })
+      return 'retry'
     }
-    const ids = [...new Set(plan.flatMap((todo) => todo.screenIds))]
-    if (ids.length === 0) return { ok: true }
-    const screens: ProjectSpec['screens'] = []
-    for (const id of ids) {
-      const screen = input.spec.screens.find((item) => item.id === id)
-      if (!screen) return { ok: false, issue: `The plan cites ${id} but that screen is not in the spec.` }
-      screens.push(screen)
+    io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
+    const checked = await runPlanChecks(planChecks)
+    io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
+    if (!checked.ok) {
+      validationBaseline = state.edits
+      remember(state, call, { ok: false, text: checked.issue, code: 'failed' })
+      rememberVerdict(state, checked.issue)
+      io.emit({ kind: 'feed', tone: 'measure', line: checked.issue })
+      return 'retry'
     }
-    const started = await io.call('browser', { action: 'start' })
-    if (!started.ok) return { ok: false, issue: started.text || 'The dev server did not start.' }
-    for (const screen of screens) {
+    remember(state, call, { ok: true, text: validationPassedMessage() })
+    rememberVerdict(state, null)
+    return 'pass'
+  }
+
+  async function runPlanChecks(checks: PlanCheck[]): Promise<{ ok: true } | { ok: false; issue: string }> {
+    let built = false
+    let browserReady = false
+    for (const check of checks) {
+      if (check.kind === 'build' || check.kind === 'test') {
+        const command = check.kind === 'build' ? input.config.verify : { command: 'npm', args: ['test'] }
+        const ran = await io.call('shell', { command: command.command, args: command.args.join('\n'), role: 'session' })
+        const explained = await explainBuild(io, ran.text)
+        io.emit({ kind: 'feed', tone: 'command', line: `${commandText(command)}\n${explained.split('\n').slice(-8).join('\n')}`.trim() })
+        if (!ran.ok) return { ok: false, issue: explained || 'The command failed.' }
+        if (check.kind === 'build') {
+          state.builtEdits = state.edits
+          built = true
+        }
+        continue
+      }
+      const screen = input.spec.screens.find((item) => item.id === check.screenId)
+      if (!screen) return { ok: false, issue: `The plan cites ${check.screenId} but that screen is not in the spec.` }
+      if (!browserReady) {
+        const prepared = await prepareMeasure(input.config, io, built)
+        if (!prepared.ok) return prepared
+        if (prepared.built) state.builtEdits = state.edits
+        browserReady = true
+        built = true
+      }
       const measured = await measureScreen(screen, io)
       if (!measured.ok) return measured
     }
     return { ok: true }
   }
 
-  async function finishTodos(): Promise<{ code: number; message: string; state: AgentState }> {
+  function validationPassedMessage(): string {
+    return planChecks.some((check) => check.kind === 'measure') ? 'The screens match the design.' : 'The plan checks passed.'
+  }
+
+  async function runValidationLoop(): Promise<{ code: number; message: string; state: AgentState }> {
     io.emit({ kind: 'status', mode: 'running', label: 'Measuring' })
-    const measured = await verifyCited(todos, false)
-    if (measured.ok) {
+    const first = await runPlanChecks(planChecks)
+    if (first.ok) {
       state.matched = true
       state.blocked = null
-      const cited = todos.some((todo) => todo.screenIds.length > 0)
-      return finish(0, cited ? 'The screens match the design.' : 'The plan checks passed.', 'verified', 'Matched')
+      return finish(0, validationPassedMessage(), 'verified', 'Matched')
     }
-    state.blocked = { taskId: 'agent', reason: measured.issue }
-    return finish(1, measured.issue, 'blocked', 'Blocked')
+    io.emit({ kind: 'feed', tone: 'measure', line: first.issue })
+    state.lastVerdict = first.issue
+    return runFixWorker(false, first.issue)
+  }
+
+  async function runFixWorker(resume: boolean, issue: string): Promise<{ code: number; message: string; state: AgentState }> {
+    state.phaseKind = 'validate'
+    state.activeScreen = 'validation'
+    if (!resume) {
+      state.phaseFiles = []
+      state.iteration = 0
+      state.implementationTurns = 0
+      state.implementationRequired = false
+      state.phaseUsage = { prompt: 0, completion: 0 }
+      validationBaseline = state.edits
+      resetPhaseTime()
+      activeTodo = null
+      state.messages = fixOpening(issue, planChecks)
+      io.emit({ kind: 'feed', tone: 'note', line: 'Validation fix' })
+    }
+    const stopped = await runWorker(MAX_ITERATIONS)
+    if (stopped.kind === 'exit') return stopped.result
+    if (stopped.status === 'pass') {
+      state.matched = true
+      state.blocked = null
+      return finish(0, validationPassedMessage(), 'verified', 'Matched')
+    }
+    const reason = stopped.budget ? 'The iteration budget was used.' : (state.lastVerdict || 'The validation failed.')
+    state.blocked = { taskId: 'agent', reason }
+    return finish(1, reason, 'blocked', 'Blocked')
   }
 
   async function runTodoLead(): Promise<{ code: number; message: string; state: AgentState }> {
@@ -575,7 +647,7 @@ export async function runAgentHarness(input: {
     for (let step = 0; step < maxLead; step += 1) {
       if (io.cancelled()) return finish(0, 'Stopped.', 'stopped', 'Stopped')
       const next = nextTodo(todos, state.screenNotes)
-      if (!next) return finishTodos()
+      if (!next) return runValidationLoop()
       state.leadMessages.push({ role: 'user', content: `Next todo: ${next.id}` })
       state.leadMessages = compactMessages(state.leadMessages)
       await save()
@@ -592,7 +664,7 @@ export async function runAgentHarness(input: {
         continue
       }
       const prior = state.screenNotes.find((note) => note.screenId === next.id)
-      state.phaseKind = prior?.status === 'fail' ? 'repair' : 'coding'
+      state.phaseKind = 'coding'
       state.activeScreen = next.id
       state.phaseFiles = []
       state.iteration = 0
@@ -605,7 +677,7 @@ export async function runAgentHarness(input: {
       clearMeasured(state)
       state.messages = workerOpening(todoOpening(input.config, next, input.graph, input.contexts), next.section, stale, prior?.note ?? '')
       io.emit({ kind: 'feed', tone: 'note', line: `Phase ${next.id} ${state.phaseKind}` })
-      const stopped = await runWorker(PHASE_STEP_LIMIT)
+      const stopped = await runWorker(MAX_ITERATIONS)
       activeTodo = null
       if (stopped.kind === 'exit') return stopped.result
       const issue = stopped.status === 'pass' ? '' : (stopped.budget ? `The phase budget was spent.\n${state.lastVerdict}`.trim() : state.lastVerdict)
@@ -753,7 +825,8 @@ async function applyCalls(
   streak: string[],
   names: string[],
   screenFiles: ReadonlySet<string>,
-  todo: CursorTodo | null = null
+  todo: CursorTodo | null = null,
+  onReport?: (call: AgentToolCall) => Promise<'pass' | 'fail' | 'retry'>
 ): Promise<{ done: true; result: { code: number; message: string; state: AgentState } } | { done: true; phase: 'pass' | 'fail' } | { done: false }> {
   const calls = turn.toolCalls
   state.messages.push({ role: 'assistant', content: turn.content, toolCalls: calls })
@@ -770,6 +843,11 @@ async function applyCalls(
     if (call.name === 'attempt_completion' || call.name === 'report_phase') {
       streak.push(call.name)
       names.push(call.name)
+      if (onReport) {
+        const ended = await onReport(call)
+        if (ended === 'retry') continue
+        return { done: true, phase: ended }
+      }
       if (todo) {
         if (call.name === 'attempt_completion') {
           remember(state, call, { ok: false, text: 'Call report_phase to end this todo.', code: 'rejected' })
@@ -798,44 +876,17 @@ async function applyCalls(
 
 async function completeTodo(
   call: AgentToolCall,
-  todo: CursorTodo,
-  input: { spec: ProjectSpec; config: GenerationConfig },
+  _todo: CursorTodo | null,
+  _input: { spec: ProjectSpec; config: GenerationConfig },
   state: AgentState,
-  io: AgentIO
+  _io: AgentIO
 ): Promise<'pass' | 'fail' | 'retry'> {
   if (state.screenEdits === 0) {
     remember(state, call, { ok: false, text: NO_EDIT_TEXT, code: 'rejected' })
     return 'retry'
   }
-  if (todo.screenIds.length > 0) {
-    const missing = todo.screenIds.find((id) => !phaseMeasuredScreen(state, id))
-    if (missing) {
-      remember(state, call, { ok: false, text: `Call measure_screen for ${missing} before report_phase.`, code: 'rejected' })
-      return 'retry'
-    }
-    rememberVerdict(state, null)
-    return 'pass'
-  }
-  const checked = await runTodoCheck(todo.check, input.config, io)
-  if (!checked.ok) {
-    remember(state, call, { ok: false, text: checked.detail, code: 'failed' })
-    rememberVerdict(state, checked.detail)
-    return 'fail'
-  }
   rememberVerdict(state, null)
   return 'pass'
-}
-
-async function runTodoCheck(check: string, config: GenerationConfig, io: AgentIO): Promise<{ ok: boolean; detail: string }> {
-  const steps: { command: string; args: string[] }[] = []
-  if (/\bbuild\b/i.test(check)) steps.push(config.verify)
-  if (/\btest\b/i.test(check)) steps.push({ command: 'npm', args: ['test'] })
-  if (steps.length === 0) steps.push(config.verify)
-  for (const step of steps) {
-    const ran = await shellStep(io, step)
-    if (!ran.ok) return ran
-  }
-  return { ok: true, detail: 'The check passed.' }
 }
 
 const measuredScreens = new WeakMap<AgentState, Set<string>>()
@@ -913,13 +964,9 @@ async function executeCall(
   if (call.name === 'browser_open' || call.name === 'browser_text' || call.name === 'browser_click' || call.name === 'browser_fill') {
     return browserTool(call, input.spec, state, io, todo)
   }
-  const writable = todo ? ownedTodoFiles(todo, input.graph.tasks) : screenFiles
-  if (state.implementationRequired && READ_ONLY_TOOLS.has(call.name)) {
-    const path = call.arguments.path ?? ''
-    const sourceRead = call.name === 'read_file' && (writable.has(path) || isPlanDoc(path) || (!todo && screenFiles.has(path)))
-    const citedDesign = !!todo && DESIGN_TOOLS.has(call.name) && todo.screenIds.includes(call.arguments.screenId ?? '')
-    if (!sourceRead && !citedDesign) return { ok: false, text: todo ? 'Repository exploration is paused. Read a task-owned source file or implement the approved task.' : 'Repository exploration is paused. Read a task-owned screen source file or implement the screen.', code: 'rejected' }
-  }
+  const writable = state.phaseKind === 'validate'
+    ? null
+    : todo ? ownedTodoFiles(todo, input.graph.tasks) : screenFiles
   if (call.name === 'get_screen' || call.name === 'get_nodes' || call.name === 'get_tokens' || call.name === 'read_region') {
     if (todo && !todo.screenIds.includes(call.arguments.screenId ?? '')) return { ok: false, text: `Rejected ${call.arguments.screenId || 'screen'}.`, code: 'rejected' }
     return designRead(call, input.spec, state, io)
@@ -940,7 +987,7 @@ async function executeCall(
     if (result.ok) {
       if (call.name === 'write_file') rememberCreated(state, call.arguments.path ?? '')
       state.edits += 1
-      if (writable.has(call.arguments.path ?? '')) {
+      if (writable === null || writable.has(call.arguments.path ?? '')) {
         state.screenEdits += 1
         state.implementationRequired = false
         state.implementationTurns = 0
@@ -1295,22 +1342,52 @@ function openingMessages(config: GenerationConfig, screen: ProjectSpec['screens'
   ]
 }
 
-function systemPrompt(): string {
-  return [
-    'You are a coding agent implementing one approved design.',
-    'Paint every recorded text node on first load. A fetch may run, and it must not replace that text with a loading or error message.',
-    'Set each node\'s position on its own data-node. The shared class is only for the repeated look. Do not paste a second :root token block into a screen file.',
-    'Use get_screen and get_nodes to read the design. Call get_nodes for one level of the section you are editing. Call get_tokens to read a page of color, type, space, radius, or shadow values.',
-    'Call read_region for one node and its latest measurement issue.',
-    'Call measure_screen to check a screen before attempt_completion.',
-    'Call report_phase to end this screen. The harness measures the screen and keeps that verdict.',
+function systemPrompt(mode: 'screen' | 'todo' | 'fix' = 'screen'): string {
+  const lines = [
+    mode === 'fix'
+      ? 'You are a coding agent fixing a failed validation. Edit the project, then call report_phase so the same checks run again.'
+      : mode === 'todo'
+        ? 'You are a coding agent implementing one approved plan todo. Call report_phase when its files are written.'
+        : 'You are a coding agent implementing one approved design.'
+  ]
+  if (mode === 'screen') {
+    lines.push(
+      'Paint every recorded text node on first load. A fetch may run, and it must not replace that text with a loading or error message.',
+      'Set each node\'s position on its own data-node. The shared class is only for the repeated look. Do not paste a second :root token block into a screen file.',
+      'Use get_screen and get_nodes to read the design. Call get_nodes for one level of the section you are editing. Call get_tokens to read a page of color, type, space, radius, or shadow values.',
+      'Call read_region for one node and its latest measurement issue.',
+      'Call measure_screen to check a screen before attempt_completion.',
+      'Call report_phase to end this screen. The harness measures the screen and keeps that verdict.'
+    )
+  }
+  lines.push(
     'Use diagnostics while editing. Completion still runs the full build.',
     'A read_file result prefixes each line with its file line number and a pipe. Do not copy that prefix into old_string or new_string.',
     'edit_file replaces one exact snippet and fails when that snippet is missing or appears more than once.',
     'write_file creates a file. It can replace a file this run already created.',
     'run_command may run npm run build, npm test, or npm install of one package.',
     'You do not start the dev server yourself.'
-  ].join(' ')
+  )
+  return lines.join(' ')
+}
+
+function fixOpening(issue: string, checks: PlanCheck[]): AgentMessage[] {
+  const design = checks.some((check) => check.kind === 'measure')
+    ? 'Design tools are available for a screen named in the failure. Call report_phase after an edit. The harness runs the Validation checks.'
+    : 'Call report_phase after an edit. The harness runs the Validation checks.'
+  return [
+    { role: 'system', content: systemPrompt('fix') },
+    { role: 'user', name: 'design_context', content: ['The plan validation failed.', issue, design].join('\n\n') }
+  ]
+}
+
+function validationTools(checks: PlanCheck[], closure: boolean): ToolDefinition[] {
+  if (closure) return AGENT_TOOLS.filter((tool) => tool.function.name === 'report_phase')
+  const names = new Set(['grep_repo', 'read_file', 'list_dir', 'glob_files', 'edit_file', 'write_file', 'diagnostics', 'run_command', 'report_phase'])
+  if (checks.some((check) => check.kind === 'measure')) {
+    for (const name of ['get_screen', 'get_nodes', 'get_tokens', 'read_region']) names.add(name)
+  }
+  return AGENT_TOOLS.filter((tool) => names.has(tool.function.name))
 }
 
 function toolLine(call: AgentToolCall): string {
@@ -1444,7 +1521,7 @@ function toolsForTodo(tools: ToolDefinition[], todo: CursorTodo | null, closure:
   }
   return source.filter((tool) => {
     const name = tool.function.name
-    if (name === 'attempt_completion') return false
+    if (name === 'attempt_completion' || name === 'measure_screen') return false
     if (todo.screenIds.length === 0 && cited.has(name)) return false
     return true
   })
@@ -1452,8 +1529,7 @@ function toolsForTodo(tools: ToolDefinition[], todo: CursorTodo | null, closure:
 
 function nextTodo(todos: CursorTodo[], notes: ScreenNote[]): CursorTodo | null {
   for (const todo of todos) {
-    const note = notes.find((item) => item.screenId === todo.id)
-    if (!note || (note.status === 'fail' && note.attempts < 2)) return todo
+    if (!notes.some((item) => item.screenId === todo.id)) return todo
   }
   return null
 }
@@ -1465,11 +1541,11 @@ function todoOpening(config: GenerationConfig, todo: CursorTodo, graph: TaskGrap
     ? [
         'Read docs/specs/design-specification.md for the design idea.',
         `Call get_screen, get_nodes, get_tokens, and read_region only for ${todo.screenIds.join(', ')}. A cited screen unlocks that screen's sections and tokens.`,
-        `Call measure_screen for ${todo.screenIds.join(', ')} before report_phase.`
+        'Call report_phase when the files for this todo are written. Measurement runs after every todo.'
       ]
-    : ['Do not call get_screen, get_nodes, get_tokens, read_region, or measure_screen. Call report_phase when the check passes.']
+    : ['Do not call get_screen, get_nodes, get_tokens, read_region, or measure_screen. Call report_phase when the files for this todo are written.']
   return [
-    { role: 'system', content: systemPrompt() },
+    { role: 'system', content: systemPrompt('todo') },
     {
       role: 'user',
       name: 'design_context',
@@ -1535,7 +1611,10 @@ function formatContext(context: TaskContext): string {
 
 function ownedTodoFiles(todo: CursorTodo, tasks: readonly GenerationTask[]): Set<string> {
   const named = todo.files.filter((file) => file !== 'docs' && !file.startsWith('docs/'))
-  const cited = tasks.filter((task) => task.screenId !== null && todo.screenIds.includes(task.screenId)).flatMap((task) => task.files)
+  const cited = tasks.filter((task) =>
+    (task.screenId !== null && todo.screenIds.includes(task.screenId))
+    || task.operationIds.some((id) => todo.operationIds.includes(id))
+  ).flatMap((task) => task.files)
   return new Set([...named, ...cited])
 }
 
