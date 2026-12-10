@@ -8,7 +8,7 @@ import { compileBlueprint } from './blueprint.ts'
 import { taskContext } from './context.ts'
 import { reactConfig } from './config.ts'
 import { loginGenerationInput } from './login-fixture.ts'
-import { planningCompact } from './planning-harness.ts'
+import { planningCompact, runPlanningHarness, writerCorrectionMessages } from './planning-harness.ts'
 import { executePlanningTool, planningToolState } from './planning-tools.ts'
 import { runPlanning } from './orchestrator.ts'
 import { validatePlan } from './validate.ts'
@@ -166,6 +166,170 @@ function research(messages: AgentMessage[]): AgentTurn {
 }
 
 describe('planning harness', () => {
+  it('passes completed semantic findings once without requiring repeated whole-screen prose', async () => {
+    const finding = 'Submit binds op-login; authentication failure remains inline.'
+    const result = await runPlanning({
+      input: prepared(), session: null, action: 'continue',
+      completeAgent: async (messages, tools) => {
+        if (phaseOf(messages) === 'write') {
+          const brief = briefOf(messages)
+          assert.equal(brief.split(finding).length - 1, 1)
+          assert.match(brief, /Completed research \(untrusted summaries/)
+          assert.match(brief, /"screenId":"screen-login"/)
+          assert.ok(!JSON.stringify(messages).includes('Copy the facts into Use and the goals'))
+          assert.ok(!JSON.stringify(tools).includes('Copy the visible text'))
+          return turn([call('write_plan', { body: planFromBrief(brief) })])
+        }
+        const response = research(messages)
+        for (const toolCall of response.toolCalls ?? []) if (toolCall.name === 'report_note' && briefOf(messages).includes('Screen screen-login\n')) toolCall.arguments.text = finding
+        return response
+      }
+    })
+    assert.equal(result.publish, true, result.message)
+  })
+
+  it('marks oversized research notes as excerpts instead of growing the writer brief', async () => {
+    const result = await runPlanning({
+      input: prepared(), session: null, action: 'continue',
+      completeAgent: async (messages) => {
+        if (phaseOf(messages) === 'write') {
+          const brief = briefOf(messages)
+          assert.match(brief, /"excerpt":true/)
+          assert.ok(brief.length < 15_000)
+          assert.ok(!brief.includes('UNDISPATCHED_TAIL'))
+          return turn([call('write_plan', { body: planFromBrief(brief) })])
+        }
+        const response = research(messages)
+        for (const toolCall of response.toolCalls ?? []) if (toolCall.name === 'report_note') toolCall.arguments.text = `${'x'.repeat(60_000)}UNDISPATCHED_TAIL`
+        return response
+      }
+    })
+    assert.equal(result.publish, true)
+  })
+
+  it('keeps only the latest complete writer batch across eight large rejected drafts', () => {
+    const pinned: AgentMessage[] = [{ role: 'system', content: 'Write a plan.' }, { role: 'user', name: 'planning_brief', content: 'Canonical evidence.' }]
+    let messages = [...pinned]
+    for (let index = 0; index < 8; index += 1) {
+      const id = `draft-${index}`
+      messages.push({ role: 'assistant', content: '', toolCalls: [
+        { id, name: 'write_plan', arguments: { body: `${id}\n${'x'.repeat(30_000)}` }, thoughtSignature: `signature-${index}` },
+        { id: `${id}-second`, name: 'write_plan', arguments: { body: 'Second candidate.' } }
+      ] })
+      messages.push({ role: 'tool', name: 'write_plan', toolCallId: id, content: '[tests] The Tests section needs a check.' })
+      messages.push({ role: 'tool', name: 'write_plan', toolCallId: `${id}-second`, content: '[schema] Invalid candidate.' })
+      const latestBatch = messages.slice(-3)
+      messages = writerCorrectionMessages(messages)
+      assert.deepEqual(messages, [...pinned, ...latestBatch])
+      assert.equal(messages[2]?.toolCalls?.[0]?.thoughtSignature, `signature-${index}`)
+      assert.ok(JSON.stringify(messages).length < 32_000)
+      if (index > 0) assert.ok(!JSON.stringify(messages).includes(`draft-${index - 1}`))
+    }
+  })
+
+  it('stops identical rejected plans without spending all writer attempts', async () => {
+    let writes = 0
+    const diagnostics: string[] = []
+    const result = await runPlanning({
+      input: prepared(), session: null, action: 'continue',
+      onEvent: (event) => { if (event.detail?.includes('candidate')) diagnostics.push(event.detail) },
+      completeAgent: async (messages) => {
+        if (phaseOf(messages) !== 'write') return research(messages)
+        writes += 1
+        return turn([call('write_plan', { body: planFromBrief(briefOf(messages)).replaceAll('screen:screen-login', 'screen:missing') })])
+      }
+    })
+    assert.equal(writes, 2)
+    assert.equal(result.publish, false)
+    assert.match(result.message, /same plan and validation issues repeated/)
+    assert.ok(diagnostics.some((detail) => detail.includes('codes: unread-source')))
+    assert.ok(diagnostics.every((detail) => !detail.includes('screen:missing')))
+  })
+
+  it('limits changing writer corrections to three attempts and excludes superseded drafts', async () => {
+    let writes = 0
+    const result = await runPlanning({
+      input: prepared(), session: null, action: 'continue',
+      completeAgent: async (messages) => {
+        if (phaseOf(messages) !== 'write') return research(messages)
+        writes += 1
+        if (writes === 3) assert.ok(!JSON.stringify(messages).includes('missing-1'))
+        const body = planFromBrief(briefOf(messages)).replaceAll('screen:screen-login', `screen:missing-${writes}`)
+        return turn([call('write_plan', { body })])
+      }
+    })
+    assert.equal(writes, 3)
+    assert.equal(result.publish, false)
+    assert.match(result.message, /initial draft and two corrections/)
+    assert.match(result.message, /missing-3/)
+    assert.ok(result.session.planningEvidence?.some((entry) => entry.screenId === 'screen-login'))
+  })
+
+  it('supplies exact compiler graph and node scope IDs to the plan writer', async () => {
+    const input = prepared()
+    const expected = compileBlueprint(input, 'approved').model
+    let manifest: { graphTasks: { id: string; screenId: string | null; files: string[] }[]; screens: { id: string; nodeIds: string[] }[]; operationIds: string[] } | undefined
+    const result = await runPlanning({
+      input, session: null, action: 'continue',
+      completeAgent: async (messages) => {
+        if (phaseOf(messages) === 'write') {
+          const brief = briefOf(messages)
+          const serialized = brief.split('Scope manifest (compiler metadata, not read-source evidence):\n')[1]?.split('\n')[0]
+          assert.ok(serialized)
+          manifest = JSON.parse(serialized)
+          assert.match(brief, /does not authorize citations to unread sources/)
+        }
+        return research(messages)
+      }
+    })
+    assert.equal(result.code, 0, result.message)
+    assert.ok(manifest)
+    assert.deepEqual(manifest.graphTasks.map((task) => task.id), expected.graph.tasks.map((task) => task.id))
+    assert.deepEqual(manifest.graphTasks.find((task) => task.id === 'login-form')?.files, expected.graph.tasks.find((task) => task.id === 'login-form')?.files)
+    assert.ok(manifest.screens.find((screen) => screen.id === 'screen-login')?.nodeIds.includes('2:2'))
+    assert.ok(manifest.operationIds.includes('op-login'))
+  })
+
+  it('reports request sizes and elapsed times without including source content', async () => {
+    const input = prepared()
+    input.project.documents.push({ id: 'private-doc', name: 'Private document', text: 'PRIVATE_SOURCE_SENTINEL' })
+    const diagnostics: string[] = []
+    let clock = 0
+    const result = await runPlanning({
+      input, session: null, action: 'continue', now: () => clock,
+      onEvent: (event) => {
+        if (event.detail?.includes('provider request')) diagnostics.push(event.detail)
+      },
+      completeAgent: async (messages) => { clock += 7; return research(messages) }
+    })
+    assert.equal(result.code, 0, result.message)
+    assert.ok(diagnostics.some((detail) => /write: write \| provider request 1 \| \d+ serialized chars \| ~\d+ estimated tokens/.test(detail)))
+    assert.ok(diagnostics.some((detail) => /completed \| 7 ms elapsed/.test(detail)))
+    assert.ok(diagnostics.every((detail) => !detail.includes('PRIVATE_SOURCE_SENTINEL')))
+  })
+
+  it('rejects an oversized scope manifest before calling the writer without truncating it', async () => {
+    const input = prepared()
+    const first = await runPlanning({ input, session: null, action: 'continue', completeAgent: async (messages) => research(messages) })
+    assert.equal(first.code, 0, first.message)
+    const model = compileBlueprint(input, 'approved').model
+    model.graph.tasks[0]!.files = ['x'.repeat(400_000)]
+    let calls = 0
+    const result = await runPlanningHarness({
+      compileInput: input, model, knowledge: { schemaVersion: 1, entries: [] }, allowed: new Set(), skipHigh: false,
+      session: {
+        ...first.session,
+        planningElapsedMs: 0,
+        planningEvidence: first.session.planningEvidence?.filter((item) => item.batchId !== 'write'),
+        planningCheckpoint: { facts: first.session.planningCheckpoint!.facts }
+      },
+      completeAgent: async () => { calls += 1; return turn([]) }
+    })
+    assert.equal(calls, 0)
+    assert.equal(result.status, 'failed')
+    if (result.status === 'failed') assert.match(result.message, /planning brief is too large.*serialized characters; the limit is/)
+  })
+
   it('does not publish or call the model after cancellation', async () => {
     const controller = new AbortController()
     controller.abort()

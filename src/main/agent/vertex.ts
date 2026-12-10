@@ -99,7 +99,8 @@ export async function generateVertexAgentTurn(
   model: string,
   signal: AbortSignal,
   onChunk: () => void,
-  client: GoogleGenAI = createVertexClient()
+  client: GoogleGenAI = createVertexClient(),
+  options: { streamFunctionCallArguments?: boolean } = {}
 ): Promise<AgentTurn> {
   const request = agentContents(messages)
   const stream = await client.models.generateContentStream({
@@ -108,6 +109,7 @@ export async function generateVertexAgentTurn(
     config: {
       ...(request.systemInstruction ? { systemInstruction: request.systemInstruction } : {}),
       abortSignal: signal,
+      ...(options.streamFunctionCallArguments && tools.length > 0 ? { toolConfig: { functionCallingConfig: { streamFunctionCallArguments: true } } } : {}),
       ...(tools.length > 0 ? { tools: [{ functionDeclarations: tools.map((tool) => ({
         name: tool.function.name,
         description: tool.function.description,
@@ -123,9 +125,14 @@ export async function generateVertexAgentTurn(
   let content = ''
   const toolCalls: AgentToolCall[] = []
   const callsByProviderId = new Map<string, AgentToolCall>()
+  const pendingFields = new Map<AgentToolCall, Set<string>>()
+  const pendingCalls = new Set<AgentToolCall>()
+  let continuedCall: AgentToolCall | undefined
+  let finishReason: string | undefined
   let usage: AgentTurn['usage']
   for await (const chunk of stream) {
     onChunk()
+    if (chunk.candidates?.[0]?.finishReason) finishReason = chunk.candidates[0].finishReason
     const meta = chunk.usageMetadata
     if (meta && (typeof meta.promptTokenCount === 'number' || typeof meta.candidatesTokenCount === 'number' || typeof meta.cachedContentTokenCount === 'number')) {
       usage = {
@@ -139,19 +146,25 @@ export async function generateVertexAgentTurn(
       if (typeof part.text === 'string') content += part.text
       const call = part.functionCall
       if (!call) continue
-      const existing = call.id ? callsByProviderId.get(call.id) : undefined
+      if (!call.id && pendingCalls.size > 1) throw new Error('Vertex AI returned an ambiguous streamed tool continuation without a call ID.')
+      const existing = call.id ? callsByProviderId.get(call.id) : continuedCall
       const name = call.name || existing?.name
-      if (!name) continue
+      if (!name) {
+        if (call.partialArgs?.length || call.willContinue) throw new Error('Vertex AI returned streamed arguments without an associated tool call.')
+        continue
+      }
       const args: Record<string, string> = {}
       for (const [key, value] of Object.entries(call.args ?? {})) {
         if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') args[key] = String(value)
       }
+      let captured: AgentToolCall
       if (existing) {
         if (existing.name !== name) throw new Error(`Vertex AI reused function call ID ${call.id} for a different tool.`)
         Object.assign(existing.arguments, args)
         if (part.thoughtSignature) existing.thoughtSignature = part.thoughtSignature
+        captured = existing
       } else {
-        const captured: AgentToolCall = {
+        captured = {
           id: call.id || `vertex_call_${toolCalls.length + 1}`,
           name,
           arguments: args,
@@ -160,8 +173,28 @@ export async function generateVertexAgentTurn(
         toolCalls.push(captured)
         if (call.id) callsByProviderId.set(call.id, captured)
       }
+      const fields = pendingFields.get(captured) ?? new Set<string>()
+      for (const key of Object.keys(args)) fields.delete(key)
+      for (const partial of call.partialArgs ?? []) {
+        const key = partial.jsonPath?.match(/^\$\.([A-Za-z_][A-Za-z0-9_]*)$/)?.[1]
+          ?? partial.jsonPath?.match(/^\$\['([^']+)'\]$/)?.[1]
+          ?? partial.jsonPath?.match(/^\$\["([^"]+)"\]$/)?.[1]
+        const declaration = tools.find((tool) => tool.function.name === name)
+        if (!key || !declaration || !Object.hasOwn(declaration.function.parameters.properties, key)) throw new Error('Vertex AI returned an unsupported streamed argument path.')
+        if (typeof partial.stringValue !== 'string') throw new Error('Vertex AI returned a non-string streamed argument for a string tool parameter.')
+        if (Object.hasOwn(args, key)) throw new Error('Vertex AI returned both complete and partial values for the same argument.')
+        captured.arguments[key] = fields.has(key) ? `${captured.arguments[key] ?? ''}${partial.stringValue}` : partial.stringValue
+        if (partial.willContinue) fields.add(key)
+        else fields.delete(key)
+      }
+      pendingFields.set(captured, fields)
+      if (call.willContinue) pendingCalls.add(captured)
+      else pendingCalls.delete(captured)
+      continuedCall = call.willContinue ? captured : undefined
     }
   }
+  if (finishReason && finishReason !== 'STOP') throw new Error(`Vertex AI stopped before completing the response (${finishReason}). No tool call was accepted.`)
+  if (finishReason !== 'STOP' && (pendingCalls.size > 0 || [...pendingFields.values()].some((fields) => fields.size > 0))) throw new Error('Vertex AI ended with incomplete streamed tool arguments. No tool call was accepted.')
   return { content, toolCalls, ...(usage ? { usage } : {}) }
 }
 

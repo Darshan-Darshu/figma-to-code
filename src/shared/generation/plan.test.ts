@@ -70,6 +70,15 @@ Goal: Register the login screen route.
     assert.match(taskBreakdown, /## Frontend routing/)
     assert.match(taskBreakdown, /## Backend route handlers/)
     assert.match(taskBreakdown, /\[Canonical TODO\]\(implementation-plan\.md#route-login\)/)
+    const specification = renderPlanDocuments(model)['PROJECT_SPEC.md'] ?? ''
+    for (const label of screen.visibleText) assert.ok(specification.includes(label.text), `Canonical screen text missing: ${label.text}`)
+    assert.ok(specification.includes(screen.route!))
+    assert.equal(model.cursorPlan.includes('Password'), false)
+
+    const unknownTaskModel = { ...bundle.model, cursorPlan: createPlan('router configuration').replace(`graphTasks: [${graphTask.id}]`, 'graphTasks: [invented-task]') }
+    const unknownTask = validatePlan(unknownTaskModel, renderPlanDocuments(unknownTaskModel), input)
+    assert.equal(unknownTask.ok, false)
+    assert.match(unknownTask.message, /unknown generation task invented-task/)
 
     const oversizedModel = { ...bundle.model, cursorPlan: createPlan('x'.repeat(72_000)) }
     const oversized = validatePlan(oversizedModel, renderPlanDocuments(oversizedModel), input)

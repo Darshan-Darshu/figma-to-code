@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { acceptCursorPlan, cursorPlanError, emptyFacts, readCursorPlan, readPlanValidation } from './planning-tools.ts'
+import { acceptCursorPlan, cursorPlanDiagnostics, cursorPlanError, emptyFacts, executePlanningTool, planningToolState, readCursorPlan, readPlanValidation } from './planning-tools.ts'
+import { loginGenerationInput } from './login-fixture.ts'
 
 function behaviorPlan(): string {
   return `---
@@ -39,6 +40,57 @@ Goal: Returns the API error text.
 }
 
 describe('behavior plan parser', () => {
+  it('accepts split route, component and API tasks without copying screen labels or API contracts into each task', () => {
+    const plan = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n')
+      .replace('    content: Render the login form\n    status: pending', '    content: Register the login route\n    status: pending\n    category: frontend-route\n    scope:\n      screens: [login]\n      graphTasks: [login-route]')
+      .replace('    content: Call the login API\n    status: pending', '    content: Render the login form\n    status: pending\n    category: screen-component\n    scope:\n      screens: [login]\n      nodes: ["2:2"]\n      graphTasks: [login-form]')
+      .replace('Use: TextField and Button', 'Use: screen:login and the approved route /login')
+      .replace('Goal: Renders Email, Password, and Sign in.', 'Goal: The login route resolves to its screen.')
+      .replace('Use: POST /api/auth/login with email and password', 'Use: screen:login component specification and scoped field bindings')
+      .replace('Goal: Returns the API error text.', 'Goal: Renders Email, Password, and Sign in.')
+      .replaceAll('login-api', 'login-component')
+      .replace('---\n## Decisions', '  - id: login-api\n    behavior: login-submit\n    content: Submit login credentials\n    status: pending\n    category: api-client\n    scope:\n      operations: [login-operation]\n      graphTasks: [login-submit]\n---\n## Decisions')
+      .replace('## Validation', '### login-api\nDepends on: login-component\nUse: operation:login-operation canonical request and response contract\nFiles: src/auth/client.ts\nGoal: Submit credentials and return the documented response or error.\n## Validation')
+    const facts = emptyFacts()
+    facts.returned.add('screen:login')
+    facts.returned.add('operation:login-operation')
+    facts.screens.set('login', { route: '/login', frame: '', text: ['Email', 'Password', 'Sign in'] })
+    facts.operations.set('login-operation', { method: 'POST', path: '/api/auth/login', fields: ['email', 'password'] })
+    assert.equal(acceptCursorPlan(plan, facts, 'react', true), null)
+    assert.equal(readCursorPlan(plan)?.[0]?.goal.includes('Email'), false)
+    assert.deepEqual(readCursorPlan(plan)?.map((todo) => todo.category), ['frontend-route', 'screen-component', 'api-client'])
+    assert.equal(readCursorPlan(plan)?.[2]?.section.includes('/api/auth/login'), false)
+    const unread = emptyFacts()
+    assert.match(acceptCursorPlan(plan, unread, 'react', true) ?? '', /Refused source screen:login/)
+  })
+
+  it('bounds validation feedback even when an invalid candidate contains a very long identifier', () => {
+    const state = planningToolState(loginGenerationInput(), undefined, 'write', '', emptyFacts())
+    const body = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replace('id: login-form', `id: ${'x'.repeat(20_000)}`)
+    const result = executePlanningTool(state, 'write_plan', { body })
+    assert.equal(result.plan, undefined)
+    assert.equal(result.diagnostics?.length, 1)
+    assert.ok(result.text.length < 900)
+    assert.match(result.text, /diagnostic excerpt/)
+  })
+
+  it('preserves legacy whole-screen admission checks', () => {
+    const facts = emptyFacts()
+    facts.returned.add('screen:login')
+    facts.screens.set('login', { route: '/login', frame: '', text: ['Email', 'Password', 'Sign in'] })
+    const plan = behaviorPlan().replace('Use: TextField and Button', 'Use: screen:login').replace('Goal: Renders Email, Password, and Sign in.', 'Goal: Renders Email.')
+    assert.match(acceptCursorPlan(plan, facts, 'react') ?? '', /needs route \/login/)
+    assert.match(acceptCursorPlan(plan.replace('Use: screen:login', 'Use: screen:login /login'), facts, 'react') ?? '', /needs the visible text Password/)
+  })
+
+  it('reports independent source and policy issues together after structural validation', () => {
+    const facts = emptyFacts()
+    const plan = behaviorPlan().replace('Use: TextField and Button', 'Use: screen:unread-one and document:unread-two. npm install extra-package')
+    const diagnostics = cursorPlanDiagnostics(plan, facts, 'react')
+    assert.deepEqual(diagnostics.map((item) => item.code), ['unread-source', 'unread-source', 'package-install'])
+    assert.match(acceptCursorPlan(plan, facts, 'react') ?? '', /Refused source screen:unread-one/)
+  })
+
   it('accepts a behavior group and a read check', () => {
     const plan = behaviorPlan()
     assert.equal(cursorPlanError(plan), null)
@@ -162,5 +214,19 @@ Goal: E
     assert.match(cursorPlanError(unsupportedBackend) ?? '', /explicit file\/document evidence/)
     const evidencedBackend = unsupportedBackend.replace('      operations: [login-operation]', '      operations: [login-operation]\n      evidence: [file:src/server/routes.ts]')
     assert.equal(cursorPlanError(evidencedBackend), null)
+    const facts = emptyFacts()
+    assert.match(acceptCursorPlan(evidencedBackend, facts, 'react', true) ?? '', /Refused backend-handler evidence/)
+    facts.returned.add('file:src/server/routes.ts')
+    assert.equal(acceptCursorPlan(evidencedBackend, facts, 'react', true), null)
+    assert.match(cursorPlanError(scoped.replace('      graphTasks: [login-form]', '      graphTasks: []')) ?? '', /explicit graphTasks/)
+    assert.match(cursorPlanError(scoped.replace('category: screen-component', 'category: invented')) ?? '', /supported category/)
+    assert.match(cursorPlanError(scoped.replace('Files: src/auth/LoginForm.tsx', 'Files: src/auth/LoginForm.tsx, src/auth/Other.tsx')) ?? '', /optional test file/)
+    assert.match(cursorPlanError(scoped.replace('Depends on: login-form', 'Depends on: future-task')) ?? '', /earlier TODO/)
+
+    const state = planningToolState(loginGenerationInput(), undefined, 'write', '', facts)
+    const invalid = scoped.replace('Use: TextField and Button', `Use: ${Array.from({ length: 12 }, (_, index) => `screen:unread-${index}`).join(' ')}`)
+    const feedback = executePlanningTool(state, 'write_plan', { body: invalid })
+    assert.equal(feedback.diagnostics?.length, 8)
+    assert.match(feedback.text, /4 additional issues omitted/)
   })
 })

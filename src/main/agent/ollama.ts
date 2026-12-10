@@ -207,8 +207,9 @@ export async function completeBoundedGenerationAgent(messages: AgentMessage[], t
 
 export function planningWaitSettings(env: NodeJS.ProcessEnv = process.env): { firstByteMs: number; idleMs: number; deadlineMs: number; runMs: number } {
   const positive = (value: string | undefined, fallback: number) => value && Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : fallback
+  const provider = readAIProviderConfig(env)
   return {
-    firstByteMs: positive(env.PLANNING_FIRST_RESPONSE_TIMEOUT_MS, 60_000),
+    firstByteMs: positive(env.PLANNING_FIRST_RESPONSE_TIMEOUT_MS, provider.cloudProvider ? provider.vertexPlanningTimeoutMs : 60_000),
     idleMs: positive(env.PLANNING_IDLE_TIMEOUT_MS, 60_000),
     deadlineMs: positive(env.PLANNING_REQUEST_TIMEOUT_MS, 180_000),
     runMs: positive(env.PLANNING_RUN_TIMEOUT_MS, 600_000)
@@ -353,12 +354,16 @@ export async function completeAgentTurn(
     const controller = new AbortController()
     const started = Date.now()
     let sawResponse = false
+    let chunksReceived = 0
+    let firstChunkMs: number | undefined
     let timer = setTimeout(() => controller.abort(), Math.min(firstByteMs, deadlineMs))
     const onParentAbort = () => controller.abort()
     wait.signal?.addEventListener('abort', onParentAbort, { once: true })
     if (wait.signal?.aborted) controller.abort()
     const bump = () => {
       sawResponse = true
+      chunksReceived += 1
+      firstChunkMs ??= Date.now() - started
       clearTimeout(timer)
       const remaining = deadlineMs - (Date.now() - started)
       if (remaining <= 0) {
@@ -368,11 +373,13 @@ export async function completeAgentTurn(
       timer = setTimeout(() => controller.abort(), Math.min(idleMs, remaining))
     }
     try {
-      const turn = await untilAbort(generateVertexAgentTurn(messages, tools, provider.vertexTextModel, controller.signal, bump), controller.signal)
+      const turn = await untilAbort(generateVertexAgentTurn(messages, tools, provider.vertexTextModel, controller.signal, bump, undefined, {
+        streamFunctionCallArguments: wait.planning === true && tools.some((tool) => tool.function.name === 'write_plan')
+      }), controller.signal)
       if (!turn.content.trim() && turn.toolCalls.length === 0) return { content: '', toolCalls: [], message: 'Vertex AI did not return a generation tool call.', failed: true }
       return turn
     } catch (error) {
-      if (controller.signal.aborted) return { content: '', toolCalls: [], message: wait.planning || wait.generation ? wait.signal?.aborted ? `Vertex AI ${wait.planning ? 'planning' : 'generation'} request cancelled.` : `Vertex AI ${wait.planning ? 'planning' : 'generation'} request timed out (${Date.now() - started >= deadlineMs ? 'request deadline' : sawResponse ? 'idle response' : 'first response'}).` : 'Vertex AI took too long to respond.', failed: true, timedOut: true }
+      if (controller.signal.aborted) return { content: '', toolCalls: [], message: wait.planning || wait.generation ? wait.signal?.aborted ? `Vertex AI ${wait.planning ? 'planning' : 'generation'} request cancelled.` : `Vertex AI ${wait.planning ? 'planning' : 'generation'} request timed out (${Date.now() - started >= deadlineMs ? 'request deadline' : sawResponse ? 'idle response' : 'first response'}). ${chunksReceived > 0 ? `Received ${chunksReceived} stream chunks; first after ${firstChunkMs} ms.` : 'No stream chunks received.'}` : 'Vertex AI took too long to respond.', failed: true, timedOut: true }
       return { content: '', toolCalls: [], message: vertexErrorMessage(error), failed: true }
     } finally {
       clearTimeout(timer)

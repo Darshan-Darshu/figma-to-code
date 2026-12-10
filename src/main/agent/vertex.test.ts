@@ -6,7 +6,7 @@ import { designAssetUrl } from '../figma/design-url.ts'
 import { completeAgentTurn, completePlanningAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
 import { setVertexClientFactoryForTesting } from './vertex.ts'
 
-const envKeys = ['CLOUD_PROVIDER', 'VERTEX_AI_PROJECT', 'VERTEX_AI_LOCATION', 'VERTEX_AI_TEXT_MODEL', 'VERTEX_AI_VISION_MODEL', 'VERTEX_AI_EMBEDDING_MODEL', 'VERTEX_AI_PLANNING_TIMEOUT_MS'] as const
+const envKeys = ['CLOUD_PROVIDER', 'VERTEX_AI_PROJECT', 'VERTEX_AI_LOCATION', 'VERTEX_AI_TEXT_MODEL', 'VERTEX_AI_VISION_MODEL', 'VERTEX_AI_EMBEDDING_MODEL', 'VERTEX_AI_PLANNING_TIMEOUT_MS', 'PLANNING_FIRST_RESPONSE_TIMEOUT_MS'] as const
 
 interface FakeModels {
   generateContent?: (request: Record<string, unknown>) => Promise<unknown>
@@ -15,6 +15,90 @@ interface FakeModels {
 }
 
 describe('Vertex AI provider', () => {
+  it('streams and losslessly assembles large planning tool arguments', async (context) => {
+    let request: Record<string, unknown> = {}
+    const body = '---\ntaskSchemaVersion: 2\n---\n# A "quoted" plan\nC:\\work\n'
+    useCloud(context, { generateContentStream: async function* (input) {
+      request = input
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'plan', name: 'write_plan', willContinue: true, partialArgs: [{ jsonPath: '$.body', stringValue: body.slice(0, 19), willContinue: true }] }, thoughtSignature: 'plan-signature' }] } }] }
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'plan', willContinue: false, partialArgs: [{ jsonPath: '$.body', stringValue: body.slice(19), willContinue: false }] } }] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Write the plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'Markdown.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
+    assert.equal(result.failed, undefined)
+    assert.deepEqual(result.toolCalls, [{ id: 'plan', name: 'write_plan', arguments: { body }, thoughtSignature: 'plan-signature' }])
+    assert.deepEqual((request.config as { toolConfig: unknown }).toolConfig, { functionCallingConfig: { streamFunctionCallArguments: true } })
+  })
+
+  it('rejects an incomplete streamed plan instead of dispatching its partial body', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ content: { parts: [{ functionCall: { name: 'write_plan', willContinue: true, partialArgs: [{ jsonPath: '$.body', stringValue: '# Partial', willContinue: true }] } }] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Write the plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'Markdown.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
+    assert.equal(result.failed, true)
+    assert.equal(result.toolCalls.length, 0)
+    assert.match(result.message ?? '', /incomplete streamed tool arguments/)
+  })
+
+  it('accepts a terminal STOP as completion of continued argument fragments', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'plan', name: 'write_plan', willContinue: true, partialArgs: [{ jsonPath: '$.body', stringValue: '# Complete plan', willContinue: true }] } }] } }] }
+      yield { candidates: [{ finishReason: 'STOP', content: { parts: [] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Write the plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'Markdown.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
+    assert.equal(result.failed, undefined)
+    assert.equal(result.toolCalls[0]?.arguments.body, '# Complete plan')
+  })
+
+  it('retains the initial provider call ID when continuation fragments omit it', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'plan', name: 'write_plan', willContinue: true, partialArgs: [{ jsonPath: '$.body', stringValue: '# Full ', willContinue: true }] } }] } }] }
+      yield { candidates: [{ content: { parts: [{ functionCall: { willContinue: true, partialArgs: [{ jsonPath: '$.body', stringValue: 'plan', willContinue: true }] } }] } }] }
+      yield { candidates: [{ finishReason: 'STOP', content: { parts: [] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Write the plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'Markdown.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
+    assert.equal(result.failed, undefined)
+    assert.deepEqual(result.toolCalls, [{ id: 'plan', name: 'write_plan', arguments: { body: '# Full plan' } }])
+  })
+
+  it('rejects token-limited tool output even when argument continuation flags are absent', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ functionCall: { name: 'write_plan', args: { body: '# Truncated plan' } } }] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Write the plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'Markdown.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
+    assert.equal(result.failed, true)
+    assert.equal(result.toolCalls.length, 0)
+    assert.match(result.message ?? '', /MAX_TOKENS/)
+  })
+
+  it('keeps explicitly continued idless arguments together without merging the next same-name call', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ content: { parts: [{ functionCall: { name: 'write_plan', willContinue: true, partialArgs: [{ jsonPath: '$["body"]', stringValue: 'First ', willContinue: true }] } }] } }] }
+      yield { candidates: [{ content: { parts: [{ functionCall: { willContinue: false, partialArgs: [{ jsonPath: '$["body"]', stringValue: 'plan', willContinue: false }] } }] } }] }
+      yield { candidates: [{ content: { parts: [{ functionCall: { name: 'write_plan', args: { body: 'Second plan' } } }] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Write the plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'Markdown.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
+    assert.equal(result.failed, undefined)
+    assert.deepEqual(result.toolCalls.map((call) => call.arguments.body), ['First plan', 'Second plan'])
+    assert.equal(new Set(result.toolCalls.map((call) => call.id)).size, 2)
+  })
+
+  it('rejects unsupported streamed argument paths without accepting a tool call', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ content: { parts: [{ functionCall: { name: 'write_plan', partialArgs: [{ jsonPath: '$.body.nested', stringValue: 'Invalid' }] } }] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Write the plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'Markdown.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
+    assert.equal(result.failed, true)
+    assert.equal(result.toolCalls.length, 0)
+    assert.match(result.message ?? '', /unsupported streamed argument path/)
+  })
+
   it('preserves separate same-name calls, merges only explicit-ID fragments, and batches matching results', async (context) => {
     const requests: Record<string, unknown>[] = []
     useCloud(context, { generateContentStream: async function* (request) {
@@ -56,6 +140,61 @@ describe('Vertex AI provider', () => {
     assert.equal(turn.failed, true)
     assert.equal(turn.timedOut, true)
     assert.match(turn.message ?? '', /Vertex AI planning request timed out.*request deadline/)
+  })
+
+  it('allows the first planning chunk after sixty seconds within the request deadline', async (context) => {
+    context.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let streamStarted!: () => void
+    const started = new Promise<void>((resolve) => { streamStarted = resolve })
+    useCloud(context, { generateContentStream: async function* () {
+      streamStarted()
+      await new Promise((resolve) => setTimeout(resolve, 61_000))
+      yield { candidates: [{ content: { parts: [{ text: 'Plan ready.' }] } }] }
+    } })
+    delete process.env.PLANNING_FIRST_RESPONSE_TIMEOUT_MS
+    const pending = completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [])
+    await started
+    context.mock.timers.tick(61_000)
+    const result = await pending
+    assert.equal(result.failed, undefined)
+    assert.equal(result.content, 'Plan ready.')
+  })
+
+  it('preserves an explicit first-response override for planning', async (context) => {
+    useCloud(context, { generateContentStream: async () => new Promise(() => {}) })
+    process.env.PLANNING_FIRST_RESPONSE_TIMEOUT_MS = '5'
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [])
+    assert.equal(result.timedOut, true)
+    assert.match(result.message ?? '', /first response/)
+  })
+
+  it('caps the planning wait at the caller remaining deadline', async (context) => {
+    useCloud(context, { generateContentStream: async () => new Promise(() => {}) })
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [], fetch, { firstByteMs: 100, deadlineMs: 10 })
+    assert.equal(result.timedOut, true)
+    assert.match(result.message ?? '', /request deadline/)
+    assert.match(result.message ?? '', /No stream chunks received/)
+  })
+
+  it('keeps the idle planning timeout after the first chunk', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ content: { parts: [{ text: 'Starting.' }] } }] }
+      await new Promise(() => {})
+    } })
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [], fetch, { firstByteMs: 100, idleMs: 5, deadlineMs: 100 })
+    assert.equal(result.timedOut, true)
+    assert.match(result.message ?? '', /idle response/)
+    assert.match(result.message ?? '', /Received 1 stream chunks; first after \d+ ms/)
+  })
+
+  it('cancels a planning request while waiting for the first chunk', async (context) => {
+    useCloud(context, { generateContentStream: async () => new Promise(() => {}) })
+    const controller = new AbortController()
+    const pending = completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], [], fetch, { signal: controller.signal })
+    controller.abort()
+    const result = await pending
+    assert.equal(result.failed, true)
+    assert.match(result.message ?? '', /planning request cancelled/)
   })
 
   it('routes JSON planning and annotation through Vertex without calling Ollama', async (context) => {
@@ -122,6 +261,7 @@ describe('Vertex AI provider', () => {
     assert.deepEqual(agent.usage, { prompt: 11, completion: 4, cached: 2 })
     assert.deepEqual(agent.toolCalls[0], { id: 'vertex_call_1', name: 'read_file', arguments: { path: 'src/App.tsx' }, thoughtSignature: 'vertex-thought-signature' })
     assert.equal((requests[1]?.config as { tools?: unknown[] }).tools?.length, 1)
+    assert.equal((requests[1]?.config as { toolConfig?: unknown }).toolConfig, undefined)
 
     await completeAgentTurn([
       ...messages,

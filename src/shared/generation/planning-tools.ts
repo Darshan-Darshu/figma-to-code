@@ -65,7 +65,7 @@ const NOTE_TOOL = tool('report_note', 'End this research step with at most five 
   text: stringParam('Short note for the lead.')
 }, ['text'])
 
-const WRITE_TOOL = tool('write_plan', 'Write the Cursor plan markdown. Copy the visible text, routes, and API fields from the facts. Cite only sources a read tool returned.', {
+const WRITE_TOOL = tool('write_plan', 'Write scoped Cursor plan markdown. Use concise canonical source references and file outcomes, not copies of whole screens or API contracts. Cite only sources a read tool returned. Correct the reported validation issues together.', {
   body: stringParam('The full markdown plan, including frontmatter.')
 }, ['body'])
 
@@ -125,6 +125,7 @@ export interface PlanningToolResult {
   note?: string
   ask?: string
   plan?: string
+  diagnostics?: PlanDiagnostic[]
 }
 
 export function planningToolState(
@@ -204,59 +205,75 @@ function reportNote(state: PlanningToolState, text: string): PlanningToolResult 
 
 function writePlan(state: PlanningToolState, body: string): PlanningToolResult {
   const framework = state.input.project.plan.framework ?? ''
-  const error = acceptCursorPlan(body, state.facts, framework, true)
-  if (error) return { text: error }
+  const diagnostics = cursorPlanDiagnostics(body, state.facts, framework, true)
+  if (diagnostics.length > 0) {
+    const shown = diagnostics.slice(0, 8).map((item) => ({ ...item, message: item.message.length > 600 ? `${item.message.slice(0, 600)} [diagnostic excerpt]` : item.message }))
+    return { text: `Plan rejected. Correct these issues together:\n${shown.map((item) => `[${item.code}] ${item.message}`).join('\n')}${diagnostics.length > shown.length ? `\n${diagnostics.length - shown.length} additional issues omitted.` : ''}`, diagnostics: shown }
+  }
   state.plan = body.trim()
   return { text: 'Plan written.', plan: state.plan }
 }
 
+export interface PlanDiagnostic {
+  code: string
+  message: string
+}
+
 export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framework: string, requireVersion2 = false): string | null {
+  return cursorPlanDiagnostics(markdown, facts, framework, requireVersion2)[0]?.message ?? null
+}
+
+export function cursorPlanDiagnostics(markdown: string, facts: PlanningFacts, framework: string, requireVersion2 = false): PlanDiagnostic[] {
+  const blocked = (code: string, message: string): PlanDiagnostic[] => [{ code, message }]
   const parsed = parseFrontmatter(markdown)
-  if ('error' in parsed) return parsed.error
-  if (requireVersion2 && parsed.taskSchemaVersion !== 2) return 'New plans must use taskSchemaVersion: 2 with categorized, scoped TODOs.'
+  if ('error' in parsed) return blocked('schema', parsed.error)
+  if (requireVersion2 && parsed.taskSchemaVersion !== 2) return blocked('schema-version', 'New plans must use taskSchemaVersion: 2 with categorized, scoped TODOs.')
   const blocks = planSections(parsed.body)
-  if (!blocks.some((block) => block.title === 'Decisions')) return 'The plan needs a Decisions section.'
-  if (!blocks.some((block) => block.title === 'Tests')) return 'The plan needs a Tests section.'
-  if (!isBehaviorPlan(parsed.body)) return 'The plan must group file todos under Behavior sections.'
+  if (!blocks.some((block) => block.title === 'Decisions')) return blocked('decisions', 'The plan needs a Decisions section.')
+  if (!blocks.some((block) => block.title === 'Tests')) return blocked('tests', 'The plan needs a Tests section.')
+  if (!isBehaviorPlan(parsed.body)) return blocked('behaviors', 'The plan must group file todos under Behavior sections.')
   const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
-  if ('error' in analyzed) return analyzed.error
+  if ('error' in analyzed) return blocked('behavior-structure', analyzed.error)
+  const diagnostics: PlanDiagnostic[] = []
   for (const todo of analyzed.todos) {
-    for (const source of todo.evidence) if (!sourceSeen(facts.returned, source)) return `Refused backend-handler evidence ${source}. Read it before planning local handler work.`
+    for (const source of todo.evidence) if (!sourceSeen(facts.returned, source)) diagnostics.push({ code: 'unread-backend-evidence', message: `Refused backend-handler evidence ${source}. Read it before planning local handler work.` })
   }
   const validation = readPlanValidation(markdown)
-  if ('error' in validation) return validation.error
-  const decisionError = validationDecisionError(parsed.body, validation.checks)
-  if (decisionError) return decisionError
+  if ('error' in validation) diagnostics.push({ code: 'validation', message: validation.error })
+  else {
+    const decisionError = validationDecisionError(parsed.body, validation.checks)
+    if (decisionError) diagnostics.push({ code: 'validation-decision', message: decisionError })
+  }
   const steps = analyzed.steps
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''
-  if (!/^[-*] /m.test(tests)) return 'The Tests section needs a check.'
+  if (!/^[-*] /m.test(tests)) diagnostics.push({ code: 'tests', message: 'The Tests section needs a check.' })
   const cited = citations(markdown)
   for (const id of cited) {
-    if (!sourceSeen(facts.returned, id)) return `Refused source ${id}. Read it before citing it.`
+    if (!sourceSeen(facts.returned, id)) diagnostics.push({ code: 'unread-source', message: `Refused source ${id}. Read it before citing it.` })
   }
-  for (const id of cited) {
+  for (const id of parsed.taskSchemaVersion === 2 ? [] : cited) {
     const screenId = id.startsWith('screen:') ? id.slice('screen:'.length) : ''
     const screen = screenId ? facts.screens.get(screenId) : undefined
     if (screen) {
       const section = steps.find((block) => block.text.includes(id) || block.title.includes(screenId))?.text ?? markdown
-      if (screen.route && !section.includes(screen.route)) return `The ${screenId} section needs route ${screen.route}.`
+      if (screen.route && !section.includes(screen.route)) diagnostics.push({ code: 'screen-route', message: `The ${screenId} section needs route ${screen.route}.` })
       for (const label of screen.text) {
-        if (label && !section.includes(label)) return `The ${screenId} section needs the visible text ${label}.`
+        if (label && !section.includes(label)) diagnostics.push({ code: 'screen-label', message: `The ${screenId} section needs the visible text ${label}.` })
       }
     }
     const operationId = id.startsWith('operation:') ? id.slice('operation:'.length) : ''
     const operation = operationId ? facts.operations.get(operationId) : undefined
     if (operation) {
       const section = markdown
-      if (!section.includes(operation.method) || !section.includes(operation.path)) return `The ${operationId} section needs ${operation.method} ${operation.path}.`
+      if (!section.includes(operation.method) || !section.includes(operation.path)) diagnostics.push({ code: 'operation-contract', message: `The ${operationId} section needs ${operation.method} ${operation.path}.` })
       for (const field of operation.fields) {
-        if (!section.includes(field)) return `The ${operationId} section needs field ${field}.`
+        if (!section.includes(field)) diagnostics.push({ code: 'operation-field', message: `The ${operationId} section needs field ${field}.` })
       }
     }
   }
-  if (framework && namesOtherFramework(markdown, framework)) return `The framework stays ${framework}.`
-  if (/npm install\s+\S/i.test(markdown)) return 'Planning cannot add a package.'
-  return null
+  if (framework && namesOtherFramework(markdown, framework)) diagnostics.push({ code: 'framework', message: `The framework stays ${framework}.` })
+  if (/npm install\s+\S/i.test(markdown)) diagnostics.push({ code: 'package-install', message: 'Planning cannot add a package.' })
+  return diagnostics
 }
 
 export function readTaskSchemaVersion(markdown: string): number | null {
