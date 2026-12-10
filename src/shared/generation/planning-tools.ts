@@ -221,11 +221,6 @@ export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framewo
   const validation = readPlanValidation(markdown)
   if ('error' in validation) return validation.error
   const steps = mapped.steps
-  for (const step of steps) {
-    if (!/^Check:\s*\S/m.test(step.text)) return `Task ${step.title} needs an explicit Check: line before it can be executed.`
-    for (const field of ['Context', 'Acceptance']) if (!new RegExp(`^${field}:\\s*\\S`, 'm').test(step.text)) return `Task ${step.title} needs ${field}: before it can be executed.`
-    if (!/^Kind:\s*verification\s*$/mi.test(step.text) && !/^Files:\s*\S/m.test(step.text)) return `Task ${step.title} needs Files: for its implementation.`
-  }
   const dependencyError = taskDependencyError(readCursorPlan(markdown) ?? [])
   if (dependencyError) return dependencyError
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''

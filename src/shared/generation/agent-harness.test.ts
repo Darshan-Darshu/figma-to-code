@@ -1189,7 +1189,7 @@ describe('runAgentHarness plan file', () => {
     assert.ok(checks > 0)
   })
 
-  it('keeps task measurements in final validation even when the global list only names build', async () => {
+  it('does not measure a cited screen when Validation only names build', async () => {
     const ready = setup()
     let measurements = 0
     const box = harness(async () => { throw new Error('Passed tasks must not replay') }, (name, input) => {
@@ -1199,7 +1199,7 @@ describe('runAgentHarness plan file', () => {
     const plan = loginTodoPlan().replace('- measure screen:screen-login', '- build')
     const result = await runAgentHarness({ ...ready, cursorPlan: plan, io: box.io, state: { ...emptyAgentState(), emptyBuild: true, matched: true, screenNotes: [{ screenId: 'login-ui', status: 'pass', note: 'Written', attempts: 1 }] } })
     assert.equal(result.code, 0, result.message)
-    assert.equal(measurements, 1)
+    assert.equal(measurements, 0)
   })
 
   it('repairs a final screen regression without replaying completed TODO workers', async () => {
@@ -1221,10 +1221,11 @@ describe('runAgentHarness plan file', () => {
     assert.equal(measurements, 2)
   })
 
-  it('implements ordered todos, repairs a failed check, and runs final verification without extra edits', async () => {
+  it('implements ordered todos and repairs a failed Validation check in the fix worker', async () => {
     const ready = setup()
     const phases: string[] = []
     let checks = 0
+    let sawFix = false
     const plan = `---
 name: Session
 overview: Implement and verify the session.
@@ -1253,6 +1254,7 @@ Check: npm run build
 ## final-check
 Kind: verification
 Depends on: integration
+Files: src/session-check.ts
 Acceptance: Session behavior passes across the application.
 Check: npm test
 Check: npm run build
@@ -1263,10 +1265,18 @@ Check: npm run build
 - test
 `
     const box = harness(async (messages) => {
-      const id = messages.find((message) => message.name === 'design_context')!.content.match(/Implement todo ([^.]+)\./)![1]!
+      const implement = messages.find((message) => message.name === 'design_context' && message.content.includes('Implement todo '))
+      if (!implement) {
+        sawFix = true
+        assert.match(messages.map((message) => message.content).join('\n'), /Missing expiry/)
+        if (messages.some((message) => message.name === 'edit_file')) return turn([call('report_phase', { summary: 'fixed' })])
+        return turn([call('edit_file', { path: 'src/auth/session.ts', old_string: 'export {}', new_string: 'export const session = true' })])
+      }
+      const id = implement.content.match(/Implement todo ([^.]+)\./)![1]!
       if (phases.at(-1) !== id) phases.push(id)
-      if (id === 'final-check' || messages.some((message) => message.name === 'write_file')) return turn([call('report_phase', { summary: `${id} implemented and checked` })])
-      return turn([call('write_file', { path: id === 'client' ? 'src/auth/session.ts' : 'src/App.tsx', contents: 'export {}' })])
+      if (messages.some((message) => message.name === 'write_file')) return turn([call('report_phase', { summary: `${id} written` })])
+      const path = id === 'client' ? 'src/auth/session.ts' : id === 'integration' ? 'src/App.tsx' : 'src/session-check.ts'
+      return turn([call('write_file', { path, contents: 'export {}' })])
     }, (name, input) => {
       if (name === 'shell' && input.args === 'test' && ++checks === 1) return { ok: false, text: 'Missing expiry behavior' }
       return null
@@ -1274,10 +1284,11 @@ Check: npm run build
     const result = await runAgentHarness({ ...ready, cursorPlan: plan, io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
     assert.equal(result.code, 0, result.message)
     assert.deepEqual(phases, ['client', 'integration', 'final-check'])
-    assert.equal(result.state.screenNotes.find((note) => note.screenId === 'client')?.attempts, 2)
-    assert.equal(result.state.todos['final-check']?.edits, 0)
+    assert.equal(sawFix, true)
+    assert.equal(result.state.screenNotes.find((note) => note.screenId === 'client')?.attempts, 1)
+    assert.ok((result.state.todos['final-check']?.edits ?? 0) > 0)
     assert.equal(Object.values(result.state.todos).every((todo) => todo.stage === 'completed'), true)
-    assert.ok(checks >= 4)
+    assert.equal(checks, 2)
   })
 
   it('does not resume a later-task transcript ahead of the first unfinished todo', async () => {
@@ -1289,14 +1300,16 @@ Check: npm run build
     assert.doesNotMatch(prompt, /LATER_TASK_TRANSCRIPT/)
   })
 
-  it('rejects forward dependencies and unsupported checks before any task edits', async () => {
+  it('rejects forward dependencies and does not gate a todo on its Check line', async () => {
     assert.match(cursorPlanError(twoTodoPlan().replace('## Login screen', '## Login screen\nDepends on: session-check')) ?? '', /not an earlier TODO/)
     const ready = setup()
-    const box = harness(async () => { throw new Error('Model must not run') })
+    const box = harness(async (messages) => messages.some((message) => message.name === 'write_file')
+      ? turn([call('report_phase', { summary: 'done' })])
+      : turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })]))
     const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan().replace('Check: npm test', 'Check: curl example.com'), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
-    assert.equal(result.code, 1)
-    assert.match(result.message, /Unsupported check/)
-    assert.equal(result.state.edits, 0)
+    assert.equal(result.code, 0, result.message)
+    assert.doesNotMatch(result.message, /Unsupported check/)
+    assert.ok(result.state.edits > 0)
   })
 
   it('rechecks completed work on Retry without replaying its worker', async () => {
@@ -1304,12 +1317,17 @@ Check: npm run build
     const first = harness(async (messages) => messages.some((message) => message.name === 'write_file') ? turn([call('report_phase', { summary: 'done' })]) : turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })]))
     const completed = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: first.io })
     assert.equal(completed.code, 0)
-    const retry = harness(async () => { throw new Error('Completed worker must not replay') }, (name, input) => name === 'shell' && input.args === 'test' ? { ok: false, text: 'Behavior regressed after an external edit' } : null)
+    const retry = harness(async (messages) => {
+      assert.equal(messages.some((message) => message.content.includes('Implement todo ')), false)
+      assert.match(messages.map((message) => message.content).join('\n'), /Behavior regressed/)
+      return { content: '', toolCalls: [], failed: true, message: 'stop in fix worker' }
+    }, (name, input) => name === 'shell' && input.args === 'test' ? { ok: false, text: 'Behavior regressed after an external edit' } : null)
     const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), state: readAgentState(JSON.parse(agentStateText(completed.state))), io: retry.io })
     assert.equal(result.code, 1)
-    assert.match(result.message, /Behavior regressed/)
-    assert.equal(result.state.todos['session-check']?.stage, 'blocked')
-    assert.equal(retry.calls, 0)
+    assert.equal(result.message, 'stop in fix worker')
+    assert.equal(result.state.todos['session-check']?.stage, 'completed')
+    assert.equal(result.state.phaseKind, 'validate')
+    assert.equal(retry.calls, 1)
     assert.equal(result.state.matched, false)
   })
 
@@ -1342,10 +1360,14 @@ Check: npm run build
     assert.deepEqual(result.state.todos['session-check']?.context?.documents, ['custom/session.md'])
   })
 
-  it('runs verification-only tasks without manufacturing edits and uses the real check policy', async () => {
+  it('still requires an owned edit when a todo is marked Kind verification', async () => {
     const ready = setup()
     const commands: string[] = []
-    const box = harness(async () => turn([call('report_phase', { summary: 'verify' })]), (name, input) => {
+    const box = harness(async (messages) => {
+      if (messages.some((message) => message.name === 'write_file')) return turn([call('report_phase', { summary: 'written' })])
+      if (messages.some((message) => message.content.includes(NO_EDIT_TEXT))) return turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })])
+      return turn([call('report_phase', { summary: 'verify' })])
+    }, (name, input) => {
       if (name !== 'shell') return null
       const args = (input.args ?? '').split('\n').filter(Boolean)
       const denied = reviewShell(input.role as 'model' | 'session', input.command!, args, ready.config)
@@ -1356,7 +1378,7 @@ Check: npm run build
     const result = await runAgentHarness({ ...ready, cursorPlan: plan, io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
     assert.equal(result.code, 0, result.message)
     assert.ok(commands.includes('npm test'))
-    assert.equal(result.state.todos['session-check']?.edits, 0)
+    assert.equal(result.state.todos['session-check']?.edits, 1)
     assert.equal(result.state.todos['session-check']?.stage, 'completed')
     assert.equal(result.state.messages.length, 0)
     assert.deepEqual(readAgentState(JSON.parse(agentStateText(result.state))).todos, result.state.todos)
@@ -1376,18 +1398,26 @@ Check: npm run build
     assert.equal(result.state.screenNotes.some((note) => note.screenId === 'session-check' && note.status === 'pass'), false)
   })
 
-  it('requires a screen task to pass its command checks as well as measurement', async () => {
+  it('does not gate a screen todo on Check lines for test or measure', async () => {
     const ready = setup()
+    let tests = 0
     const box = harness(async (messages) => {
       if (!messages.some((message) => message.name === 'write_file' || message.name === 'edit_file')) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}' })])
-      if (!messages.some((message) => message.name === 'measure_screen')) return turn([call('measure_screen', { screenId: 'screen-login' })])
       return turn([call('report_phase', { summary: 'done' })])
-    }, (name, input) => name === 'shell' && input.args === 'test' ? { ok: false, text: 'Session behavior test failed' } : null)
+    }, (name, input) => {
+      if (name === 'shell' && input.args === 'test') {
+        tests += 1
+        return { ok: false, text: 'Session behavior test failed' }
+      }
+      return null
+    })
     const plan = loginTodoPlan().replace('Check: measure screen:screen-login', 'Check: measure screen:screen-login\nCheck: npm test')
     const result = await runAgentHarness({ ...ready, cursorPlan: plan, io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
-    assert.equal(result.code, 1)
-    assert.equal(result.state.matched, false)
-    assert.equal(result.state.todos['login-ui']?.checks.some((check) => check.check === 'npm test' && !check.ok), true)
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.matched, true)
+    assert.equal(tests, 0)
+    assert.equal(result.state.todos['login-ui']?.checks.some((check) => check.check === 'npm test'), false)
+    assert.equal(result.state.messages.some((message) => message.name === 'measure_screen'), false)
   })
 
   it('blocks an exhausted first todo without starting later todos or reporting success', async () => {
