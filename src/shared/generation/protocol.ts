@@ -1,6 +1,7 @@
 export type RunMode = 'idle' | 'running' | 'needs_you' | 'blocked' | 'stuck' | 'verified' | 'stopped'
 export type TaskVisualState = 'waiting' | 'active' | 'written' | 'repairing' | 'verified' | 'blocked'
 export type TraceTone = 'note' | 'edit' | 'check' | 'screenshot' | 'thinking' | 'tool' | 'command' | 'measure'
+export type TodoStage = 'pending' | 'understanding' | 'implementing' | 'validating' | 'repairing' | 'completed' | 'blocked'
 
 export interface GenerationEvent {
   kind: 'status' | 'tasks' | 'task' | 'trace' | 'question' | 'feed'
@@ -22,6 +23,9 @@ export interface GenerationEvent {
   target?: string
   blueprint?: string
   budgetExhausted?: boolean
+  restartRequired?: boolean
+  stage?: TodoStage
+  artifactId?: string
 }
 
 export type ToolCode = 'ok' | 'rejected' | 'not_found' | 'ambiguous' | 'timeout' | 'crash' | 'failed'

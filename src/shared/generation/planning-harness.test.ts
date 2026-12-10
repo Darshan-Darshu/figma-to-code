@@ -79,6 +79,9 @@ function planFromBrief(brief: string): string {
     `## ${step.id} ${step.title}`,
     '',
     step.read ? `Read: ${step.read}` : 'Read: the attached source.',
+    `Context: docs/PROJECT_SPEC.md ${step.read}`,
+    'Files: src/App.tsx',
+    `Acceptance: ${step.line}`,
     step.line,
     operationLine,
     step.read.startsWith('screen:') ? `Check: measure ${step.read}.` : 'Check: npm run build.'

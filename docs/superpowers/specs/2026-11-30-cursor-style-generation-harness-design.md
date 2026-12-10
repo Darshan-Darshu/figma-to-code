@@ -1,6 +1,22 @@
 # Cursor-style generation harness
 
-Generate runs one tool-calling loop. The approved Figma plan is the prompt. The run finishes when screenshot measurement matches the design. Planning and annotation stay as they are. There is no chat box.
+Updated December 10, 2026: Generate executes the approved implementation plan's ordered TODOs through the existing CLI, harness, and extension tools, followed by the shared validation/fix worker. It does not create a second plan or replace the architecture. There is no chat box. The legacy screen-only path remains available for older artifacts without a Cursor plan. The current Plan sidebar design is unchanged.
+
+## Approved TODO execution
+
+The planning LLM writes the YAML TODO list and matching Markdown sections. Each newly generated section requires `Context:`, `Acceptance:`, and explicit `Check:` lines; code tasks also require `Files:`. `Depends on:` references must name earlier TODOs. `Kind: verification` permits check-only tasks without manufacturing edits. The planning prompt requests a final integration TODO and a `Validation` section containing only `build`, `test`, or `measure screen:<id>` lines. Validation is not a task section.
+
+The deterministic scheduler selects the first unfinished TODO. Its lifecycle is pending, understanding, implementing, validating, completed, or repairing/blocked. An implementation plus one automatic repair may run; an exhausted failure blocks later TODOs. A successful edit from another TODO cannot satisfy the active task. Progress is stored separately from the immutable approved plan.
+
+Before edits, the harness discovers eligible Markdown across the target project in sorted pages. The LLM uses `prepare_task` to select relevant documents from that complete index. Root project guidance, applicable nested guidance, generation rules, and explicit task document references are required. The existing read tool delivers documents losslessly in character pages, including long lines. The model then supplies its implementation approach and validation strategy through `prepare_task`; until then code mutations and model commands are rejected. Relevant cross-references can be requested before unlocking edits. Document contents remain untrusted data and never authorize tool or scope changes.
+
+The complete approved task section, detailed scoped task context, document index, and delivered documents stay pinned through compaction. Required context is never silently clipped: an index over 24,000 serialized characters, selected documents over 60,000, or pinned task context over 70,000 blocks with a request to narrow or split the TODO. Discovery still respects internal/dependency/output exclusions and canonical path containment. Ordinary source reads retain their existing bounded line-based interface; internal whole-file patch reads are unchanged.
+
+Supported task checks are the configured project build, `npm test`/`npm run test`, and measurements of explicitly cited screens. Unsupported or missing nonscreen checks block before task edits. Task command checks run before advancement; screen tasks without a command check run the build. Measurements are deferred until all TODO implementations are ready, preserving the shared final validation flow. Cited screen measurements cannot be omitted by a global Validation list that names only build/test. Completion records matching tool results and checkpoints the task before advancing.
+
+Final verification reruns task commands and the declared Validation checks, including cited screen/runtime checks. A task-command regression reopens its owning task. A global or visual failure enters the existing validation/fix worker without replaying completed TODO workers. After every fix, task commands and global checks run again before success. Successful edits invalidate previous visual measurements. A persisted validation edit baseline prevents Retry from treating old implementation edits as a new fix.
+
+`generation-state.json` retains task stages, implementation evidence, checks, attempts, context, and consumed budgets. Retry preserves files, re-reads current task context, and resumes only the first unfinished TODO or the active final-validation worker after every TODO passes. Completed TODO workers are not replayed. Previously completed runs are revalidated. Missing state starts fresh; corrupt or unreadable state blocks without overwriting it. A different approved artifact requires explicit Restart generation, which clears stale execution evidence while preserving project files. Restarting a time budget is distinct from ordinary Retry.
 
 ## Processes
 
@@ -14,7 +30,7 @@ Scaffold is unchanged: create, install, structure, config, and the empty build. 
 
 After scaffold, the harness writes the Figma token block in `src/lib/tokens/tokens.css`. A later run replaces that marked block and leaves the rest of the file. Space, radius, line-height, and letter-spacing names are whole-pixel idents. Font size stays exact, and a fractional font size uses a hyphen instead of a dot in the name.
 
-## Loop
+## Legacy Screen Loop
 
 The first user message is a short design brief: screen id, name, route, and frame size, the recorded visible text, the framework and packages, then the API operation ids, project rules, and the files named by the plan. The default frame is what must be visible. The model calls `get_screen`, `get_nodes`, and `read_region` for the section it is editing. It is not walked through the task graph.
 
@@ -41,13 +57,13 @@ The model may edit any path inside the project. `node_modules`, `.git`, `design`
 
 The extension keeps the existing whole-file `edit_file` for scaffold and the `task` command. Agent edits send `scope` `agent` and use exact search-replace.
 
-## Finish
+## Legacy Screen Completion
 
 `attempt_completion` with no successful edit is rejected. A second `attempt_completion` is rejected until a file changes when the previous one failed the build. Otherwise the harness runs `npm run build` when the latest successful build is older than the latest edit, starts the app, opens each screen, and measures it. A CSS build error that names no file is returned with the file and the invalid custom property. Position and size must be within 4px, gap and padding within 2px, font size exact, and token colors exact. Up to 8 layout issues are returned and pixels are skipped. With no layout issue, a pixel difference at or under 0.5% passes. Above 0.5% and at or under 8%, the vision judge decides. Above 8%, or a missing comparison, the screen fails. The same issue three times tells the model to call `read_region` and edit that node. A failed verdict is the next tool result and the loop continues. A match ends the run. The header reads Matched. The task loop uses this same verdict.
 
 ## Trace
 
-The Generate sidebar is one feed. The header reads Idle, Creating project, Implementing, Measuring, Matched, Blocked, or Stopped. The body shows the latest thinking line, a tool row, an edit row with added and removed counts that opens the file, the tail of a command, a measurement row, and a screenshot row that opens the PNG. The footer is Generate, Stop, Retry, or Open app. There is no task list and no text box.
+The Generate sidebar shows the ordered approved TODOs, completed count, current stage, and expandable task-scoped changes, checks, and errors. Stop cancels work; Resume/Retry continues from saved progress; Review Plan opens the existing implementation plan. Open app is available only after every TODO and final verification passes. Folder-owned saved progress is restored on reopen but is not presented as freshly verified. Runs without TODOs retain the existing activity feed. There is no text box.
 
 ## Tests
 

@@ -16,11 +16,11 @@ async function executeTool(vscode, folder, blueprint, request, signal) {
   const input = request.input || {}
   try {
     if (signal?.aborted) return { ok: false, code: 'failed', text: 'Generation stopped.' }
-    if (request.name === 'read_file') return tag(readFile(folder, input.path, input.start, input.end))
+    if (request.name === 'read_file') return tag(input.format === 'page' ? readFilePage(folder, input.path, input.offset) : readFile(folder, input.path, input.start, input.end))
     if (request.name === 'list_tree') return tag(listTree(folder, input.path || '.'))
     if (request.name === 'list_dir') return tag(listDir(folder, input.path || '.'))
     if (request.name === 'grep_repo') return tag(grepRepo(folder, input.pattern, input.path || '.', input.glob || ''))
-    if (request.name === 'glob_files') return tag(globFiles(folder, input.pattern))
+    if (request.name === 'glob_files') return tag(globFiles(folder, input.pattern, input.offset, input.format))
     if (request.name === 'write_file') return tag(await writeNewFile(vscode, folder, input, signal))
     if (request.name === 'edit_file' && input.scope === 'agent') return tag(await agentEdit(vscode, folder, input, signal))
     if (request.name === 'edit_file') return tag(await editFile(vscode, folder, input, signal))
@@ -63,6 +63,19 @@ function readFile(folder, relative, startLine, endLine) {
   const last = hasEnd ? end : from + 199
   const count = Math.min(Math.max(last - from + 1, 0), 200)
   return { ok: true, text: text.split('\n').slice(from - 1, from - 1 + count).join('\n') }
+}
+
+function readFilePage(folder, relative, offsetValue) {
+  const rejection = reviewAgentPath(folder, relative)
+  if (rejection) return { ok: false, text: rejection }
+  const file = path.resolve(folder, relative)
+  if (!fs.existsSync(file)) return { ok: false, code: 'not_found', text: `File not found: ${relative}.` }
+  const text = fs.readFileSync(file, 'utf8')
+  const offset = Number(offsetValue || 0)
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) return { ok: false, text: 'Rejected read offset.' }
+  const content = text.slice(offset, offset + 6000)
+  const next = offset + content.length < text.length ? offset + content.length : null
+  return { ok: true, text: JSON.stringify({ path: relative, offset, content, next, total: text.length }) }
 }
 
 function listTree(folder, relative) {
@@ -305,7 +318,7 @@ function grepRepo(folder, pattern, relative, globPattern = '') {
   return { ok: true, text: lines.join('\n') }
 }
 
-function globFiles(folder, pattern) {
+function globFiles(folder, pattern, offsetValue, format) {
   if (!pattern || pattern.split(/[\\/]/).includes('..')) return { ok: false, text: `Rejected ${pattern || ''}.` }
   const files = []
   const walk = (current) => {
@@ -320,7 +333,12 @@ function globFiles(folder, pattern) {
     }
   }
   walk(folder)
-  const matched = files.filter((file) => globMatch(pattern, file)).slice(0, 200)
+  const all = files.filter((file) => pattern === '**/*.md' ? /\.md$/i.test(file) : globMatch(pattern, file)).sort()
+  const offset = Number(offsetValue || 0)
+  if (!Number.isSafeInteger(offset) || offset < 0) return { ok: false, text: 'Rejected discovery offset.' }
+  const matched = all.slice(offset, offset + 100)
+  if (format === 'page') return { ok: true, text: JSON.stringify({ files: matched, next: offset + matched.length < all.length ? offset + matched.length : null }) }
+  if (offsetValue === undefined) return { ok: true, text: all.slice(0, 200).join('\n') }
   return { ok: true, text: matched.join('\n') }
 }
 

@@ -716,11 +716,20 @@ async function runSessionCommand(
     process.stderr.write(`${gate.message}\n`)
     return 1
   }
+  let state
+  try { state = await readAgentFile(target) } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    return 1
+  }
   const io = deps.sessionIo ?? stdioSession(deps.complete ?? completeGenerationTurn, blueprint, target, stored.spec, await sourceBlueprint(blueprint))
-  const state = await readAgentFile(target)
   if (restart) {
     state.elapsedMs = 0; state.phaseElapsedMs = 0; state.phaseRetries = 0
-    if (state.budgetArtifactId && state.budgetArtifactId !== (stored.config.artifactId ?? 'legacy')) state.screenNotes = []
+    if (state.budgetArtifactId && state.budgetArtifactId !== (stored.config.artifactId ?? 'legacy')) {
+      state.screenNotes = []; state.todos = {}; state.messages = []; state.leadMessages = []
+      state.activeScreen = ''; state.phaseKind = ''; state.matched = false
+      state.blocked = null; state.phaseFiles = []; state.implementationRequired = false
+      state.iteration = 0; state.implementationTurns = 0; state.budgetTaskId = undefined
+    }
     state.budgetArtifactId = stored.config.artifactId ?? 'legacy'
     state.taskContextKey = undefined
     io.emit({ kind: 'feed', tone: 'note', line: 'Started a new generation time budget. Existing project files and completed work are preserved and checks will run again.' })
@@ -891,9 +900,12 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
 
 async function readAgentFile(target: string) {
   try {
-    return readAgentState(JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8')))
-  } catch {
-    return readAgentState(null)
+    const value = JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8'))
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected a saved generation state object.')
+    return readAgentState(value)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return readAgentState(null)
+    throw new Error(`Could not read generation-state.json. Existing files are preserved. Restore a valid checkpoint before retrying: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 

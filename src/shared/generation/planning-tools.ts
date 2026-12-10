@@ -221,6 +221,13 @@ export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framewo
   const validation = readPlanValidation(markdown)
   if ('error' in validation) return validation.error
   const steps = mapped.steps
+  for (const step of steps) {
+    if (!/^Check:\s*\S/m.test(step.text)) return `Task ${step.title} needs an explicit Check: line before it can be executed.`
+    for (const field of ['Context', 'Acceptance']) if (!new RegExp(`^${field}:\\s*\\S`, 'm').test(step.text)) return `Task ${step.title} needs ${field}: before it can be executed.`
+    if (!/^Kind:\s*verification\s*$/mi.test(step.text) && !/^Files:\s*\S/m.test(step.text)) return `Task ${step.title} needs Files: for its implementation.`
+  }
+  const dependencyError = taskDependencyError(readCursorPlan(markdown) ?? [])
+  if (dependencyError) return dependencyError
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''
   if (!/^[-*] /m.test(tests)) return 'The Tests section needs a check.'
   const cited = citations(markdown)
@@ -280,6 +287,7 @@ function parseFrontmatter(markdown: string): { name: string; overview: string; t
   }
   if (todos.length === 0) return { error: 'The plan needs at least one todo.' }
   if (todos.some((todo) => !todo.id || !todo.content || todo.status !== 'pending')) return { error: 'Each todo needs content and status pending.' }
+  if (todos.some((todo) => ['__proto__', 'constructor', 'prototype'].includes(todo.id))) return { error: 'The plan contains a reserved todo ID.' }
   if (new Set(todos.map((todo) => todo.id)).size !== todos.length) return { error: 'The plan contains duplicate todo IDs.' }
   return { name, overview, todos, body }
 }
@@ -354,17 +362,21 @@ export function cursorPlanError(markdown: string): string | null {
   const mapped = taskSections(parsed.body, parsed.todos)
   if ('error' in mapped) return mapped.error
   const validation = readPlanValidation(markdown)
-  return 'error' in validation ? validation.error : null
+  return 'error' in validation ? validation.error : taskDependencyError(readCursorPlan(markdown) ?? [])
 }
 
 export interface CursorTodo {
   id: string
   content: string
+  kind: 'code' | 'verification'
   section: string
   screenId: string | null
   screenIds: string[]
   operationIds: string[]
   check: string
+  checks: string[]
+  documents: string[]
+  dependsOn: string[]
   files: string[]
 }
 
@@ -379,10 +391,23 @@ export function readCursorPlan(markdown: string): CursorTodo[] | null {
     const section = `## ${block?.title ?? ''}\n${block?.text ?? ''}`.trim()
     const screenIds = citedValues(section, 'screen')
     const operationIds = citedValues(section, 'operation')
-    const check = section.match(/^Check:\s*(.+)$/m)?.[1]?.trim() ?? ''
+    const checks = [...section.matchAll(/^Check:\s*(.+)$/gm)].flatMap((match) => (match[1] ?? '').split(/\s*(?:;|&&)\s*/)).map((check) => check.trim().replace(/\.$/, '')).filter(Boolean)
+    const check = checks.join('; ')
     const files = [...new Set([...section.matchAll(/(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+/g)].map((match) => match[0]))]
-    return { id: todo.id, content: todo.content, section, screenId: screenIds[0] ?? null, screenIds, operationIds, check, files }
+    const kind = /^Kind:\s*verification\s*$/mi.test(section) ? 'verification' as const : 'code' as const
+    const documents = [...new Set([...section.matchAll(/(?:[\w.-]+\/)*[\w.-]+\.md\b/gi)].map((match) => match[0]))]
+    const dependsOn = (section.match(/^Depends(?: on)?:\s*(.+)$/mi)?.[1] ?? '').split(/[,\s]+/).filter(Boolean).filter((id) => id !== 'none')
+    return { id: todo.id, content: todo.content, kind, section, screenId: screenIds[0] ?? null, screenIds, operationIds, check, checks, documents, dependsOn, files }
   })
+}
+
+function taskDependencyError(todos: CursorTodo[]): string | null {
+  const earlier = new Set<string>()
+  for (const todo of todos) {
+    for (const dependency of todo.dependsOn) if (!earlier.has(dependency)) return `Todo ${todo.id} depends on ${dependency}, which is not an earlier TODO. Keep dependencies in execution order.`
+    earlier.add(todo.id)
+  }
+  return null
 }
 
 function citedValues(section: string, kind: string): string[] {

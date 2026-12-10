@@ -11,11 +11,11 @@ export const BROWSER_ACTIONS = new Set(['start', 'stop', 'open', 'fill', 'click'
 
 export function safeRelative(relative: string): boolean {
   if (relative === '.') return true
-  if (!relative || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return false
+  if (!relative || relative.includes('\0') || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return false
   return true
 }
 
-const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design'])
+const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design', '.generation', 'dist', 'build', 'generation-state.json', '.figma-plan.json', '.figma-blueprint.json'])
 
 export function reviewEdit(relative: string, allow: readonly string[]): string | null {
   if (!safeRelative(relative) || relative === '.') return `Rejected ${relative}.`

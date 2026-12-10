@@ -3,6 +3,28 @@ const { describe, it } = require('node:test')
 const { applyGenerationEvent, emptyView, renderGeneration } = require('./generation-view')
 
 describe('generation view', () => {
+  it('renders ordered task stages and scoped evidence and refuses premature completion', () => {
+    let state = applyGenerationEvent(emptyView(), { kind: 'tasks', artifactId: 'approved', tasks: [{ id: 'api', title: 'Implement API' }, { id: 'screen', title: 'Implement screen' }] })
+    state = applyGenerationEvent(state, { kind: 'task', id: 'api', stage: 'completed' })
+    state = applyGenerationEvent(state, { kind: 'task', id: 'screen', stage: 'validating' })
+    state = applyGenerationEvent(state, { kind: 'feed', taskId: 'screen', tone: 'check', line: 'npm test: Failed session assertion' })
+    const html = renderGeneration(state)
+    assert.ok(html.indexOf('Implement API') < html.indexOf('Implement screen'))
+    assert.match(html, /1 \/ 2 completed/)
+    assert.match(html, /Validating/)
+    assert.match(html, /npm test: Failed session assertion/)
+    const stale = applyGenerationEvent(state, { kind: 'task', artifactId: 'other', id: 'screen', stage: 'completed' })
+    assert.equal(stale.tasks[1].stage, 'validating')
+    const premature = applyGenerationEvent(state, { kind: 'status', mode: 'verified', label: 'Matched' })
+    assert.equal(premature.mode, 'blocked')
+    assert.doesNotMatch(renderGeneration(premature), /data-action="open-app"/)
+    assert.match(renderGeneration(premature), /Review Plan/)
+    assert.match(renderGeneration({ ...state, mode: 'stopped' }), /Resume/)
+    state = applyGenerationEvent(state, { kind: 'task', id: 'screen', stage: 'blocked', line: 'Old validation failure' })
+    state = applyGenerationEvent(state, { kind: 'task', id: 'screen', stage: 'completed' })
+    assert.doesNotMatch(renderGeneration(state), /Old validation failure/)
+  })
+
   it('shows when generation is waiting on the model', () => {
     const state = applyGenerationEvent(emptyView(), { kind: 'status', mode: 'running', label: 'Waiting for model (30s)' })
     assert.match(renderGeneration(state), /Waiting for model \(30s\)/)
@@ -32,7 +54,7 @@ describe('generation view', () => {
     assert.equal(running.includes('Reading the login screen.'), false)
     assert.match(running, /Editing the form/)
     assert.equal(running.includes('<textarea'), false)
-    assert.equal(running.includes('of '), false)
+    assert.doesNotMatch(running, /\d+ of \d+/)
 
     const blocked = renderGeneration(applyGenerationEvent(state, { kind: 'status', mode: 'blocked', label: 'Blocked' }))
     assert.match(blocked, /data-action="retry"/)

@@ -6,6 +6,53 @@ const { describe, it } = require('node:test')
 const { executeTool, globFiles, grepRepo, readFile, writeNewFile } = require('./tools')
 
 describe('agent search tools', () => {
+  it('rejects new files beneath a symlinked ancestor outside the project', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-path-'))
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-outside-'))
+    try {
+      fs.symlinkSync(outside, path.join(folder, 'linked'))
+      const result = await writeNewFile(null, folder, { path: 'linked/new.ts', contents: 'escape' })
+      assert.equal(result.ok, false)
+      assert.match(result.text, /Rejected/)
+      assert.equal(fs.existsSync(path.join(outside, 'new.ts')), false)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }) }
+  })
+
+  it('pages Markdown discovery and losslessly reads long lines with explicit missing-file errors', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-docs-'))
+    try {
+      fs.mkdirSync(path.join(folder, 'custom'))
+      for (let index = 0; index < 205; index += 1) fs.writeFileSync(path.join(folder, 'custom', `${String(index).padStart(3, '0')}.md`), 'reference')
+      const source = `${'a'.repeat(15000)}\nlast line`
+      fs.writeFileSync(path.join(folder, 'README.MD'), source)
+      const files = []
+      let offset = 0
+      do {
+        const result = await executeTool(null, folder, '/blue', { name: 'glob_files', input: { pattern: '**/*.md', format: 'page', offset: String(offset) } })
+        assert.equal(result.ok, true)
+        const page = JSON.parse(result.text)
+        files.push(...page.files)
+        offset = page.next
+      } while (offset !== null)
+      assert.equal(files.length, 206)
+      assert.ok(files.includes('README.MD'))
+      let content = ''
+      offset = 0
+      do {
+        const result = await executeTool(null, folder, '/blue', { name: 'read_file', input: { path: 'README.MD', format: 'page', offset: String(offset) } })
+        assert.equal(result.ok, true)
+        const page = JSON.parse(result.text)
+        assert.equal(page.offset, content.length)
+        content += page.content
+        offset = page.next
+      } while (offset !== null)
+      assert.equal(content, source)
+      const missing = await executeTool(null, folder, '/blue', { name: 'read_file', input: { path: 'missing.md', format: 'page' } })
+      assert.equal(missing.code, 'not_found')
+      assert.equal(missing.ok, false)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
   it('hides internal state consistently while allowing source, assets, and planning docs', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-search-'))
     try {

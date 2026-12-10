@@ -1,5 +1,6 @@
 const { spawn } = require('node:child_process')
 const path = require('node:path')
+const fs = require('node:fs')
 const { applyGenerationEvent, emptyView, renderGeneration } = require('./generation-view')
 const { executeTool, resetTools } = require('./tools')
 
@@ -26,14 +27,42 @@ class GenerationPanel {
     webviewView.onDidDispose?.(() => this.dispose())
     this.workspaceListener = this.host.vscode.workspace?.onDidChangeWorkspaceFolders?.(() => {
       if (this.child && !sameFolder(this.folder, this.host.workspaceFolder())) this.stop()
+      if (!this.child) { this.restore(); this.render() }
     })
+    this.restore()
     this.render()
+  }
+
+  restore() {
+    const folder = this.host.workspaceFolder()
+    this.state = emptyView()
+    if (!folder) return
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(folder, 'generation-state.json'), 'utf8'))
+      const marker = JSON.parse(fs.readFileSync(path.join(folder, '.figma-plan.json'), 'utf8'))
+      if (!saved.agentTodos || typeof saved.agentTodos !== 'object' || Array.isArray(saved.agentTodos)) return
+      if (saved.agentBudgetArtifactId && saved.agentBudgetArtifactId !== (marker.artifactId || 'legacy')) return
+      this.state = applyGenerationEvent(this.state, { kind: 'tasks', artifactId: marker.artifactId, tasks: Object.entries(saved.agentTodos).map(([id, todo]) => ({ id, title: typeof todo?.title === 'string' ? todo.title : id })) })
+      for (const [id, todo] of Object.entries(saved.agentTodos)) {
+        if (!todo || typeof todo !== 'object') continue
+        this.state = applyGenerationEvent(this.state, { kind: 'task', id, stage: todo.stage, line: saved.blocked?.taskId === id ? saved.blocked.reason : '' })
+        for (const check of Array.isArray(todo.checks) ? todo.checks : []) this.state = applyGenerationEvent(this.state, { kind: 'feed', taskId: id, tone: 'check', line: `${check.check}: ${check.detail}` })
+      }
+      this.state.mode = saved.blocked ? 'blocked' : 'stopped'
+      this.state.label = saved.blocked ? 'Blocked' : 'Saved progress'
+      this.state.identity = `${folder}:${marker.artifactId || 'legacy'}`
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        this.state.mode = 'blocked'
+        this.state.label = 'Saved progress could not be read'
+      }
+    }
   }
 
   onMessage(message) {
     if (!message || !message.command) return
     if (message.runId !== undefined && message.runId !== this.runId) return
-    if (message.command === 'restart' && !this.state.budgetExhausted) return
+    if (message.command === 'restart' && !this.state.budgetExhausted && !this.state.restartRequired) return
     if (message.command === 'generate' || message.command === 'retry' || message.command === 'continue' || message.command === 'restart') return this.start(message.command === 'restart')
     if (message.command === 'stop') return this.stop()
     if (message.command === 'answer') return this.answer(String(message.text || ''))
@@ -44,6 +73,7 @@ class GenerationPanel {
     }
     if (message.command === 'open-file') return this.host.openFile(message.file)
     if (message.command === 'open-app') return this.host.openApp()
+    if (message.command === 'review-plan') return this.host.openFile('docs/planning/implementation-plan.md')
   }
 
   start(restart = false) {
@@ -73,7 +103,7 @@ class GenerationPanel {
     this.stopping = false
     if (this.child) this.child.stop()
     resetTools()
-    this.state = emptyView()
+    this.state = { ...emptyView(), identity: `${folder}:${this.blueprint}` }
     this.state.mode = 'running'
     this.state.label = 'Creating project'
     this.render()

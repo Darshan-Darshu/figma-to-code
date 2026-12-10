@@ -1,14 +1,31 @@
 function emptyView() {
-  return { mode: 'idle', label: 'Idle', feed: [] }
+  return { mode: 'idle', label: 'Idle', feed: [], tasks: [] }
 }
 
 function applyGenerationEvent(state, event) {
-  const next = { ...state, feed: state.feed.map((item) => ({ ...item })) }
+  const next = { ...state, feed: state.feed.map((item) => ({ ...item })), tasks: (state.tasks || []).map((task) => ({ ...task })) }
   if (!event || typeof event !== 'object') return next
+  if (event.kind === 'tasks' && Array.isArray(event.tasks)) {
+    next.artifactId = event.artifactId || ''
+    next.tasks = event.tasks.map((task) => ({ id: task.id, title: task.title, stage: 'pending' }))
+    return next
+  }
+  if (event.artifactId && next.artifactId && event.artifactId !== next.artifactId) return next
+  if (event.kind === 'task') {
+    const task = next.tasks.find((item) => item.id === event.id)
+    if (task) {
+      if (['pending', 'understanding', 'implementing', 'validating', 'repairing', 'completed', 'blocked'].includes(event.stage)) task.stage = event.stage
+      if (typeof event.line === 'string') task.detail = event.line
+      else if (event.stage === 'completed') task.detail = ''
+    }
+    return next
+  }
   if (event.kind === 'status') {
-    next.mode = event.mode || next.mode
-    next.label = event.label || next.label
+    const incomplete = event.mode === 'verified' && next.tasks.some((task) => task.stage !== 'completed')
+    next.mode = incomplete ? 'blocked' : event.mode || next.mode
+    next.label = incomplete ? 'Required tasks are unfinished' : event.label || next.label
     next.budgetExhausted = event.budgetExhausted === true
+    next.restartRequired = event.restartRequired === true
     next.pendingOperation = next.mode === 'running' && event.operation ? { taskId: event.taskId, operation: event.operation, id: event.id, elapsedMs: event.elapsedMs, limitMs: event.limitMs } : null
     return next
   }
@@ -18,7 +35,8 @@ function applyGenerationEvent(state, event) {
       line: event.line || '',
       path: event.path || '',
       added: Number(event.added) || 0,
-      removed: Number(event.removed) || 0
+      removed: Number(event.removed) || 0,
+      taskId: event.taskId || ''
     }
     if (item.tone === 'thinking') next.feed = next.feed.filter((entry) => entry.tone !== 'thinking')
     next.feed.push(item)
@@ -27,6 +45,7 @@ function applyGenerationEvent(state, event) {
 }
 
 function renderGeneration(state) {
+  const globalFeed = state.feed.filter((item) => !item.taskId || !(state.tasks || []).some((task) => task.id === item.taskId))
   return layout(`
     <header class="header">
       <div class="title-row">
@@ -35,10 +54,22 @@ function renderGeneration(state) {
         <span class="meta">${escapeHtml(state.label || 'Idle')}</span>
       </div>
     </header>
-    <div class="body">${feedOf(state.feed)}</div>
+    <div class="body" data-identity="${escapeHtml(state.identity || state.artifactId || '')}">${tasksOf(state)}${globalFeed.length || !state.tasks?.length ? feedOf(globalFeed) : ''}</div>
     <footer class="footer">${footer(state)}</footer>
     ${clientScript(state.runId)}
   `)
+}
+
+const STAGES = { pending: 'Pending', understanding: 'Understanding', implementing: 'Implementing', validating: 'Validating', repairing: 'Repairing', completed: 'Completed', blocked: 'Blocked' }
+
+function tasksOf(state) {
+  if (!state.tasks?.length) return ''
+  const completed = state.tasks.filter((task) => task.stage === 'completed').length
+  return `<section aria-label="Implementation progress"><p class="meta progress" role="status">${completed} / ${state.tasks.length} completed</p><ol class="tasks">${state.tasks.map((task, index) => {
+    const active = !['pending', 'completed'].includes(task.stage)
+    const entries = state.feed.filter((item) => item.taskId === task.id)
+    return `<li><details class="task ${escapeHtml(task.stage)}" data-task="${escapeHtml(task.id)}" ${active ? 'open' : ''}><summary><span class="task-number">${index + 1}</span><span class="task-title">${escapeHtml(task.title)}</span><span class="task-stage">${STAGES[task.stage] || 'Pending'}</span></summary><div class="task-content">${task.detail ? `<p class="task-detail">${escapeHtml(task.detail)}</p>` : ''}${entries.length ? feedOf(entries) : ''}</div></details></li>`
+  }).join('')}</ol></section>`
 }
 
 function feedOf(feed) {
@@ -57,8 +88,9 @@ function feedOf(feed) {
 
 function footer(state) {
   if (state.mode === 'running') return primary('Stop', 'stop')
-  if (state.mode === 'blocked' || state.mode === 'stuck') return primary('Retry', 'retry') + (state.budgetExhausted ? '<button type="button" class="row" data-action="restart" id="restart">Restart generation</button>' : '')
+  if (state.mode === 'blocked' || state.mode === 'stuck') return primary('Retry', 'retry') + '<button type="button" class="row" id="review-plan">Review Plan</button>' + (state.budgetExhausted || state.restartRequired ? '<button type="button" class="row" data-action="restart" id="restart">Restart generation</button>' : '')
   if (state.mode === 'verified') return primary('Open app', 'open-app')
+  if (state.mode === 'stopped') return primary('Resume', 'continue')
   return primary('Generate', 'generate')
 }
 
@@ -71,13 +103,27 @@ function clientScript(runId) {
     const vscode = acquireVsCodeApi()
     const send = (command, extra = {}) => vscode.postMessage({ command, runId: ${Number(runId) || 0}, ...extra })
     const body = document.querySelector('.body')
-    if (body) body.scrollTop = body.scrollHeight
+    const saved = vscode.getState() || {}
+    const identity = body?.dataset.identity || ''
+    const current = saved.identity === identity ? saved : {}
+    if (body) body.scrollTop = typeof current.scroll === 'number' ? current.scroll : body.scrollHeight
+    body?.addEventListener('scroll', () => vscode.setState({ ...(vscode.getState() || {}), identity, scroll: body.scrollTop }))
+    document.querySelectorAll('details[data-task]').forEach((element) => {
+      if (typeof current.expanded?.[element.dataset.task] === 'boolean') element.open = current.expanded[element.dataset.task]
+    })
+    document.addEventListener('toggle', (event) => {
+      const element = event.target
+      if (!element.matches?.('details[data-task]')) return
+      const stored = vscode.getState() || {}
+      vscode.setState({ ...stored, identity, expanded: { ...(stored.identity === identity ? stored.expanded : {}), [element.dataset.task]: element.open } })
+    }, true)
     document.getElementById('primary')?.addEventListener('click', () => {
       const action = document.getElementById('primary').dataset.action
       send(action)
     })
     document.querySelectorAll('[data-file]').forEach((button) => button.addEventListener('click', () => send('open-file', { file: button.dataset.file })))
     document.getElementById('restart')?.addEventListener('click', () => send('restart'))
+    document.getElementById('review-plan')?.addEventListener('click', () => send('review-plan'))
   </script>`
 }
 
@@ -104,6 +150,18 @@ function layout(body) {
   .grow { flex: 1; }
   .meta { color: var(--vscode-descriptionForeground); font-size: 11px; }
   .tasks { list-style: none; margin: 0 0 8px; padding: 0; }
+  * { box-sizing: border-box; }
+  .progress { margin: 8px 0; }
+  .task { border-bottom: 1px solid var(--vscode-widget-border); padding: 10px 0; }
+  .task > summary { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: start; gap: 2px 6px; cursor: pointer; list-style: none; }
+  .task > summary::-webkit-details-marker { display: none; }
+  .task > summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 3px; }
+  .task-number { grid-row: span 2; font-size: 11px; color: var(--vscode-descriptionForeground); }
+  .task-title { min-width: 0; overflow-wrap: anywhere; font-size: 12px; font-weight: 600; }
+  .task-stage { grid-column: 2; font-size: 11px; color: var(--vscode-descriptionForeground); }
+  .task.completed .task-stage { color: var(--vscode-testing-iconPassed); }
+  .task.blocked .task-stage, .task-detail { color: var(--vscode-editorError-foreground); }
+  .task-content { margin: 8px 0 0 26px; font-size: 11px; overflow-wrap: anywhere; }
   .row { width: 100%; border: 0; border-bottom: 1px solid var(--vscode-widget-border); background: transparent; text-align: left; padding: 6px 2px; cursor: pointer; }
   .row:hover, .selected { background: var(--vscode-list-hoverBackground); }
   .mark { width: 8px; height: 8px; border-radius: 99px; background: var(--vscode-descriptionForeground); display: inline-block; }

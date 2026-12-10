@@ -51,6 +51,21 @@ function bugsPanel(context) {
 }
 
 describe('bugs panel', () => {
+  it('restores folder-owned task progress without claiming it is freshly verified', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-restore-'))
+    try {
+      fs.writeFileSync(path.join(folder, '.figma-plan.json'), JSON.stringify({ artifactId: 'approved' }))
+      fs.writeFileSync(path.join(folder, 'generation-state.json'), JSON.stringify({ agentBudgetArtifactId: 'approved', agentTodos: { api: { title: 'Implement API', stage: 'completed', edits: 1, checks: [{ check: 'npm test', detail: 'Passed', ok: true }] } } }))
+      const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+      const page = webview()
+      panel.resolveWebviewView({ webview: page })
+      assert.match(page.htmlText, /Implement API/)
+      assert.match(page.htmlText, /npm test: Passed/)
+      assert.match(page.htmlText, /Resume/)
+      assert.doesNotMatch(page.htmlText, /data-action="open-app"/)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
   it('rejects stale generation actions and blocks replacement until an aborted edit settles', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-stop-'))
     fs.mkdirSync(path.join(folder, 'src'))

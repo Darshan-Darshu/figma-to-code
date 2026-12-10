@@ -9,7 +9,7 @@ function commandText(command) {
 
 function safeRelative(relative) {
   if (relative === '.') return true
-  if (!relative || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return false
+  if (!relative || relative.includes('\0') || path.isAbsolute(relative) || relative.split(/[\\/]/).includes('..')) return false
   return true
 }
 
@@ -67,8 +67,11 @@ function reviewAgentPath(root, relative) {
   if (normalized === '.figma-blueprint.json') return `Rejected ${relative}.`
   if (normalized.split('/').some((part) => AGENT_BLOCKED.has(part))) return `Rejected ${relative}.`
   const full = path.resolve(root, relative)
-  if (fs.existsSync(full)) {
-    const actual = path.relative(fs.realpathSync(root), fs.realpathSync(full))
+  if (fs.existsSync(root)) {
+    let ancestor = full
+    while (!fs.existsSync(ancestor) && ancestor !== path.dirname(ancestor)) ancestor = path.dirname(ancestor)
+    const canonical = path.resolve(fs.realpathSync(ancestor), path.relative(ancestor, full))
+    const actual = path.relative(fs.realpathSync(root), canonical)
     if (!safeRelative(actual) || actual.split(path.sep).some((part) => AGENT_BLOCKED.has(part))) return `Rejected ${relative}.`
   }
   return null

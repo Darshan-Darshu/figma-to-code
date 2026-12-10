@@ -66,7 +66,7 @@ describe('runCli', () => {
       if (record.type === 'event') { events.push(record.event); panel.onLine(JSON.stringify(message)) }
       if (record.type === 'tool') {
         tools.push(record)
-        if (record.input.path !== 'docs/planning/task-breakdown.md') queueMicrotask(() => input.write(`${JSON.stringify({ type: 'result', id: record.id, ok: true, text: record.name === 'read_file' ? '/* tokens */' : 'ok' })}\n`))
+        if (record.input.path !== 'docs/planning/task-breakdown.md') queueMicrotask(() => input.write(`${JSON.stringify({ type: 'result', id: record.id, ok: true, text: record.name === 'glob_files' && record.input.format === 'page' ? JSON.stringify({ files: [], next: null }) : record.name === 'read_file' ? '/* tokens */' : 'ok' })}\n`))
       }
     } })
     let release: (turn: AgentTurn) => void = () => {}
@@ -490,6 +490,17 @@ describe('runCli', () => {
     assert.equal(await readFile(path.join(bundle, 'planning/artifact.json'), 'utf8'), artifactBefore)
     assert.match(await readFile(path.join(bundle, 'PROJECT_SPEC.md'), 'utf8'), /keyboard/)
     assert.equal(await readFile(path.join(bundle, 'PROJECT_SPEC.md'), 'utf8'), await readFile(path.join(target, 'docs/PROJECT_SPEC.md'), 'utf8'))
+    const checkpoint = path.join(target, 'generation-state.json')
+    await writeFile(checkpoint, '{broken checkpoint')
+    let errors = ''
+    const originalError = process.stderr.write
+    process.stderr.write = ((chunk: string | Uint8Array) => { errors += String(chunk); return true }) as typeof process.stderr.write
+    try {
+      assert.equal(await runCli(['run', '--blueprint', blueprint, '--target', target]), 1)
+    } finally { process.stderr.write = originalError }
+    assert.match(errors, /Could not read generation-state\.json/)
+    assert.equal(await readFile(checkpoint, 'utf8'), '{broken checkpoint')
+    assert.equal(await readFile(path.join(target, 'docs/PROJECT_SPEC.md'), 'utf8'), await readFile(path.join(bundle, 'PROJECT_SPEC.md'), 'utf8'))
     const changed = JSON.parse(await readFile(path.join(blueprint, 'source/compile-input.json'), 'utf8'))
     changed.design.nodes['2:2'].text = 'Changed without annotation revision'
     await writeFile(path.join(blueprint, 'source/compile-input.json'), JSON.stringify(changed))
