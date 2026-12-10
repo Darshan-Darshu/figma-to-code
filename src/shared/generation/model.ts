@@ -175,6 +175,8 @@ function apiContract(input: CompileInput, id: string, operation: { name: string;
     path: operation.path,
     parameters: operation.parameters,
     requestFields: operation.requestFields,
+    ...(catalog?.requestBody ? { requestSchema: catalog.requestBody } : {}),
+    ...(catalog ? { responses: [...catalog.successResponses, ...catalog.errorResponses].map((response) => ({ status: response.status, ...(response.schema ? { schema: response.schema } : {}) })) } : {}),
     successStatuses: operation.successStatuses,
     errorStatuses: operation.errorStatuses
   }
@@ -197,9 +199,16 @@ function componentRegistry(input: CompileInput, spec: PlanModel['spec']): PlanMo
       id: component.id,
       name: component.name,
       ...(component.figmaName ? { figmaName: component.figmaName } : {}),
-      props: component.props.map((prop) => ({ name: prop.name, type: prop.type })),
+      props: component.props.map((prop) => ({
+        name: prop.name,
+        type: prop.type,
+        ...(prop.required !== undefined ? { required: prop.required } : {}),
+        ...(prop.defaultValue !== undefined ? { defaultValue: prop.defaultValue } : {}),
+        ...(prop.figmaProperty ? { figmaProperty: prop.figmaProperty } : {})
+      })),
       events: component.events.map((event) => event.name),
-      screenIds: used.get(component.id) ?? []
+      screenIds: used.get(component.id) ?? [],
+      ...(component.slots ? { slots: component.slots.map((slot) => ({ name: slot.name, required: slot.required })) } : {})
     }))
   }
 }

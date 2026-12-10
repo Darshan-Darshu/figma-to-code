@@ -4,6 +4,7 @@ import { describe, it } from 'node:test'
 import type { AgentMessage, AgentToolCall, AgentTurn, ToolDefinition } from './agent-tools.ts'
 import { emptyAgentState, runAgentHarness, type AgentIO } from './agent-harness.ts'
 import { createArtifact } from './artifact.ts'
+import { compileBlueprint } from './blueprint.ts'
 import { taskContext } from './context.ts'
 import { reactConfig } from './config.ts'
 import { loginGenerationInput } from './login-fixture.ts'
@@ -51,6 +52,7 @@ function toolNames(messages: AgentMessage[]): string[] {
 }
 
 function planFromBrief(brief: string): string {
+  const graph = compileBlueprint(prepared(), 'approved').graph
   const facts = brief.slice(brief.indexOf('Facts:\n') + 'Facts:\n'.length)
   const screens = [...facts.matchAll(/^screen:(\S+) route=(\S+) frame=\S+ text=(.*)$/gm)].map((match) => ({
     id: match[1] ?? '',
@@ -74,7 +76,14 @@ function planFromBrief(brief: string): string {
   const used = [...steps, ...documentSteps]
   const planned = used.length > 0 ? used : [{ id: 'feature', title: 'Feature', read: '', line: 'Implement the recorded behavior.' }]
   const operationLine = operations.map((operation) => `${operation.method} ${operation.path} fields ${operation.fields.join(' ')} (${`operation:${operation.id}`})`).join('\n')
-  const todos = planned.map((step) => `  - id: ${step.id}\n    behavior: ${step.id}\n    content: Implement ${step.title}.\n    status: pending`).join('\n')
+  const todos = planned.map((step) => {
+    const category = step.read.startsWith('screen:') ? 'frontend-route' : 'shared-foundation'
+    const graphTaskId = graph.tasks.find((task) => task.screenId === step.id && task.phase === 'screen')?.id
+    const scope = step.read.startsWith('screen:')
+      ? `scope:\n      screens: [${step.id}]\n      graphTasks: [${graphTaskId ?? ''}]`
+      : 'scope: {}'
+    return `  - id: ${step.id}\n    behavior: ${step.id}\n    content: Implement ${step.title}.\n    status: pending\n    category: ${category}\n    ${scope}`
+  }).join('\n')
   const sections = planned.map((step) => [
     `## Behavior ${step.id}`,
     '',
@@ -95,6 +104,7 @@ function planFromBrief(brief: string): string {
     '---',
     'name: Feature',
     'overview: Implement the attached feature from the recorded sources.',
+    'taskSchemaVersion: 2',
     'todos:',
     todos,
     'isProject: false',

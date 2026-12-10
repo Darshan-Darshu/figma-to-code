@@ -1,5 +1,8 @@
 import type { CompileInput } from '../annotation/compile.js'
+import { taskContext } from './context.js'
 import { renderPlanDocuments } from './documents.js'
+import { readCursorPlan, readTaskSchemaVersion } from './planning-tools.js'
+import { serializedTodoContextSize, todoContextMessage, TODO_CONTEXT_CHAR_LIMIT } from './task-context.js'
 import type { GenerationTask, PlanModel, PlanValidation } from './types.js'
 
 export function validatePlan(model: PlanModel, documents: Record<string, string>, input: CompileInput): PlanValidation {
@@ -33,6 +36,28 @@ function firstFailure(model: PlanModel, documents: Record<string, string>, input
     if (citesUnknown(task, model)) return `Task ${task.id} cites an unknown.`
   }
   if (hasCycle(model.graph.tasks)) return 'The task graph has a circular dependency.'
+  if (model.cursorPlan && readTaskSchemaVersion(model.cursorPlan) === 2) {
+    const todos = readCursorPlan(model.cursorPlan)
+    if (!todos) return 'The version-2 implementation TODOs could not be read.'
+    if (!model.config) return 'The version-2 TODO context cannot be measured until the project configuration is selected.'
+    const knownScreens = new Set(model.spec.screens.map((screen) => screen.id))
+    const knownComponents = new Set(model.components.components.map((component) => component.id))
+    const knownOperations = new Set(model.apis.operations.map((operation) => operation.id))
+    const knownRequirements = new Set(model.requirements.map((requirement) => requirement.id))
+    const knownNodes = new Set(Object.keys(input.design?.nodes ?? {}))
+    const taskIds = new Set(model.graph.tasks.map((task) => task.id))
+    const contexts = Object.fromEntries(model.graph.tasks.map((task) => [task.id, taskContext(model, task.id) ?? undefined]))
+    for (const todo of todos) {
+      for (const id of todo.screenScope) if (!knownScreens.has(id)) return `Todo ${todo.id} cites unknown screen ${id}.`
+      for (const id of todo.componentIds) if (!knownComponents.has(id)) return `Todo ${todo.id} cites unknown component ${id}.`
+      for (const id of todo.operationIds) if (!knownOperations.has(id)) return `Todo ${todo.id} cites unknown API operation ${id}.`
+      for (const id of todo.requirementIds) if (!knownRequirements.has(id)) return `Todo ${todo.id} cites unknown requirement ${id}.`
+      for (const id of todo.nodeIds) if (!knownNodes.has(id)) return `Todo ${todo.id} cites unknown Figma node ${id}.`
+      for (const id of todo.graphTaskIds) if (!taskIds.has(id)) return `Todo ${todo.id} cites unknown generation task ${id}.`
+      const size = serializedTodoContextSize([todoContextMessage(model.config, todo, model.graph, contexts)])
+      if (size > TODO_CONTEXT_CHAR_LIMIT) return `Todo ${todo.id} requires ${size} serialized context characters; the limit is ${TODO_CONTEXT_CHAR_LIMIT}. Split this TODO in Plan.`
+    }
+  }
   const nodes = input.design?.nodes ?? {}
   for (const id of citedNodes(model)) {
     if (!nodes[id]) return `Node ${id} is not in the design file.`

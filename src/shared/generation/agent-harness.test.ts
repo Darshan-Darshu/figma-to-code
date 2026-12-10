@@ -1411,6 +1411,27 @@ Check: npm run build
     assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.status, 'received-excerpt')
   })
 
+  it('admits required documents against the shared serialized context limit', async () => {
+    const ready = setup()
+    const source = 'x'.repeat(62_000)
+    let turns = 0
+    const box = harness(async (messages) => {
+      turns += 1
+      if (turns === 1) return turn([call('prepare_task', { documents: '' })])
+      if (turns === 2) return turn([call('prepare_task', { summary: 'Implement and validate the session file.' })])
+      if (messages.some((message) => message.name === 'write_file')) return turn([call('report_phase', { summary: 'done' })])
+      return turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })])
+    }, (name, input) => {
+      if (name === 'glob_files' && input.format === 'page') return { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) }
+      if (name === 'read_file' && input.path === 'docs/PROJECT_SPEC.md') return { ok: true, text: JSON.stringify({ path: input.path, offset: 0, content: source, total: source.length, next: null }) }
+      return null
+    }, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.todos['session-check']?.context?.ready, true)
+    assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.status, 'received-complete')
+  })
+
   it('gives one approach reminder then blocks a model that keeps browsing delivered context', async () => {
     const ready = setup()
     let turns = 0
@@ -2089,7 +2110,46 @@ ${readCheck ? '- read: The API error is visible under the form. Decision: d-auth
 `
 }
 
+function versionedBehaviorPlan(): string {
+  return behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replace(
+    '    content: Render the login form\n    status: pending\n',
+    '    content: Render the login form\n    status: pending\n    category: screen-component\n    scope:\n      screens: [screen-login]\n      components: [login-form]\n      nodes: ["2:2"]\n      graphTasks: [login-form]\n'
+  ).replace(
+    '    content: Call the login API\n    status: pending\n',
+    '    content: Call the login API\n    status: pending\n    category: api-client\n    scope:\n      operations: [op-login]\n      graphTasks: [login-submit]\n'
+  )
+}
+
 describe('behavior generation', () => {
+  it('rejects a v2 todo write outside its declared file list', async () => {
+    const ready = setup()
+    const attempted: string[] = []
+    let sawRejectedWrite = false
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (text.includes('Implement todo login-form')) {
+        sawRejectedWrite = messages.some((message) => message.toolCallId === 'out-of-scope' && message.content.includes('may only write its declared Files'))
+        if (!wrote('out-of-scope')) return turn([call('write_file', { path: 'src/auth/login-api.ts', contents: 'wrong' }, 'out-of-scope')])
+        if (!wrote('write-form')) return turn([call('write_file', { path: 'src/auth/LoginForm.tsx', contents: 'export {}\n' }, 'write-form')])
+        return turn([call('report_phase', { summary: 'form done' })])
+      }
+      if (text.includes('Implement todo login-api')) {
+        return { content: '', toolCalls: [], failed: true, message: 'Stopped after verifying file ownership.' }
+      }
+      if (text.includes('Behavior goal for')) return turn([call('report_goal', { outcome: 'pass', summary: 'done' })])
+      return turn([call('attempt_completion', { summary: 'done' })])
+    }, (name, input) => {
+      if (name === 'write_file') attempted.push(input.path ?? '')
+      return name === 'write_file' ? { ok: true, text: `Wrote ${input.path}.` } : null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: versionedBehaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 1)
+    assert.equal(result.message, 'Stopped after verifying file ownership.')
+    assert.equal(sawRejectedWrite, true)
+    assert.deepEqual(attempted, ['src/auth/LoginForm.tsx'])
+  })
+
   it('writes both file todos, rejects an early report, and passes the goal only after the created files and decision are read', async () => {
     const ready = setup()
     const rejected: string[] = []

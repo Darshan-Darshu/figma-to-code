@@ -3,7 +3,11 @@ import { describe, it } from 'node:test'
 import { compileBlueprint } from './blueprint.ts'
 import { compilePlanModel } from './model.ts'
 import { taskContext } from './context.ts'
+import { renderPlanDocuments } from './documents.ts'
 import { loginGenerationInput } from './login-fixture.ts'
+import { todoContextMessage } from './task-context.ts'
+import type { CursorTodo } from './planning-tools.ts'
+import { validatePlan } from './validate.ts'
 
 const LOGIN_IDS = [
   'create-project',
@@ -25,6 +29,55 @@ const LOGIN_IDS = [
 ]
 
 describe('compiled plan', () => {
+  it('rejects a v2 TODO whose exact serialized context exceeds the shared limit', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const bundle = compileBlueprint(input, 'approved')
+    const screen = bundle.model.spec.screens[0]!
+    const graphTask = bundle.graph.tasks.find((task) => task.screenId === screen.id && task.phase === 'screen')!
+    const createPlan = (use: string) => `---
+name: Route
+overview: Implement the login route.
+taskSchemaVersion: 2
+todos:
+  - id: route-login
+    behavior: login-route
+    content: Register the login route.
+    status: pending
+    category: frontend-route
+    scope:
+      screens: [${screen.id}]
+      graphTasks: [${graphTask.id}]
+---
+## Decisions
+- d-route: Preserve the approved login route.
+## Behavior login-route
+Decision: d-route
+Goal: The login route resolves to the login screen.
+### route-login
+Use: ${use}
+Files: src/routes.ts
+Goal: Register the login screen route.
+## Validation
+- build: The route compiles.
+## Tests
+- The login route resolves.
+`
+    const model = { ...bundle.model, cursorPlan: createPlan('router configuration') }
+    const valid = validatePlan(model, renderPlanDocuments(model), input)
+    assert.equal(valid.ok, true, valid.message)
+    const taskBreakdown = renderPlanDocuments(model)['planning/task-breakdown.md'] ?? ''
+    assert.match(taskBreakdown, /## Frontend routing/)
+    assert.match(taskBreakdown, /## Backend route handlers/)
+    assert.match(taskBreakdown, /\[Canonical TODO\]\(implementation-plan\.md#route-login\)/)
+
+    const oversizedModel = { ...bundle.model, cursorPlan: createPlan('x'.repeat(72_000)) }
+    const oversized = validatePlan(oversizedModel, renderPlanDocuments(oversizedModel), input)
+    assert.equal(oversized.ok, false)
+    assert.match(oversized.message, /serialized context characters; the limit is 70000/)
+    assert.match(oversized.message, /Split this TODO in Plan/)
+  })
+
   it('omits mapping parents outside the selected Figma evidence', () => {
     const input = loginGenerationInput()
     input.project.plan.framework = 'react'
@@ -71,6 +124,11 @@ describe('compiled plan', () => {
     assert.equal(bundle.model.unknowns.some((item) => item.message.startsWith('Response body of POST /api/auth/login')), true)
     assert.equal(JSON.stringify(bundle.model.apis).includes('responseBody'), false)
     assert.equal(/\b(react|vue|angular|next)\b/i.test(JSON.stringify(bundle.spec)), false)
+      assert.match(bundle.documents['specs/design-specification.md'] ?? '', /Component instances and bindings/)
+      assert.match(bundle.documents['specs/design-specification.md'] ?? '', /State model/)
+      assert.match(bundle.documents['architecture/architecture.md'] ?? '', /Frontend routes are listed above/)
+      assert.match(bundle.documents['architecture/architecture.md'] ?? '', /External API paths do not imply local backend handlers/)
+      assert.match(bundle.documents['specs/api-specification.md'] ?? '', /Consumed by:/)
     for (const heading of [
       'Project overview',
       'Product objectives',
@@ -164,6 +222,25 @@ describe('compiled plan', () => {
     assert.deepEqual(context.apiContracts.map((operation) => operation.id), ['op-login'])
     assert.equal(context.apiContracts.some((operation) => operation.id === 'op-other'), false)
     assert.equal(context.screenSpecifications[0]?.name, 'Login')
+  })
+
+  it('limits API client task context to its declared operation', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const bundle = compileBlueprint(input, 'approved')
+    const context = taskContext(bundle.model, 'login-submit')!
+    const login = context.apiContracts[0]!
+    context.apiContracts.push({ ...login, id: 'op-other', name: 'Other', path: '/api/other' })
+    const todo: CursorTodo = {
+      id: 'api-login', content: 'Call the login API.', kind: 'code', section: '', screenId: null,
+      screenIds: [], operationIds: ['op-login'], category: 'api-client', screenScope: [], componentIds: [],
+      requirementIds: [], nodeIds: [], graphTaskIds: ['login-submit'], evidence: [], check: '', checks: [],
+      documents: [], dependsOn: [], files: ['src/api.ts'], behaviorId: '', behaviorGoal: '', decisionId: '',
+      decision: '', use: '', goal: ''
+    }
+    const message = todoContextMessage(bundle.model.config!, todo, bundle.graph, { 'login-submit': context })
+    assert.match(message.content, /op-login/)
+    assert.doesNotMatch(message.content, /op-other|\/api\/other/)
   })
 })
 

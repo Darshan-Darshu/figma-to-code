@@ -1,4 +1,5 @@
 import { commandText, frameworkAdapter, type FrameworkAdapter } from './adapter.js'
+import { readCursorPlan } from './planning-tools.js'
 import type { PlanModel, SpecScreen } from './types.js'
 
 const NONE = 'Nothing is recorded.'
@@ -52,6 +53,7 @@ export function renderPlanDocuments(model: PlanModel): Record<string, string> {
     section('Design system', design),
     section('Functional requirements', requirements),
     section('API integration', apis),
+    section('Implementation gaps', gapText(model)),
     section('Business rules', rules),
     section('Component specifications', components),
     section('Architecture decisions', decisions),
@@ -202,11 +204,32 @@ function renderScreen(model: PlanModel, screen: SpecScreen): string {
     const required = field.required ? ' required' : ''
     const format = field.format ? ` format ${field.format}` : ''
     lines.push(`- ${field.name} (${field.nodeId})${required}${format} path ${field.path}`)
+    for (const rule of field.rules ?? []) lines.push(`  - rule: ${JSON.stringify(rule)}`)
   }
+  lines.push('', '#### Component instances and bindings')
+  const bindings = screen.bindings ?? []
+  const localControls = screen.localControls ?? []
+  if (bindings.length === 0 && localControls.length === 0) lines.push(NONE)
+  for (const item of bindings) {
+    const binding = item.binding
+    const componentId = binding.componentId ?? item.component?.contract.id
+    lines.push(`- node:${binding.nodeId} role=${binding.role} path=${binding.path || 'none'}${componentId ? ` component:${componentId}` : ''}`)
+    if (item.component) {
+      lines.push(`  - props: ${JSON.stringify(item.component.props)}`)
+      if (Object.keys(item.component.slots).length > 0) lines.push(`  - slots: ${JSON.stringify(item.component.slots)}`)
+    }
+    if (item.rules.length > 0) lines.push(`  - rules: ${JSON.stringify(item.rules)}`)
+  }
+  for (const control of localControls) lines.push(`- node:${control.nodeId} local ${control.kind} (source: ${control.source})`)
   lines.push('', '#### Queries')
   if (screen.queries.length === 0) lines.push(NONE)
   for (const query of screen.queries) {
     lines.push(`- ${query.name} ${query.method} ${query.path} (${query.operationId})`)
+    if (query.trigger) lines.push(`  - trigger: ${query.trigger}`)
+    if (query.cache) lines.push(`  - cache: ${query.cache}`)
+    for (const [state, feature] of [['loading', query.loadingFeature], ['empty', query.emptyFeature], ['success', query.successFeature], ['error', query.errorFeature]] as const) {
+      if (feature) lines.push(`  - ${state}: ${feature}`)
+    }
     for (const map of query.requestMap) lines.push(`  - ${map.from} -> ${map.to}`)
   }
   lines.push('', '#### Actions')
@@ -214,10 +237,17 @@ function renderScreen(model: PlanModel, screen: SpecScreen): string {
   for (const action of screen.actions) {
     const call = action.call ? `${action.call.method} ${action.call.path}` : 'no call'
     lines.push(`- ${action.name} ${action.event ?? 'event'} ${call}`)
+    if (action.precondition) lines.push(`  - when: ${action.precondition}`)
     for (const map of action.call?.requestMap ?? []) lines.push(`  - ${map.from} -> ${map.to}`)
+    for (const step of action.steps ?? []) lines.push(`  - step: ${JSON.stringify(step)}`)
     for (const step of action.onSuccess) lines.push(`  - success: ${step}`)
     for (const step of action.onFailure) lines.push(`  - failure: ${step}`)
   }
+  if (screen.state) lines.push('', '#### State model', `\`\`\`json\n${JSON.stringify(screen.state, null, 2)}\n\`\`\``)
+  if (screen.permissions) {
+    lines.push('', '#### Permissions', `Gates: ${JSON.stringify(screen.permissions.gates)}`, `Roles: ${JSON.stringify(screen.permissions.roles)}`, `Role source: ${JSON.stringify(screen.permissions.source)}`)
+  }
+  if (screen.annotations?.length) lines.push('', '#### Annotation references', ...screen.annotations.map((annotation) => `- node:${annotation.nodeId} ${JSON.stringify(annotation)}`))
   const states = [...new Set(screen.frames.map((frame) => frame.role))]
   lines.push('', '#### UI states', states.length > 0 ? states.map((state) => `- ${state}`).join('\n') : NONE)
   for (const role of ['loading', 'empty', 'error', 'success'] as const) {
@@ -250,11 +280,23 @@ function apiText(model: PlanModel): string {
   if (model.apis.operations.length === 0) return NONE
   return model.apis.operations.map((operation) => {
     const lines = [`- ${operation.method} ${operation.path} (${operation.id})`]
+    lines.push(`  Name: ${operation.name}`)
     if (operation.parameters.length > 0) lines.push(`  Parameters: ${operation.parameters.map((item) => item.name).join(', ')}`)
     if (operation.requestFields.length > 0) lines.push(`  Request fields: ${operation.requestFields.join(', ')}`)
+    if (operation.requestSchema) lines.push(...schemaLines(operation.requestSchema, '  Request'))
     if (operation.successStatuses.length > 0) lines.push(`  Success: ${operation.successStatuses.join(', ')}`)
     if (operation.errorStatuses.length > 0) lines.push(`  Error: ${operation.errorStatuses.join(', ')}`)
+    for (const response of operation.responses ?? []) {
+      lines.push(`  Response ${response.status}:`)
+      if (response.schema) lines.push(...schemaLines(response.schema, '    body'))
+      else lines.push('    schema: not provided')
+    }
     if (operation.authProfileId) lines.push(`  Auth profile: ${operation.authProfileId}`)
+    const consumers = model.spec.screens.flatMap((screen) => [
+      ...screen.queries.filter((query) => query.operationId === operation.id).map(() => `${screen.name} query`),
+      ...screen.actions.filter((action) => action.call?.operationId === operation.id).map((action) => `${screen.name} action ${action.name}`)
+    ])
+    lines.push(`  Consumed by: ${consumers.join(', ') || 'not mapped to a screen'}`)
     return lines.join('\n')
   }).join('\n')
 }
@@ -266,11 +308,38 @@ function ruleText(model: PlanModel): string {
 
 function componentText(model: PlanModel): string {
   if (model.components.components.length === 0) return NONE
-  return model.components.components.map((component) => {
-    const props = component.props.map((prop) => `${prop.name}: ${prop.type}`).join(', ') || 'none'
-    const events = component.events.join(', ') || 'none'
-    return `- ${component.name} (${component.id}) props ${props}; events ${events}`
-  }).join('\n')
+  const lines: string[] = []
+  for (const screen of model.spec.screens) {
+    const components = model.components.components.filter((component) => component.screenIds.includes(screen.id))
+    lines.push(`### ${screen.name} (${screen.id})`)
+    if (components.length === 0) lines.push(NONE)
+    for (const component of components) {
+      const props = component.props.map((prop) => `${prop.name}: ${prop.type}${prop.required ? ' (required)' : ''}${prop.defaultValue !== undefined ? ` (default ${JSON.stringify(prop.defaultValue)})` : ''}${prop.figmaProperty ? ` (Figma: ${prop.figmaProperty})` : ''}`).join(', ') || 'none'
+      const events = component.events.join(', ') || 'none'
+      const slots = component.slots?.map((slot) => `${slot.name}${slot.required ? ' (required)' : ''}`).join(', ') || 'none'
+      lines.push(`- ${component.name} (${component.id}) props ${props}; events ${events}; slots ${slots}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+function schemaLines(schema: import('../annotation/types.js').SchemaNode, prefix: string, required: Set<string> = new Set()): string[] {
+  const details = [schema.type, schema.format, schema.enumValues ? `enum=${JSON.stringify(schema.enumValues)}` : '', schema.minLength !== undefined ? `minLength=${schema.minLength}` : '', schema.maxLength !== undefined ? `maxLength=${schema.maxLength}` : '', schema.minimum !== undefined ? `minimum=${schema.minimum}` : '', schema.maximum !== undefined ? `maximum=${schema.maximum}` : '', schema.pattern ? `pattern=${schema.pattern}` : ''].filter(Boolean)
+  const lines = [`${prefix}: ${details.join('; ')}`]
+  for (const [name, child] of Object.entries(schema.properties ?? {})) {
+    lines.push(...schemaLines(child, `${prefix}.${name}${required.has(name) ? ' (required)' : ''}`, new Set(child.required ?? [])))
+  }
+  if (schema.items) lines.push(...schemaLines(schema.items, `${prefix}[]`))
+  return lines
+}
+
+function gapText(model: PlanModel): string {
+  const gaps = [
+    ...model.unknowns.map((gap) => ({ id: gap.id, kind: gap.kind, message: gap.message, fix: gap.fix, scope: gap.screenId ? ` (screen:${gap.screenId})` : '' })),
+    ...(model.gaps ?? []).filter((gap) => !gap.accepted).map((gap) => ({ id: gap.id, kind: 'source', message: gap.description, fix: gap.resolution, scope: gap.screenIds.length > 0 ? ` (screens:${gap.screenIds.join(', ')})` : '' }))
+  ]
+  if (gaps.length === 0) return NONE
+  return gaps.map((gap) => `- ${gap.id} [${gap.kind}] ${gap.message}${gap.fix ? ` Proposed resolution: ${gap.fix}` : ''}${gap.scope}`).join('\n')
 }
 
 function decisionText(model: PlanModel): string {
@@ -325,6 +394,8 @@ function architectureText(model: PlanModel): string {
     `Framework: ${adapter.label}`,
     'Routing:',
     routes.join('\n') || NONE,
+    'Frontend routes are listed above. External API paths do not imply local backend handlers.',
+    'Backend handler ownership: not established by this plan unless supported by an explicit project requirement and existing server framework evidence.',
     'Folders:',
     adapter.directories.map((dir) => `- ${dir}`).join('\n'),
     `API calls use ${dataLabel(adapter)}.`,
@@ -343,7 +414,13 @@ function nonFunctionalText(model: PlanModel): string {
 }
 
 function implementationPlan(model: PlanModel): string {
-  if (model.cursorPlan?.trim()) return model.cursorPlan.endsWith('\n') ? model.cursorPlan : `${model.cursorPlan}\n`
+  if (model.cursorPlan?.trim()) {
+    const plan = model.cursorPlan.endsWith('\n') ? model.cursorPlan : `${model.cursorPlan}\n`
+    const todos = readCursorPlan(model.cursorPlan)
+    return todos?.some((todo) => todo.category)
+      ? `${plan}\n## TODO groups\n\nSee [task-breakdown.md](task-breakdown.md) for category lists derived from this executable TODO sequence.\n`
+      : plan
+  }
   const lines = ['# Implementation plan', '']
   const identity = identityText(model)
   if (identity) lines.push(identity, '')
@@ -374,6 +451,36 @@ export function compilerPlanning(model: PlanModel): { implementation: string; ta
 }
 
 function taskBreakdown(model: PlanModel): string {
+  const cursorTodos = model.cursorPlan?.trim() ? readCursorPlan(model.cursorPlan) : null
+  if (cursorTodos?.some((todo) => todo.category)) {
+    const groups: [NonNullable<(typeof cursorTodos)[number]['category']>, string][] = [
+      ['shared-foundation', 'Shared foundation'],
+      ['screen-component', 'Screen components and behavior'],
+      ['api-client', 'API client integration'],
+      ['frontend-route', 'Frontend routing'],
+      ['backend-handler', 'Backend route handlers'],
+      ['integration', 'Integration'],
+      ['verification', 'Verification']
+    ]
+    const lines = ['# Task breakdown', '', 'These category lists are derived from the canonical executable TODO sequence in implementation-plan.md.', '']
+    for (const [category, title] of groups) {
+      const todos = cursorTodos.filter((todo) => todo.category === category)
+      lines.push(`## ${title}`, '')
+      if (todos.length === 0) lines.push(NONE, '')
+      for (const todo of todos) {
+        const scope = [
+          ...todo.screenIds.map((id) => `screen:${id}`),
+          ...todo.componentIds.map((id) => `component:${id}`),
+          ...todo.operationIds.map((id) => `operation:${id}`),
+          ...todo.requirementIds.map((id) => `requirement:${id}`),
+          ...todo.nodeIds.map((id) => `node:${id}`)
+        ]
+        const anchor = todo.id.toLowerCase().replace(/[^a-z0-9 -]/g, '').trim().replace(/\s+/g, '-')
+        lines.push(`### ${todo.id}`, '', `[Canonical TODO](implementation-plan.md#${anchor})`, '', todo.content, '', `Scope: ${scope.join(', ') || 'shared project scope'}`, `Depends on: ${todo.dependsOn.join(', ') || 'none'}`, `Files: ${todo.files.join(', ') || 'none'}`, `Required Markdown: ${todo.documents.join(', ') || 'none'}`, `Use: ${todo.use || 'see the canonical TODO'}`, `Goal: ${todo.goal || 'see the canonical TODO'}`, '')
+      }
+    }
+    return lines.join('\n')
+  }
   const lines = ['# Task breakdown', '']
   for (const phase of ['foundation', 'screen', 'verification'] as const) {
     const tasks = model.graph.tasks.filter((task) => task.phase === phase)

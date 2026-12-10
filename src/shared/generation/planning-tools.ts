@@ -204,21 +204,25 @@ function reportNote(state: PlanningToolState, text: string): PlanningToolResult 
 
 function writePlan(state: PlanningToolState, body: string): PlanningToolResult {
   const framework = state.input.project.plan.framework ?? ''
-  const error = acceptCursorPlan(body, state.facts, framework)
+  const error = acceptCursorPlan(body, state.facts, framework, true)
   if (error) return { text: error }
   state.plan = body.trim()
   return { text: 'Plan written.', plan: state.plan }
 }
 
-export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framework: string): string | null {
+export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framework: string, requireVersion2 = false): string | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return parsed.error
+  if (requireVersion2 && parsed.taskSchemaVersion !== 2) return 'New plans must use taskSchemaVersion: 2 with categorized, scoped TODOs.'
   const blocks = planSections(parsed.body)
   if (!blocks.some((block) => block.title === 'Decisions')) return 'The plan needs a Decisions section.'
   if (!blocks.some((block) => block.title === 'Tests')) return 'The plan needs a Tests section.'
   if (!isBehaviorPlan(parsed.body)) return 'The plan must group file todos under Behavior sections.'
   const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
   if ('error' in analyzed) return analyzed.error
+  for (const todo of analyzed.todos) {
+    for (const source of todo.evidence) if (!sourceSeen(facts.returned, source)) return `Refused backend-handler evidence ${source}. Read it before planning local handler work.`
+  }
   const validation = readPlanValidation(markdown)
   if ('error' in validation) return validation.error
   const decisionError = validationDecisionError(parsed.body, validation.checks)
@@ -255,6 +259,11 @@ export function acceptCursorPlan(markdown: string, facts: PlanningFacts, framewo
   return null
 }
 
+export function readTaskSchemaVersion(markdown: string): number | null {
+  const parsed = parseFrontmatter(markdown)
+  return 'error' in parsed ? null : parsed.taskSchemaVersion
+}
+
 function namesOtherFramework(markdown: string, framework: string): boolean {
   const selected = framework.trim().toLowerCase()
   for (const name of ['vue', 'angular', 'svelte']) {
@@ -264,7 +273,12 @@ function namesOtherFramework(markdown: string, framework: string): boolean {
   return false
 }
 
-function parseFrontmatter(markdown: string): { name: string; overview: string; todos: { id: string; content: string; status: string; behavior: string }[]; body: string } | { error: string } {
+const TODO_CATEGORIES = ['shared-foundation', 'screen-component', 'api-client', 'frontend-route', 'backend-handler', 'integration', 'verification'] as const
+type TodoCategory = typeof TODO_CATEGORIES[number]
+type TodoScope = { screens: string[]; components: string[]; operations: string[]; requirements: string[]; nodes: string[]; graphTasks: string[]; evidence: string[] }
+type ParsedTodo = { id: string; content: string; status: string; behavior: string; category: TodoCategory | null; scope: TodoScope }
+
+function parseFrontmatter(markdown: string): { name: string; overview: string; taskSchemaVersion: number; todos: ParsedTodo[]; body: string } | { error: string } {
   const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
   if (!match) return { error: 'The plan needs frontmatter.' }
   const body = match[2] ?? ''
@@ -275,22 +289,43 @@ function parseFrontmatter(markdown: string): { name: string; overview: string; t
   const name = typeof data.name === 'string' ? data.name.trim() : ''
   const overview = typeof data.overview === 'string' ? data.overview.trim() : ''
   if (!name || !overview) return { error: 'The plan needs a name and an overview.' }
-  const todos: { id: string; content: string; status: string; behavior: string }[] = []
+  const taskSchemaVersion = data.taskSchemaVersion === undefined ? 1 : data.taskSchemaVersion
+  if (taskSchemaVersion !== 1 && taskSchemaVersion !== 2) return { error: 'taskSchemaVersion must be 1 or 2.' }
+  const todos: ParsedTodo[] = []
   for (const item of Array.isArray(data.todos) ? data.todos : []) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return { error: 'Each todo must be an object.' }
     const todo = item as Record<string, unknown>
+    const category = typeof todo.category === 'string' && (TODO_CATEGORIES as readonly string[]).includes(todo.category) ? todo.category as TodoCategory : null
+    const rawScope = todo.scope
+    const scopeData = rawScope && typeof rawScope === 'object' && !Array.isArray(rawScope) ? rawScope as Record<string, unknown> : {}
+    const scope: TodoScope = { screens: [], components: [], operations: [], requirements: [], nodes: [], graphTasks: [], evidence: [] }
+    for (const key of Object.keys(scope) as (keyof TodoScope)[]) {
+      const entries = scopeData[key]
+      if (entries === undefined) continue
+      if (!Array.isArray(entries) || entries.some((entry) => typeof entry !== 'string' || !entry.trim())) return { error: `Todo ${String(todo.id ?? '')} scope.${key} must be a list of non-empty strings.` }
+      scope[key] = [...new Set((entries as string[]).map((entry) => entry.trim()))]
+    }
+    if (taskSchemaVersion === 2 && !category) return { error: `Todo ${String(todo.id ?? '')} needs a supported category.` }
+    if (taskSchemaVersion === 2 && (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope))) return { error: `Todo ${String(todo.id ?? '')} needs a structured scope.` }
+    if (taskSchemaVersion === 2 && (scope.screens.length > 0 || scope.operations.length > 0) && scope.graphTasks.length === 0) return { error: `Todo ${String(todo.id ?? '')} needs explicit graphTasks for its screen/API scope.` }
+    if (category === 'screen-component' && (scope.screens.length === 0 || scope.graphTasks.length === 0 || (scope.components.length === 0 && scope.nodes.length === 0))) return { error: `Todo ${String(todo.id ?? '')} needs scoped screens, graph tasks, and component or node IDs.` }
+    if (category === 'api-client' && (scope.operations.length === 0 || scope.graphTasks.length === 0)) return { error: `Todo ${String(todo.id ?? '')} needs scoped operations and graph tasks.` }
+    if (category === 'frontend-route' && (scope.screens.length === 0 || scope.graphTasks.length === 0)) return { error: `Todo ${String(todo.id ?? '')} needs scoped screens and graph tasks.` }
+    if (category === 'backend-handler' && (scope.operations.length === 0 || scope.graphTasks.length === 0 || !scope.evidence.some((source) => /^(?:file|document):/.test(source)))) return { error: `Backend-handler todo ${String(todo.id ?? '')} needs operations, graph tasks, and explicit file/document evidence.` }
     todos.push({
       id: typeof todo.id === 'string' ? todo.id.trim() : '',
       content: typeof todo.content === 'string' ? todo.content.trim() : '',
       status: typeof todo.status === 'string' ? todo.status : '',
-      behavior: typeof todo.behavior === 'string' ? todo.behavior.trim() : ''
+      behavior: typeof todo.behavior === 'string' ? todo.behavior.trim() : '',
+      category,
+      scope
     })
   }
   if (todos.length === 0) return { error: 'The plan needs at least one todo.' }
   if (todos.some((todo) => !todo.id || !todo.content || todo.status !== 'pending')) return { error: 'Each todo needs content and status pending.' }
   if (todos.some((todo) => ['__proto__', 'constructor', 'prototype'].includes(todo.id))) return { error: 'The plan contains a reserved todo ID.' }
   if (new Set(todos.map((todo) => todo.id)).size !== todos.length) return { error: 'The plan contains duplicate todo IDs.' }
-  return { name, overview, todos, body }
+  return { name, overview, taskSchemaVersion, todos, body }
 }
 
 function planSections(body: string): { title: string; text: string; depth: number; start: number; end: number }[] {
@@ -362,7 +397,7 @@ export interface PlanBehavior {
   section: string
 }
 
-function analyzeBehaviorPlan(body: string, todos: { id: string; content: string; behavior: string }[]): { todos: CursorTodo[]; behaviors: PlanBehavior[]; steps: ReturnType<typeof planSections> } | { error: string } {
+function analyzeBehaviorPlan(body: string, todos: ParsedTodo[]): { todos: CursorTodo[]; behaviors: PlanBehavior[]; steps: ReturnType<typeof planSections> } | { error: string } {
   const blocks = planSections(body)
   const groups = blocks.filter((block) => block.depth === 2 && /^behavior\s+\S+/i.test(block.title))
   const decisions = decisionEntries(body)
@@ -421,8 +456,15 @@ function analyzeBehaviorPlan(body: string, todos: { id: string; content: string;
       kind: 'code',
       section,
       screenId: citedValues(section, 'screen')[0] ?? null,
-      screenIds: citedValues(section, 'screen'),
-      operationIds: citedValues(section, 'operation'),
+      screenIds: [...new Set([...citedValues(section, 'screen'), ...todo.scope.screens])],
+      operationIds: [...new Set([...citedValues(section, 'operation'), ...todo.scope.operations])],
+      category: todo.category,
+      screenScope: todo.scope.screens,
+      componentIds: todo.scope.components,
+      requirementIds: todo.scope.requirements,
+      nodeIds: todo.scope.nodes,
+      graphTaskIds: todo.scope.graphTasks,
+      evidence: todo.scope.evidence,
       check: '',
       checks: [],
       documents: [...new Set([...section.matchAll(/(?:[\w.-]+\/)*[\w.-]+\.md\b/gi)].map((match) => match[0]))],
@@ -565,6 +607,13 @@ export interface CursorTodo {
   screenId: string | null
   screenIds: string[]
   operationIds: string[]
+  category: TodoCategory | null
+  screenScope: string[]
+  componentIds: string[]
+  requirementIds: string[]
+  nodeIds: string[]
+  graphTaskIds: string[]
+  evidence: string[]
   check: string
   checks: string[]
   documents: string[]
@@ -614,7 +663,9 @@ export function readCursorPlan(markdown: string): CursorTodo[] | null {
     const kind = /^Kind:\s*verification\s*$/mi.test(section) ? 'verification' as const : 'code' as const
     const documents = [...new Set([...section.matchAll(/(?:[\w.-]+\/)*[\w.-]+\.md\b/gi)].map((match) => match[0]))]
     const dependsOn = (section.match(/^Depends(?: on)?:\s*(.+)$/mi)?.[1] ?? '').split(/[,\s]+/).filter(Boolean).filter((id) => id !== 'none')
-    return { id: todo.id, content: todo.content, kind, section, screenId: screenIds[0] ?? null, screenIds, operationIds, check, checks, documents, dependsOn, files, behaviorId: '', behaviorGoal: '', decisionId: '', decision: '', use: '', goal: '' }
+    const scopedScreens = [...new Set([...screenIds, ...todo.scope.screens])]
+    const scopedOperations = [...new Set([...operationIds, ...todo.scope.operations])]
+    return { id: todo.id, content: todo.content, kind, section, screenId: scopedScreens[0] ?? null, screenIds: scopedScreens, operationIds: scopedOperations, category: todo.category, screenScope: todo.scope.screens, componentIds: todo.scope.components, requirementIds: todo.scope.requirements, nodeIds: todo.scope.nodes, graphTaskIds: todo.scope.graphTasks, evidence: todo.scope.evidence, check, checks, documents, dependsOn, files, behaviorId: '', behaviorGoal: '', decisionId: '', decision: '', use: '', goal: '' }
   })
 }
 

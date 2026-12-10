@@ -140,4 +140,27 @@ Goal: E
     assert.match(cursorPlanError(behaviorPlan().replace('Decision: d-auth', 'Decision: missing')) ?? '', /Decision/)
     assert.match(cursorPlanError(behaviorPlan().replace('- read: The API error is visible under the form. Decision: d-auth. Files: src/auth/LoginForm.tsx', '- lint')) ?? '', /Unknown validation check: lint/)
   })
+
+  it('reads versioned component and route scopes and requires evidence for backend handlers', () => {
+    const scoped = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replace(
+      '    content: Render the login form\n    status: pending\n',
+      '    content: Render the login form\n    status: pending\n    category: screen-component\n    scope:\n      screens: [login]\n      components: [login-form]\n      nodes: ["2:2"]\n      graphTasks: [login-form]\n'
+    ).replace(
+      '    content: Call the login API\n    status: pending\n',
+      '    content: Call the login API\n    status: pending\n    category: api-client\n    scope:\n      operations: [login-operation]\n      graphTasks: [login-submit]\n'
+    )
+    const todos = readCursorPlan(scoped)
+    assert.equal(todos?.[0]?.category, 'screen-component')
+    assert.deepEqual(todos?.[0]?.screenScope, ['login'])
+    assert.deepEqual(todos?.[0]?.componentIds, ['login-form'])
+    assert.deepEqual(todos?.[0]?.nodeIds, ['2:2'])
+    assert.equal(todos?.[1]?.category, 'api-client')
+    assert.deepEqual(todos?.[1]?.operationIds, ['login-operation'])
+    assert.deepEqual(todos?.[1]?.graphTaskIds, ['login-submit'])
+
+    const unsupportedBackend = scoped.replace('category: api-client', 'category: backend-handler')
+    assert.match(cursorPlanError(unsupportedBackend) ?? '', /explicit file\/document evidence/)
+    const evidencedBackend = unsupportedBackend.replace('      operations: [login-operation]', '      operations: [login-operation]\n      evidence: [file:src/server/routes.ts]')
+    assert.equal(cursorPlanError(evidencedBackend), null)
+  })
 })

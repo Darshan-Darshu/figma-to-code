@@ -1,5 +1,5 @@
 import type { AnnotationPlanIdentity, CompileInput } from '../annotation/compile.js'
-import type { ActionStep, AppliedRule, BusinessRule, CatalogOperation, ComponentContract, IrBinding, NodeAnnotation, PermissionGate, PlanAssumption, PlanCriterion, PlanLink, ProjectStore, RenderMode, RoleDefinition, RuleOverride, ScreenQuery, ScreenState } from '../annotation/types.js'
+import type { ActionStep, AppliedRule, BusinessRule, CatalogOperation, ComponentContract, IrBinding, NodeAnnotation, PermissionGate, PlanAssumption, PlanCriterion, PlanLink, ProjectStore, RenderMode, RoleDefinition, RuleOverride, SchemaNode, ScreenQuery, ScreenState } from '../annotation/types.js'
 
 export type { AnnotationPlanIdentity, CompileInput, PlanAssumption, PlanCriterion, PlanLink }
 
@@ -287,6 +287,8 @@ export interface ApiContract {
   path: string
   parameters: { name: string; in: string; required: boolean }[]
   requestFields: string[]
+  requestSchema?: SchemaNode
+  responses?: { status: string; schema?: SchemaNode }[]
   successStatuses: string[]
   errorStatuses: string[]
   authProfileId?: string
@@ -301,9 +303,10 @@ export interface RegistryComponent {
   id: string
   name: string
   figmaName?: string
-  props: { name: string; type: string }[]
+  props: { name: string; type: string; required?: boolean; defaultValue?: unknown; figmaProperty?: string }[]
   events: string[]
   screenIds: string[]
+  slots?: { name: string; required: boolean }[]
 }
 
 export interface ComponentRegistry {
