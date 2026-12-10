@@ -313,7 +313,9 @@ describe('completeGenerationTurn', () => {
 
 describe('completeAgentTurn', () => {
   it('uses separate configurable planning waits and bounds a stalled first response', async () => {
-    assert.deepEqual(generationWaitSettings({}), { firstByteMs: 60_000, idleMs: 60_000, deadlineMs: 180_000, phaseMs: 600_000, runMs: 1_800_000, toolMs: 180_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000 })
+    assert.deepEqual(generationWaitSettings({}), { firstByteMs: 60_000, idleMs: 60_000, deadlineMs: 180_000, phaseMs: 600_000, runMs: 1_800_000, toolMs: 180_000, localToolMs: 10_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000 })
+    assert.equal(generationWaitSettings({ GENERATION_LOCAL_TOOL_TIMEOUT_MS: '250' }).localToolMs, 250)
+    assert.equal(generationWaitSettings({ GENERATION_LOCAL_TOOL_TIMEOUT_MS: '-1' }).localToolMs, 10_000)
     assert.equal(generationWaitSettings({ GENERATION_RUN_TIMEOUT_MS: '250', GENERATION_IDLE_TIMEOUT_MS: '-1' }).runMs, 250)
     assert.equal(generationWaitSettings({ GENERATION_IDLE_TIMEOUT_MS: '-1' }).idleMs, 60_000)
     const generation = await completeBoundedGenerationAgent([{ role: 'user', content: 'Implement.' }], [], async () => new Promise(() => {}), { firstByteMs: 10, idleMs: 10, deadlineMs: 30 })

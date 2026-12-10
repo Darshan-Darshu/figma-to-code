@@ -222,6 +222,14 @@ async function runShell(vscode, folder, blueprint, input, signal) {
   const line = [input.command, ...args].join(' ')
   const createLine = [config.create?.command, ...(config.create?.args || [])].join(' ')
   if (line === createLine) return createProject(vscode, folder, input.command, args, signal)
+  const script = input.command === 'npm' ? args[0] === 'test' ? 'test' : args[0] === 'run' ? args[1] : undefined : undefined
+  if (script) {
+    const packageRead = readFile(folder, 'package.json')
+    if (!packageRead.ok) return { ok: false, code: 'failed', text: `Cannot validate ${line}: package.json is not readable. ${packageRead.text}` }
+    let manifest
+    try { manifest = JSON.parse(packageRead.text) } catch { return { ok: false, code: 'failed', text: `Cannot validate ${line}: package.json is missing or invalid.` } }
+    if (typeof manifest?.scripts?.[script] !== 'string' || !manifest.scripts[script].trim()) return { ok: false, code: 'failed', text: `Cannot validate ${line}: package.json has no "${script}" script. Add the approved script and runner, or revise the plan. This check has not passed.` }
+  }
   const result = await browser.runTerminal(vscode, folder, 'Generation', input.command, args, undefined, signal)
   return { ok: result.code === 0, text: result.text }
 }

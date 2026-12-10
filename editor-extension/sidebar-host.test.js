@@ -66,6 +66,58 @@ describe('bugs panel', () => {
     } finally { fs.rmSync(folder, { recursive: true, force: true }) }
   })
 
+  it('restores exhausted and stale-artifact runs with Restart rather than Retry', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-budget-restore-'))
+    try {
+      fs.writeFileSync(path.join(folder, '.figma-plan.json'), JSON.stringify({ artifactId: 'approved' }))
+      for (const saved of [
+        { agentBudgetArtifactId: 'approved', agentBudgetExhausted: true, blocked: { taskId: 'api', reason: 'Time budget exhausted.' } },
+        { agentBudgetArtifactId: 'old', blocked: { taskId: 'api', reason: 'Old artifact.' } }
+      ]) {
+        fs.writeFileSync(path.join(folder, 'generation-state.json'), JSON.stringify({ ...saved, agentTodos: { api: { title: 'Implement API', stage: 'blocked' } } }))
+        const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+        const page = webview()
+        panel.resolveWebviewView({ webview: page })
+        assert.match(page.htmlText, /data-action="restart"/)
+        assert.doesNotMatch(page.htmlText, /data-action="retry"/)
+        assert.match(page.htmlText, /Review Plan/)
+        panel.start()
+        assert.equal(panel.child, null)
+      }
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
+  it('traces local read execution and forwarding without logging document bodies or forwarding stale results', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-read-lifecycle-'))
+    const results = []
+    const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+    panel.folder = folder
+    panel.blueprint = '/blue'
+    panel.child = { result: (...args) => { results.push(args); return true } }
+    try {
+      fs.writeFileSync(path.join(folder, 'README.md'), 'PRIVATE_DOCUMENT_BODY')
+      const request = JSON.stringify({ type: 'tool', id: '1', name: 'read_file', input: { path: 'README.md', format: 'page', offset: '0' } })
+      panel.onLine(request)
+      panel.onLine(request)
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(results.length, 1)
+      assert.match(JSON.stringify(results), /PRIVATE_DOCUMENT_BODY/)
+      assert.doesNotMatch(JSON.stringify(panel.state), /PRIVATE_DOCUMENT_BODY/)
+      assert.match(JSON.stringify(panel.state), /extension received request|execution started|result write completed|duplicate request ignored/)
+      panel.onLine(JSON.stringify({ type: 'tool', id: '2', name: 'read_file', input: { path: 'README.md', format: 'page', offset: '0' } }))
+      panel.child = { result: () => { throw new Error('Must not forward an old result to a replacement child') } }
+      panel.runId += 1
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(results.length, 1)
+      assert.equal(panel.pendingTools.size, 0)
+      panel.stopping = true
+      panel.child = { result: (...args) => { results.push(args); return true } }
+      panel.onLine(JSON.stringify({ type: 'tool', id: '3', name: 'read_file', input: { path: 'README.md', format: 'page', offset: '0' } }))
+      assert.equal(results.at(-1)[3], 'rejected')
+      assert.equal(panel.pendingTools.size, 0)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
   it('rejects stale generation actions and blocks replacement until an aborted edit settles', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-stop-'))
     fs.mkdirSync(path.join(folder, 'src'))

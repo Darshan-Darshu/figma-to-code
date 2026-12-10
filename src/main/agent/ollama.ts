@@ -193,6 +193,7 @@ export function generationWaitSettings(env: NodeJS.ProcessEnv = process.env) {
     phaseMs: positive(env.GENERATION_PHASE_TIMEOUT_MS, 600_000),
     runMs: positive(env.GENERATION_RUN_TIMEOUT_MS, 1_800_000),
     toolMs: positive(env.GENERATION_TOOL_TIMEOUT_MS, 180_000),
+    localToolMs: positive(env.GENERATION_LOCAL_TOOL_TIMEOUT_MS, 10_000),
     shellMs: positive(env.GENERATION_COMMAND_TIMEOUT_MS, 300_000),
     browserMs: positive(env.GENERATION_BROWSER_TIMEOUT_MS, 120_000),
     cleanupMs: positive(env.GENERATION_CLEANUP_TIMEOUT_MS, 15_000)

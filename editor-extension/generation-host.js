@@ -41,7 +41,13 @@ class GenerationPanel {
       const saved = JSON.parse(fs.readFileSync(path.join(folder, 'generation-state.json'), 'utf8'))
       const marker = JSON.parse(fs.readFileSync(path.join(folder, '.figma-plan.json'), 'utf8'))
       if (!saved.agentTodos || typeof saved.agentTodos !== 'object' || Array.isArray(saved.agentTodos)) return
-      if (saved.agentBudgetArtifactId && saved.agentBudgetArtifactId !== (marker.artifactId || 'legacy')) return
+      if (saved.agentBudgetArtifactId && saved.agentBudgetArtifactId !== (marker.artifactId || 'legacy')) {
+        this.state.mode = 'blocked'
+        this.state.label = 'Approved plan changed'
+        this.state.restartRequired = true
+        this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: 'Saved generation belongs to another approved artifact. Restart generation to use this plan; existing files are preserved.' })
+        return
+      }
       this.state = applyGenerationEvent(this.state, { kind: 'tasks', artifactId: marker.artifactId, tasks: Object.entries(saved.agentTodos).map(([id, todo]) => ({ id, title: typeof todo?.title === 'string' ? todo.title : id })) })
       for (const [id, todo] of Object.entries(saved.agentTodos)) {
         if (!todo || typeof todo !== 'object') continue
@@ -50,6 +56,8 @@ class GenerationPanel {
       }
       this.state.mode = saved.blocked ? 'blocked' : 'stopped'
       this.state.label = saved.blocked ? 'Blocked' : 'Saved progress'
+      this.state.budgetExhausted = saved.agentBudgetExhausted === true || /time budget exhausted|(?:run|phase) deadline expired/i.test(saved.blocked?.reason || '')
+      if (saved.blocked?.reason) this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: saved.blocked.reason })
       this.state.identity = `${folder}:${marker.artifactId || 'legacy'}`
     } catch (error) {
       if (error.code !== 'ENOENT') {
@@ -78,6 +86,7 @@ class GenerationPanel {
 
   start(restart = false) {
     if (this.child) return
+    if (!restart && (this.state.budgetExhausted || this.state.restartRequired)) return
     if (this.pendingTools.size) {
       this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'blocked', label: 'Waiting for cancelled tools to finish' })
       this.render()
@@ -132,16 +141,40 @@ class GenerationPanel {
       return
     }
     if (message.type === 'cancel-tools') { this.stop(); return }
-    if (message.type === 'tool' && this.child && !this.stopping && sameFolder(this.folder, this.host.workspaceFolder())) {
+    if (message.type === 'tool' && this.child) {
       const child = this.child
+      const runId = this.runId
+      const trace = (stage) => {
+        if (this.runId !== runId) return
+        this.state = applyGenerationEvent(this.state, { kind: 'trace', tone: 'tool', id: message.id, line: `Tool ${/^\d+$/.test(String(message.id)) ? message.id : 'unknown'}: ${stage}` })
+      }
+      trace('extension received request')
+      if (this.stopping || !sameFolder(this.folder, this.host.workspaceFolder())) {
+        trace('request rejected: stopped or workspace changed')
+        void child.result(message.id, false, 'Tool request rejected because generation stopped or the workspace changed.', 'rejected')
+        this.render()
+        return
+      }
       const controller = new AbortController()
       const key = `${this.runId}:${message.id}`
+      if (this.pendingTools.has(key)) { trace('duplicate request ignored'); this.render(); return }
       this.pendingTools.set(key, controller)
-      void executeTool(this.host.vscode, this.folder, this.blueprint, message, controller.signal).then((result) => {
-        if (this.child === child && !this.stopping) child.result(message.id, result.ok === true, result.text || '', result.code || '')
+      const started = Date.now()
+      trace('execution started')
+      const forward = async (ok, text, code) => {
+        if (this.child !== child || this.stopping || this.runId !== runId) { trace('late result ignored: child replaced or stopped'); return }
+        trace(`result write started (${text.length} characters)`)
+        const sent = await child.result(message.id, ok, text, code)
+        trace(sent === false ? 'result write failed: child input closed' : 'result write completed')
+      }
+      void executeTool(this.host.vscode, this.folder, this.blueprint, message, controller.signal).then(async (result) => {
+        trace(`execution completed: ${result.code || (result.ok ? 'ok' : 'failed')} after ${Date.now() - started}ms`)
+        await forward(result.ok === true, result.text || '', result.code || '')
       }).catch((error) => {
-        if (this.child === child && !this.stopping) child.result(message.id, false, error.message, 'crash')
+        trace('execution or result write failed')
+        return forward(false, error.message, 'crash').catch(() => trace('error result write failed'))
       }).finally(() => { this.pendingTools.delete(key); this.render() })
+      this.render()
     }
   }
 
@@ -214,6 +247,9 @@ function spawnRun(blueprint, folder, onLine, onClose, restart = false) {
   ], { cwd: repo, env: { ...process.env, NODE_NO_WARNINGS: '1' } })
   let buffer = ''
   let stderr = ''
+  child.stdout.setEncoding('utf8')
+  child.stderr.setEncoding('utf8')
+  child.stdin.on('error', () => {})
   child.stdout.on('data', (chunk) => {
     buffer += chunk.toString()
     let breakAt = buffer.indexOf('\n')
@@ -231,8 +267,8 @@ function spawnRun(blueprint, folder, onLine, onClose, restart = false) {
   child.on('close', (code) => onClose(code ?? 1, stderr))
   return {
     result(id, ok, text, code) {
-      if (child.exitCode !== null || child.stdin.destroyed) return
-      child.stdin.write(`${JSON.stringify({ type: 'result', id, ok, text, ...(code ? { code } : {}) })}\n`)
+      if (child.exitCode !== null || child.stdin.destroyed || child.stdin.writableEnded) return Promise.resolve(false)
+      return new Promise((resolve) => child.stdin.write(`${JSON.stringify({ type: 'result', id, ok, text, ...(code ? { code } : {}) })}\n`, (error) => resolve(!error)))
     },
     cancel() {
       if (child.exitCode !== null || child.stdin.destroyed) return

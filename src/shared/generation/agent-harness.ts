@@ -23,6 +23,7 @@ import {
   PHASE_STEP_LIMIT,
   PHASE_TOKEN_BUDGET,
   READ_ONLY_TOOLS,
+  LOCAL_FILE_TOOLS,
   REPEAT_ISSUE,
   REPEAT_ISSUE_TEXT,
   SEARCH_SCATTER_TEXT,
@@ -74,8 +75,17 @@ export interface ScreenNote {
   attempts: number
 }
 
+interface DocumentReceipt {
+  status: 'failed' | 'received-excerpt' | 'received-complete'
+  offset: number
+  next: number | null
+  total: number
+  content: string
+  error?: string
+}
+
 export interface AgentState {
-  todos: Record<string, { title?: string; stage: TodoStage; edits: number; checks: { check: string; ok: boolean; detail: string }[]; context?: { index: string[]; documents: string[]; text: string; summary: string; ready: boolean } }>
+  todos: Record<string, { title?: string; stage: TodoStage; edits: number; checks: { check: string; ok: boolean; detail: string }[]; context?: { index: string[]; documents: string[]; text: string; summary: string; ready: boolean; receipts?: Record<string, DocumentReceipt>; required?: string[]; preparationTurns?: number; approachTurns?: number } }>
   elapsedMs?: number
   phaseElapsedMs?: number
   phaseRetries?: number
@@ -83,6 +93,7 @@ export interface AgentState {
   budgetTaskId?: string
   taskContextKey?: string
   validationBaseline?: number
+  budgetExhausted?: boolean
   emptyBuild: boolean
   scaffoldSteps: string[]
   blocked: { taskId: string; reason: string } | null
@@ -146,6 +157,7 @@ export function readAgentState(value: unknown): AgentState {
     emptyBuild: record.emptyBuild === true,
     taskContextKey: typeof record.agentTaskContextKey === 'string' ? record.agentTaskContextKey : undefined,
     validationBaseline: finiteDuration(record.agentValidationBaseline),
+    budgetExhausted: record.agentBudgetExhausted === true,
     elapsedMs: finiteDuration(record.agentElapsedMs),
     phaseElapsedMs: finiteDuration(record.agentPhaseElapsedMs),
     phaseRetries: finiteDuration(record.agentPhaseRetries),
@@ -193,6 +205,7 @@ function discardUnsignedVertexCalls(state: AgentState): void {
 export function agentStateText(state: AgentState): string {
   return `${JSON.stringify({
     agentTodos: state.todos,
+    agentBudgetExhausted: state.budgetExhausted === true,
     emptyBuild: state.emptyBuild,
     verified: [],
     written: [],
@@ -240,7 +253,7 @@ export async function runAgentHarness(input: {
   contexts?: Record<string, TaskContext | undefined>
   planning?: ApprovedPlanningContext
   cursorPlan?: string
-  limits?: { phaseMs?: number; runMs?: number; deadlineMs?: number; toolMs?: number; shellMs?: number; browserMs?: number; cleanupMs?: number }
+  limits?: { phaseMs?: number; runMs?: number; deadlineMs?: number; toolMs?: number; localToolMs?: number; shellMs?: number; browserMs?: number; cleanupMs?: number }
   now?: () => number
   persist?: (state: AgentState) => Promise<void>
 }): Promise<{ code: number; message: string; state: AgentState }> {
@@ -255,7 +268,7 @@ export async function runAgentHarness(input: {
   const priorElapsed = state.elapsedMs ?? 0
   let phaseStarted = started
   let priorPhaseElapsed = state.phaseElapsedMs ?? 0
-  const limits = { phaseMs: 600_000, runMs: 1_800_000, deadlineMs: 180_000, toolMs: 180_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000, ...input.limits }
+  const limits = { phaseMs: 600_000, runMs: 1_800_000, deadlineMs: 180_000, toolMs: 180_000, localToolMs: 10_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000, ...input.limits }
   const remaining = () => Math.min(limits.runMs - priorElapsed - Math.max(0, now() - started), limits.phaseMs - priorPhaseElapsed - Math.max(0, now() - phaseStarted))
   const waitKind = () => remaining() >= limits.deadlineMs ? 'request deadline' : limits.runMs - priorElapsed - Math.max(0, now() - started) <= limits.phaseMs - priorPhaseElapsed - Math.max(0, now() - phaseStarted) ? 'run deadline' : 'phase deadline'
   const updateElapsed = () => {
@@ -277,7 +290,7 @@ export async function runAgentHarness(input: {
       fatalToolFailure = `Generation time budget exhausted during ${state.activeScreen || 'setup'}. Restart generation to begin a new budget; existing files are preserved.`
       return { ok: false, code: 'timeout', text: fatalToolFailure }
     }
-    const cap = cleanup ? limits.cleanupMs : name === 'shell' || name === 'run_command' ? limits.shellMs : name === 'browser' ? limits.browserMs : limits.toolMs
+    const cap = LOCAL_FILE_TOOLS.has(name) ? limits.localToolMs : cleanup ? limits.cleanupMs : name === 'shell' || name === 'run_command' ? limits.shellMs : name === 'browser' ? limits.browserMs : limits.toolMs
     const deadlineMs = Math.max(1, Math.min(cap, cleanup ? cap : remaining()))
     const id = `tool-${++toolSequence}`
     const label = `${state.activeScreen || 'Setup'}: Waiting for ${name}${args.path ? ` ${args.path}` : args.action ? ` ${args.action}` : ''}`
@@ -295,8 +308,7 @@ export async function runAgentHarness(input: {
         if (io.signal?.aborted) abort()
       })
       const result = await Promise.race([input.io.call(name, args, { deadlineMs }), interrupted])
-      const documentRead = name === 'read_file' || name === 'glob_files'
-      if (result.code === 'timeout' && !cleanup && !documentRead) fatalToolFailure = result.text
+      if (result.code === 'timeout' && !cleanup) fatalToolFailure = result.text
       if (!result.ok) io.emit({ kind: 'feed', tone: 'note', line: result.text, taskId: state.activeScreen })
       return result
     } catch (error) {
@@ -355,8 +367,9 @@ export async function runAgentHarness(input: {
       code = 1; mode = 'blocked'; label = 'Blocked'
       message = fatalToolFailure || 'Generation stopped or exceeded its time budget before verification completed.'
     }
+    state.budgetExhausted = mode === 'blocked' && remaining() <= 0
     await save()
-    io.emit({ kind: 'status', mode, label, budgetExhausted: mode === 'blocked' && remaining() <= 0, restartRequired: mode === 'blocked' && !!state.budgetArtifactId && state.budgetArtifactId !== (input.config.artifactId ?? 'legacy') })
+    io.emit({ kind: 'status', mode, label, budgetExhausted: state.budgetExhausted, restartRequired: mode === 'blocked' && !!state.budgetArtifactId && state.budgetArtifactId !== (input.config.artifactId ?? 'legacy') })
     return { code, message, state }
   }
   const allowed = generationAllowed(input.spec, input.config)
@@ -486,7 +499,7 @@ export async function runAgentHarness(input: {
     }
   }
   if (activeTodo) pinTaskContext(activeTodo, state)
-  io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
+  io.emit({ kind: 'status', mode: 'running', label: activeTodo && !state.todos[activeTodo.id]?.context?.ready ? 'Understanding' : 'Implementing' })
   const streak: string[] = []
   const names: string[] = []
 
@@ -494,6 +507,12 @@ export async function runAgentHarness(input: {
     if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
     if (fatalToolFailure) return { kind: 'exit', result: await finish(1, fatalToolFailure, 'blocked', 'Blocked') }
     if (remaining() <= 0) return { kind: 'exit', result: await finish(1, `Generation ${state.elapsedMs! >= limits.runMs ? 'run' : 'phase'} time budget exhausted during ${state.activeScreen || 'setup'}. Restart generation to begin a new budget; existing files are preserved.`, 'blocked', 'Blocked') }
+    const preparation = activeTodo ? state.todos[activeTodo.id]?.context : undefined
+    if (preparation && !preparation.ready && ((preparation.approachTurns ?? 0) >= 2 || (preparation.preparationTurns ?? 0) >= 6)) {
+      const message = `${activeTodo!.id}: context preparation did not complete. Call prepare_task with the required documents and an implementation approach before editing. Review the plan or retry with the remaining time budget; existing files are preserved.`
+      state.blocked = { taskId: activeTodo!.id, reason: message }
+      return { kind: 'exit', result: await finish(1, message, 'blocked', 'Blocked') }
+    }
     if (state.phaseKind && state.phaseKind !== 'validate' && phaseOverBudget(state)) return { kind: 'phase', status: 'fail', budget: true }
     const stationarity = stationarityAction(streak)
     if (stationarity === 'stop') {
@@ -506,8 +525,9 @@ export async function runAgentHarness(input: {
     state.implementationRequired ||= !understanding && activeTodo?.kind !== 'verification' && taskEdits === 0 && (state.iteration >= EXPLORE_STREAK || explorationStreak(names))
     const notes = [
       stationarity === 'nudge' ? STATIONARITY_NUDGE_TEXT : '',
-      !checkFailed && (explorationStreak(names) || (state.implementationRequired && state.screenEdits === 0)) ? EXPLORE_NUDGE_TEXT : '',
-      !checkFailed && searchScatter(names, streak) ? SEARCH_SCATTER_TEXT : '',
+      !understanding && !checkFailed && (explorationStreak(names) || (state.implementationRequired && state.screenEdits === 0)) ? EXPLORE_NUDGE_TEXT : '',
+      !understanding && !checkFailed && searchScatter(names, streak) ? SEARCH_SCATTER_TEXT : '',
+      understanding && preparation?.approachTurns === 1 ? 'Required context is delivered. Call prepare_task now with your implementation approach and validation strategy. Further exploration without preparing this TODO will block generation.' : '',
       checkFailed ? BUILD_FAILED_TEXT : (iterationNudge(iteration, stepLimit) ?? '')
     ].filter(Boolean)
     for (const note of notes) state.messages.push({ role: 'user', content: note })
@@ -518,6 +538,10 @@ export async function runAgentHarness(input: {
       : toolsForTodo(state.phaseKind === 'repair' ? repairTools() : agentTools(closure, false), activeTodo, closure)
     state.messages = compactMessages(state.messages)
     if (JSON.stringify(state.messages.filter((message) => message.name === 'design_context')).length > 70000) return { kind: 'exit', result: await finish(1, 'Required task context exceeds the safe prompt budget. Split this TODO into smaller steps in Plan.', 'blocked', 'Blocked') }
+    if (preparation && understanding) {
+      preparation.preparationTurns = (preparation.preparationTurns ?? 0) + 1
+      if (preparation.required && preparation.required.every((file) => preparation.documents.includes(file))) preparation.approachTurns = (preparation.approachTurns ?? 0) + 1
+    }
     await save()
     let turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: Math.min(limits.deadlineMs, remaining()), taskId: state.activeScreen, waitKind: waitKind() })
     rememberPhaseUsage(turn)
@@ -543,7 +567,7 @@ export async function runAgentHarness(input: {
       state.blocked = { taskId: 'agent', reason: message }
       return { kind: 'exit', result: await finish(1, message, 'blocked', 'Blocked') }
     }
-    io.emit({ kind: 'status', mode: 'running', label: 'Implementing' })
+    io.emit({ kind: 'status', mode: 'running', label: understanding ? 'Understanding' : 'Implementing' })
     if (turn.content.trim()) io.emit({ kind: 'feed', tone: 'thinking', line: turn.content.trim() })
     if (turn.toolCalls.length === 0) {
       state.messages.push({ role: 'assistant', content: turn.content })
@@ -555,6 +579,7 @@ export async function runAgentHarness(input: {
     }
     const outcome = await applyCalls(turn, closure, input, state, io, streak, names, screenFiles, activeTodo, state.phaseKind === 'validate' ? completeValidation : undefined)
     if (io.cancelled()) return { kind: 'exit', result: await finish(0, 'Stopped.', 'stopped', 'Stopped') }
+    if (activeTodo && state.blocked?.taskId === activeTodo.id && !state.todos[activeTodo.id]?.context?.ready) return { kind: 'exit', result: await finish(1, state.blocked.reason, 'blocked', 'Blocked') }
     if (fatalToolFailure) return { kind: 'exit', result: await finish(1, fatalToolFailure, 'blocked', 'Blocked') }
     state.iteration = iteration
     if (state.implementationRequired) state.implementationTurns += 1
@@ -1551,6 +1576,7 @@ function copyState(state: AgentState): AgentState {
     todos: readTodoProgress(state.todos),
     emptyBuild: state.emptyBuild,
     taskContextKey: state.taskContextKey,
+    budgetExhausted: state.budgetExhausted === true,
     elapsedMs: state.elapsedMs,
     phaseElapsedMs: state.phaseElapsedMs,
     phaseRetries: state.phaseRetries,
@@ -1580,6 +1606,20 @@ function copyState(state: AgentState): AgentState {
   }
 }
 
+function readDocumentReceipts(value: unknown): Record<string, DocumentReceipt> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const receipts: Record<string, DocumentReceipt> = Object.create(null)
+  for (const [file, entry] of Object.entries(value)) {
+    if (!entry || typeof entry !== 'object') continue
+    const receipt = entry as DocumentReceipt
+    if (!['failed', 'received-excerpt', 'received-complete'].includes(receipt.status) || typeof receipt.content !== 'string' || !Number.isSafeInteger(receipt.offset) || receipt.offset < 0 || !Number.isSafeInteger(receipt.total) || receipt.total < receipt.content.length || (receipt.next !== null && (!Number.isSafeInteger(receipt.next) || receipt.next < 0 || receipt.next > receipt.total))) continue
+    if (receipt.status === 'received-complete' && (receipt.next !== null || receipt.content.length !== receipt.total)) continue
+    if (receipt.status === 'received-excerpt' && (receipt.next === null || receipt.next !== receipt.content.length || receipt.next >= receipt.total)) continue
+    Object.defineProperty(receipts, file, { value: { status: receipt.status, offset: receipt.offset, next: receipt.next, total: receipt.total, content: receipt.content, ...(typeof receipt.error === 'string' ? { error: receipt.error } : {}) }, enumerable: true, writable: true, configurable: true })
+  }
+  return receipts
+}
+
 function readTodoProgress(value: unknown): AgentState['todos'] {
   const result: AgentState['todos'] = {}
   if (!value || typeof value !== 'object' || Array.isArray(value)) return result
@@ -1591,7 +1631,14 @@ function readTodoProgress(value: unknown): AgentState['todos'] {
     const stage = stages.includes(item.stage as TodoStage) ? item.stage as TodoStage : 'pending'
     const checks = Array.isArray(item.checks) ? item.checks.flatMap((check) => check && typeof check.check === 'string' && typeof check.detail === 'string' && typeof check.ok === 'boolean' ? [{ check: check.check, detail: check.detail, ok: check.ok }] : []) : []
     const context = item.context && typeof item.context === 'object' ? item.context as Record<string, unknown> : null
-    const restored = context && typeof context.text === 'string' && typeof context.summary === 'string' ? { index: strings(context.index), documents: strings(context.documents), text: context.text, summary: context.summary, ready: context.ready === true } : undefined
+    const receipts = readDocumentReceipts(context?.receipts)
+    const documents = strings(context?.documents).filter((file) => receipts?.[file]?.status === 'received-complete' || receipts?.[file]?.status === 'received-excerpt')
+    const required = strings(context?.required)
+    const restored = context && typeof context.text === 'string' && typeof context.summary === 'string' ? {
+      index: strings(context.index), documents, text: receipts ? context.text : '', summary: receipts ? context.summary : '',
+      ready: !!receipts && context.ready === true && !!context.summary.trim() && required.every((file) => documents.includes(file)),
+      ...(receipts ? { receipts: { ...receipts }, required, preparationTurns: finiteDuration(context.preparationTurns), approachTurns: finiteDuration(context.approachTurns) } : {})
+    } : undefined
     Object.defineProperty(result, id, { value: { title: typeof item.title === 'string' ? item.title : undefined, stage, edits: finiteDuration(item.edits), checks, context: restored }, enumerable: true, writable: true, configurable: true })
   }
   return result
@@ -1757,7 +1804,7 @@ async function indexTaskDocuments(todo: CursorTodo, state: AgentState, io: Agent
     if (!Number.isSafeInteger(page.next) || page.next <= offset) throw new Error('Invalid Markdown discovery continuation.')
     offset = page.next
   } while (!io.cancelled())
-  state.todos[todo.id]!.context = { index: [...new Set(index)], documents: [], text: '', summary: '', ready: false }
+  state.todos[todo.id]!.context = { index: [...new Set(index)], documents: [], text: '', summary: '', ready: false, receipts: {}, preparationTurns: 0, approachTurns: 0 }
   pinTaskContext(todo, state)
 }
 
@@ -1772,9 +1819,7 @@ function pinTaskContext(todo: CursorTodo, state: AgentState): void {
 }
 
 async function readContextPage(io: AgentIO, file: string, offset: number): Promise<ToolResult> {
-  const read = () => io.call('read_file', { path: file, format: 'page', offset: String(offset) })
-  const first = await read()
-  return first.code === 'timeout' ? read() : first
+  return io.call('read_file', { path: file, format: 'page', offset: String(offset) })
 }
 
 async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentState, io: AgentIO): Promise<ToolResult> {
@@ -1783,14 +1828,22 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
   const requested = (call.arguments.documents ?? '').split('\n').map((file) => file.trim()).filter(Boolean)
   const explicit = todo.documents
   const baseline = context.index.filter((file) => /^(?:AGENTS|CLAUDE|README|PROJECT_SPEC)\.md$/i.test(file) || /^docs\/(?:PROJECT_SPEC\.md|generation\/.*\.md)$/i.test(file) || /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/i.test(file) && todo.files.some((source) => source.startsWith(file.slice(0, file.lastIndexOf('/') + 1))))
-  const required = [...new Set([...baseline, ...explicit, ...requested])]
-  for (const file of required) if (!context.index.includes(file)) return { ok: false, code: 'not_found', text: `Required context ${file} is missing or not readable. Review the plan before implementing.` }
+  const required = [...new Set([...baseline, ...explicit, ...(context.required ?? []), ...requested])]
+  context.required = required
+  const receipts = context.receipts ??= {}
   let added = false
   const notes: string[] = []
   try {
+    for (const file of required) if (!context.index.includes(file)) {
+      receipts[file] = { status: 'failed', offset: 0, next: null, total: 0, content: '', error: 'Required document is missing.' }
+      throw new Error(`Required context ${file} is missing or not readable. Review the plan before implementing.`)
+    }
     for (const file of required) {
-      if (context.documents.includes(file)) continue
-      const firstPageOnly = baseline.includes(file)
+      const firstPageOnly = baseline.includes(file) && !explicit.includes(file) && !requested.includes(file)
+      if (context.documents.includes(file) && (firstPageOnly || receipts[file]?.status === 'received-complete')) continue
+      context.documents = context.documents.filter((document) => document !== file)
+      context.ready = false
+      receipts[file] = { status: 'failed', offset: 0, next: null, total: 0, content: '' }
       let offset = 0
       let content = ''
       let total: number | undefined
@@ -1798,30 +1851,37 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
       do {
         if (io.cancelled()) throw new Error('Context preparation stopped.')
         const result = await readContextPage(io, file, offset)
-        if (result.code === 'timeout') {
-          stopped = `${file}: the read passed 180 seconds. ${content ? 'Pages already received are included.' : 'Nothing from this file was loaded.'} The rest was not loaded. Call read_file with a start and end line for a smaller range.`
-          break
+        if (!result.ok) {
+          receipts[file]!.error = result.text
+          throw new Error(`Cannot read required context ${file}: ${result.text} Required context was not delivered; edits remain locked.`)
         }
-        if (!result.ok) throw new Error(`Cannot read required context ${file}: ${result.text}`)
         const page = JSON.parse(result.text)
-        if (page.offset !== offset || typeof page.content !== 'string' || !Number.isSafeInteger(page.total) || (total !== undefined && total !== page.total)) throw new Error(`Invalid or changed context page for ${file}. Retry the task.`)
+        if (page.path !== file || page.offset !== offset || typeof page.content !== 'string' || !Number.isSafeInteger(page.total) || page.total < 0 || (total !== undefined && total !== page.total)) throw new Error(`Invalid or changed context page for ${file}. Retry the task.`)
         total = page.total
         content += page.content
+        if (content.length > page.total || (page.next !== null && (page.next !== offset + page.content.length || page.next <= offset || page.next >= page.total))) throw new Error(`Invalid context continuation for ${file}.`)
+        receipts[file] = { status: 'failed', offset, next: page.next, total: page.total, content }
         if (JSON.stringify(context.text + content).length > 60000) throw new Error(`Required context ${file} exceeds the safe prompt budget. Split the TODO or reference a smaller document.`)
         if (page.next === null) {
           if (content.length !== total) throw new Error(`Incomplete context delivery for ${file}.`)
+          receipts[file]!.status = 'received-complete'
           break
         }
         if (firstPageOnly) {
           stopped = `${file}: the first page is included. The remainder is still on disk. Call read_file with a start and end line for a smaller range.`
+          receipts[file]!.status = 'received-excerpt'
           break
         }
         if (page.next !== offset + page.content.length || page.next <= offset) throw new Error(`Invalid context continuation for ${file}.`)
         offset = page.next
       } while (true)
       if (stopped) notes.push(stopped)
-      context.text += `\n\nDocument: ${file}\n${content}${stopped ? `\n${stopped}` : ''}`
       context.documents.push(file)
+      context.text = context.documents.map((document) => {
+        const receipt = receipts[document]!
+        const continuation = receipt.status === 'received-excerpt' ? `\n${document}: the first page is included. The remainder is still on disk. Continue at offset ${receipt.next} of ${receipt.total}.` : ''
+        return `Document: ${document} (${receipt.status})\n${receipt.content}${continuation}`
+      }).join('\n\n')
       added = true
     }
     if (added) {
@@ -1843,7 +1903,9 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
     return { ok: true, text: 'Task context prepared. Implement this TODO, then call report_phase. Validation runs after every todo.' }
   } catch (error) {
     context.ready = false
-    return { ok: false, code: 'failed', text: error instanceof Error ? error.message : String(error) }
+    const message = error instanceof Error ? error.message : String(error)
+    state.blocked = { taskId: todo.id, reason: message }
+    return { ok: false, code: 'failed', text: message }
   }
 }
 

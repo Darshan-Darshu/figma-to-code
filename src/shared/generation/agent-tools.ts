@@ -21,6 +21,7 @@ export const SEARCH_SCATTER = 6
 export const REPEAT_ISSUE = 3
 
 export const READ_ONLY_TOOLS = new Set(['grep_repo', 'read_file', 'list_dir', 'glob_files', 'get_screen', 'get_nodes', 'get_tokens', 'read_region'])
+export const LOCAL_FILE_TOOLS = new Set(['read_file', 'glob_files', 'list_dir', 'list_tree', 'grep_repo'])
 
 export interface AgentToolCall {
   id: string

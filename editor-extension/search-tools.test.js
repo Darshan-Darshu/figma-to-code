@@ -6,6 +6,21 @@ const { describe, it } = require('node:test')
 const { executeTool, globFiles, grepRepo, readFile, writeNewFile } = require('./tools')
 
 describe('agent search tools', () => {
+  it('reports a missing approved test script without running a terminal or claiming a pass', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-command-readiness-'))
+    const blueprint = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-command-blueprint-'))
+    try {
+      fs.mkdirSync(path.join(blueprint, 'generation'))
+      fs.writeFileSync(path.join(blueprint, 'generation/generation-config.json'), JSON.stringify({ create: { command: 'npm', args: ['create', 'vite@latest', '.'] }, verify: { command: 'npm', args: ['run', 'build'] }, packages: [] }))
+      fs.writeFileSync(path.join(folder, 'package.json'), JSON.stringify({ scripts: { build: 'vite build' } }))
+      const result = await executeTool(null, folder, blueprint, { name: 'run_command', input: { command: 'npm test' } })
+      assert.equal(result.ok, false)
+      assert.equal(result.code, 'failed')
+      assert.match(result.text, /no "test" script/)
+      assert.match(result.text, /This check has not passed/)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }); fs.rmSync(blueprint, { recursive: true, force: true }) }
+  })
+
   it('rejects new files beneath a symlinked ancestor outside the project', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-path-'))
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-outside-'))

@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
-import readline from 'node:readline'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { lockWorkspace, resolveWorkspaceBlueprint, sourceBlueprint, workspaceOperation, workspaceSourceChanged } from './workspace-plan.js'
 import { completeAgentTurn, completeBoundedGenerationAgent, generationWaitSettings, completeGenerationTurn, completeJson, completePlanningAgentTurn, planningWaitSettings, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
@@ -30,6 +30,7 @@ import { effectiveDesign } from '../../shared/generation/effective-design.js'
 import { taskContext } from '../../shared/generation/context.js'
 import { scopedInput } from '../../shared/generation/scope.js'
 import type { AgentMessage, AgentTurn, ToolDefinition } from '../../shared/generation/agent-tools.js'
+import { LOCAL_FILE_TOOLS } from '../../shared/generation/agent-tools.js'
 import type { CompletePlanningAgent } from '../../shared/generation/planning-harness.js'
 import type { CodebaseSnapshot } from '../../shared/generation/codebase.js'
 import type { DesignFile } from '../../shared/design.js'
@@ -763,12 +764,13 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
   const pending = new Map<string, (result: ToolResult) => void>()
   const controller = new AbortController()
   const write = transport.write ?? ((message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`))
+  const trace = (id: string, stage: string) => write({ type: 'event', event: { kind: 'trace', tone: 'tool', id, target, blueprint, line: `Tool ${/^\d+$/.test(id) ? id : 'unknown'}: ${stage}` } })
   let seq = 0
   let cancelled = false
   let answer = ''
   let waiting: (() => void) | null = null
   let activeModel: AbortController | null = null
-  const lines = readline.createInterface({ input: transport.input ?? process.stdin })
+  const inbound: NodeJS.ReadableStream = transport.input ?? process.stdin
   const cancel = () => {
     cancelled = true
     controller.abort()
@@ -777,6 +779,51 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
     for (const settle of [...pending.values()]) settle({ ok: false, code: 'failed', text: 'Generation stopped before the tool result arrived.' })
     write({ type: 'cancel-tools' })
   }
+  const decoder = new StringDecoder('utf8')
+  let inboundLine = ''
+  let inboundFinished = false
+  const receiveLine = (line: string) => {
+    const message = parseInbound(line)
+    if (!message) {
+      trace('unknown', `inbound line rejected (${Buffer.byteLength(line)} bytes; pending IDs ${[...pending.keys()].join(',') || 'none'})`)
+      return
+    }
+    if (message.type === 'result') {
+      const settle = pending.get(message.id)
+      trace(message.id, settle ? `result received (${Buffer.byteLength(line)} bytes; ${message.text.length} characters)` : `late or unmatched result ignored (pending IDs ${[...pending.keys()].join(',') || 'none'})`)
+      settle?.({ ok: message.ok, text: message.text, ...(message.code ? { code: message.code } : {}) })
+    } else if (message.type === 'cancel') {
+      cancel()
+    } else if (message.type === 'answer') {
+      answer = message.text
+      waiting?.()
+    }
+  }
+  const receiveChunk = (chunk: Buffer | string) => {
+    trace('unknown', `stdin bytes received (${Buffer.byteLength(String(chunk))})`)
+    inboundLine += typeof chunk === 'string' ? chunk : decoder.write(chunk)
+    let newline = inboundLine.indexOf('\n')
+    while (newline >= 0) {
+      receiveLine(inboundLine.slice(0, newline))
+      inboundLine = inboundLine.slice(newline + 1)
+      newline = inboundLine.indexOf('\n')
+    }
+  }
+  const finishInput = () => {
+    if (inboundFinished) return
+    inboundFinished = true
+    inboundLine += decoder.end()
+    if (inboundLine) receiveLine(inboundLine)
+    inboundLine = ''
+    cancel()
+  }
+  inbound.on('data', receiveChunk)
+  inbound.on('end', finishInput)
+  inbound.on('close', finishInput)
+  inbound.on('error', (error: Error) => {
+    trace('unknown', `stdin reader error (${error.name})`)
+    finishInput()
+  })
   let designNodes: DesignFile['nodes'] | null | undefined
   let designStyles: DesignFile['styles'] = []
   const nodes = () => {
@@ -796,20 +843,6 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
     const file = path.join(imageBlueprint, 'design', 'frames', `${screenId}.png`)
     return existsSync(file) ? file : null
   }
-  lines.on('line', (line) => {
-    const message = parseInbound(line)
-    if (!message) return
-    if (message.type === 'result') {
-      pending.get(message.id)?.({ ok: message.ok, text: message.text, ...(message.code ? { code: message.code } : {}) })
-      pending.delete(message.id)
-    } else if (message.type === 'cancel') {
-      cancel()
-    } else if (message.type === 'answer') {
-      answer = message.text
-      waiting?.()
-    }
-  })
-  lines.on('close', cancel)
   return {
     signal: controller.signal,
     emit(event) {
@@ -819,15 +852,29 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
       if (cancelled) return Promise.resolve({ ok: false, code: 'failed', text: 'Generation stopped.' })
       const id = String(++seq)
       const settings = generationWaitSettings()
-      const cap = name === 'browser' && input.action === 'stop' ? settings.cleanupMs : name === 'shell' || name === 'run_command' ? settings.shellMs : name === 'browser' ? settings.browserMs : settings.toolMs
+      const cap = LOCAL_FILE_TOOLS.has(name) ? settings.localToolMs : name === 'browser' && input.action === 'stop' ? settings.cleanupMs : name === 'shell' || name === 'run_command' ? settings.shellMs : name === 'browser' ? settings.browserMs : settings.toolMs
       return new Promise((resolve) => {
+        const started = Date.now()
+        let settled = false
         const timer = setTimeout(() => {
-          settle({ ok: false, code: 'timeout', text: `${name}${input.path ? ` ${input.path}` : ''}: tool result deadline expired.` })
-          if (name !== 'read_file' && name !== 'glob_files') cancel()
+          settle({ ok: false, code: 'timeout', text: `${name}${input.path ? ` ${input.path}` : ''}: tool result deadline expired (request ${id}, ${Date.now() - started}ms). No matching result arrived from the extension.` })
+          if (!LOCAL_FILE_TOOLS.has(name)) cancel()
         }, Math.max(1, Math.min(wait?.deadlineMs ?? cap, cap)))
-        const settle = (result: ToolResult) => { clearTimeout(timer); pending.delete(id); resolve(result) }
+        const settle = (result: ToolResult) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          pending.delete(id)
+          trace(id, `settled ${result.code ?? (result.ok ? 'ok' : 'failed')} after ${Date.now() - started}ms`)
+          resolve(result)
+        }
         pending.set(id, settle)
-        write({ type: 'tool', id, name, input })
+        try {
+          trace(id, `sent ${name}`)
+          write({ type: 'tool', id, name, input })
+        } catch {
+          settle({ ok: false, code: 'crash', text: `Could not send tool request ${id} to the extension.` })
+        }
       })
     },
     complete(messages) {

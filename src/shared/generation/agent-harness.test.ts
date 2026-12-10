@@ -132,6 +132,7 @@ describe('runAgentHarness', () => {
     assert.equal(retry.calls, 0)
     assert.match(expired.message, /budget exhausted/)
     assert.equal((retry.events.at(-1) as { budgetExhausted?: boolean }).budgetExhausted, true)
+    assert.equal(readAgentState(JSON.parse(agentStateText(expired.state))).budgetExhausted, true)
   })
 
   it('allows only one transient retry per phase and preserves that allowance on Retry', async () => {
@@ -1360,7 +1361,7 @@ Check: npm run build
     assert.deepEqual(result.state.todos['session-check']?.context?.documents, ['custom/session.md'])
   })
 
-  it('continues a todo when PROJECT_SPEC.md exceeds the read deadline', async () => {
+  it('blocks a todo without claiming delivery when PROJECT_SPEC.md exceeds the read deadline', async () => {
     const ready = setup()
     let reads = 0
     let sawStop = false
@@ -1377,10 +1378,14 @@ Check: npm run build
       return null
     })
     const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
-    assert.equal(result.code, 0, result.message)
-    assert.equal(reads, 2)
-    assert.equal(sawStop, true)
-    assert.equal(result.state.todos['session-check']?.stage, 'completed')
+    assert.equal(result.code, 1, result.message)
+    assert.equal(reads, 1)
+    assert.equal(sawStop, false)
+    assert.equal(result.state.todos['session-check']?.context?.ready, false)
+    assert.deepEqual(result.state.todos['session-check']?.context?.documents, [])
+    assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.status, 'failed')
+    assert.equal(result.state.todos['session-check']?.edits, 0)
+    assert.match(result.message, /Required context was not delivered/)
   })
 
   it('delivers only the first page of PROJECT_SPEC.md during prepare_task', async () => {
@@ -1395,7 +1400,7 @@ Check: npm run build
       if (name === 'glob_files' && input.format === 'page') return { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) }
       if (name === 'read_file' && input.path === 'docs/PROJECT_SPEC.md') {
         offsets.push(input.offset ?? '')
-        return { ok: true, text: JSON.stringify({ path: input.path, offset: Number(input.offset || 0), content: 'Spec page', total: 20, next: 10 }) }
+        return { ok: true, text: JSON.stringify({ path: input.path, offset: Number(input.offset || 0), content: 'Spec page', total: 20, next: 9 }) }
       }
       return null
     })
@@ -1403,6 +1408,87 @@ Check: npm run build
     assert.equal(result.code, 0, result.message)
     assert.deepEqual(offsets, ['0'])
     assert.equal(sawRemainder, true)
+    assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.status, 'received-excerpt')
+  })
+
+  it('gives one approach reminder then blocks a model that keeps browsing delivered context', async () => {
+    const ready = setup()
+    let turns = 0
+    let reminded = false
+    const box = harness(async (messages) => {
+      turns += 1
+      reminded ||= messages.some((message) => message.content.includes('Call prepare_task now with your implementation approach'))
+      return turns === 1 ? turn([call('prepare_task', { documents: '' })]) : turn([call('read_file', { path: `src/context-${turns}.ts` })])
+    }, (name, input) => name === 'glob_files' && input.format === 'page' ? { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) } : null, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 1)
+    assert.equal(turns, 3)
+    assert.equal(reminded, true)
+    assert.match(result.message, /context preparation did not complete/)
+    assert.equal(result.state.todos['session-check']?.edits, 0)
+    assert.equal(result.state.todos['session-check']?.context?.approachTurns, 2)
+    assert.equal(readAgentState(JSON.parse(agentStateText(result.state))).todos['session-check']?.context?.approachTurns, 2)
+  })
+
+  it('fully delivers an explicitly selected baseline document before approach, owned edit and checks', async () => {
+    const ready = setup()
+    let turns = 0
+    const offsets: string[] = []
+    const content = 'Spec page followed by implementation requirements.'
+    const box = harness(async () => {
+      turns += 1
+      if (turns === 1) return turn([call('prepare_task', { documents: 'docs/PROJECT_SPEC.md' })])
+      if (turns === 2) return turn([call('prepare_task', { summary: 'Implement the session file and validate with npm test.' })])
+      if (turns === 3) return turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })])
+      return turn([call('report_phase', { summary: 'done' })])
+    }, (name, input) => {
+      if (name === 'glob_files' && input.format === 'page') return { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) }
+      if (name === 'read_file' && input.path === 'docs/PROJECT_SPEC.md') {
+        offsets.push(input.offset!)
+        const offset = Number(input.offset)
+        return { ok: true, text: JSON.stringify({ path: input.path, offset, content: offset === 0 ? content.slice(0, 9) : content.slice(9), total: content.length, next: offset === 0 ? 9 : null }) }
+      }
+      return null
+    }, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 0, result.message)
+    assert.deepEqual(offsets, ['0', '9'])
+    assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.status, 'received-complete')
+    assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.content, content)
+    assert.equal(result.state.todos['session-check']?.edits, 1)
+    assert.equal(result.state.todos['session-check']?.checks.every((check) => check.ok), true)
+  })
+
+  it('does not unlock edits for an explicit document with a missing continuation', async () => {
+    const ready = setup()
+    let reads = 0
+    const box = harness(async () => turn([call('prepare_task', { documents: 'docs/PROJECT_SPEC.md', summary: 'Implement and test.' })]), (name, input) => {
+      if (name === 'glob_files' && input.format === 'page') return { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) }
+      if (name === 'read_file' && input.path === 'docs/PROJECT_SPEC.md') {
+        reads += 1
+        return reads === 1 ? { ok: true, text: JSON.stringify({ path: input.path, offset: 0, content: 'Spec page', total: 20, next: 9 }) } : { ok: false, code: 'timeout', text: 'Missing continuation result' }
+      }
+      return null
+    }, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 1)
+    assert.equal(reads, 2)
+    assert.deepEqual(result.state.todos['session-check']?.context?.documents, [])
+    assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.content, 'Spec page')
+    assert.equal(result.state.todos['session-check']?.context?.ready, false)
+    assert.equal(result.state.todos['session-check']?.edits, 0)
+  })
+
+  it('bounds a stalled local context read with the local rather than model deadline', async () => {
+    const ready = setup()
+    const box = harness(async () => turn([call('prepare_task', { documents: '' })]), (name, input) => name === 'glob_files' && input.format === 'page' ? { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) } : null, emptyAgentState(), { autoContext: false })
+    const original = box.io.call
+    box.io.call = (name, input) => name === 'read_file' && input.path === 'docs/PROJECT_SPEC.md' ? new Promise(() => {}) : original(name, input)
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true }, limits: { localToolMs: 5, deadlineMs: 1000 } })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /tool result deadline expired/)
+    assert.equal(box.events.some((event) => event.kind === 'status' && event.label?.includes('Waiting for read_file') && (event as { limitMs?: number }).limitMs === 5), true)
+    assert.deepEqual(result.state.todos['session-check']?.context?.documents, [])
   })
 
   it('still requires an owned edit when a todo is marked Kind verification', async () => {

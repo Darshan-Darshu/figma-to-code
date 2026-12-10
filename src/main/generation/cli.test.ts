@@ -9,7 +9,9 @@ import { loginGenerationInput } from '../../shared/generation/login-fixture.ts'
 import { writeFile, mkdir } from 'node:fs/promises'
 import { runCli, stdioSession } from './cli.ts'
 import { PassThrough } from 'node:stream'
+import { createInterface } from 'node:readline'
 import { createRequire } from 'node:module'
+import { spawn } from 'node:child_process'
 import { emptyAgentState, runAgentHarness } from '../../shared/generation/agent-harness.ts'
 import { reactConfig } from '../../shared/generation/config.ts'
 import { compileTaskGraph } from '../../shared/generation/task-graph.ts'
@@ -52,6 +54,140 @@ async function statusOf(blueprint: string, target: string) {
 }
 
 describe('runCli', () => {
+  it('preserves Unicode line separators in a result split across child stdin chunks', async () => {
+    const cliUrl = new URL('./cli.ts', import.meta.url).href
+    const script = `import { stdioSession } from ${JSON.stringify(cliUrl)}; const io = stdioSession(async () => ({ failed: true, message: 'unused' }), '/blue', '/target', {}); io.call('read_file', { path: 'docs/PROJECT_SPEC.md' }).then(result => { process.stdout.write(JSON.stringify({ type: 'done', result: Buffer.from(JSON.stringify(result)).toString('base64') }) + '\\n'); process.exit(result.ok ? 0 : 1) })`
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--import', './test-register.mjs', '--input-type=module', '-e', script], { cwd: process.cwd(), env: { ...process.env, CLOUD_PROVIDER: 'false' } })
+    const lines = createInterface({ input: child.stdout })
+    const content = `before\u2028middle\u2029after café${'x'.repeat(6500)}`
+    const page = JSON.stringify({ path: 'docs/PROJECT_SPEC.md', offset: 0, content, total: content.length, next: null })
+    const received: string[] = []
+    let done: { result: string } | undefined
+    let stderr = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    try {
+      const outcome = await new Promise<{ code: number | null }>((resolve, reject) => {
+        const timer = setTimeout(() => { child.kill(); reject(new Error(`CLI subprocess timed out. stderr: ${stderr}`)) }, 3_000)
+        child.once('error', reject)
+        child.once('close', (code) => { clearTimeout(timer); resolve({ code }) })
+        lines.on('line', (line) => {
+          received.push(line)
+          let message: { type?: string; id?: string }
+          try { message = JSON.parse(line) } catch { return }
+          if (message.type === 'tool') {
+            const response = Buffer.from(JSON.stringify({ type: 'result', id: message.id, ok: true, text: page, code: 'ok' }))
+            const separator = response.indexOf(Buffer.from('\u2028'))
+            child.stdin.write(response.subarray(0, separator + 1))
+            child.stdin.write(response.subarray(separator + 1))
+            child.stdin.write('\n')
+          }
+          if ((message as { type?: string; result?: string }).type === 'done') done = message as { result: string }
+        })
+      })
+      assert.equal(outcome.code, 0, stderr)
+      const result = JSON.parse(Buffer.from(done!.result, 'base64').toString('utf8')) as { ok: boolean; text: string }
+      assert.equal(result.ok, true)
+      assert.equal(result.text, page)
+      assert.doesNotMatch(received.join('\n'), /inbound line rejected/)
+      assert.match(received.join('\n'), /result received \(\d+ bytes; \d+ characters\)/)
+      assert.match(received.join('\n'), /settled ok/)
+    } finally {
+      lines.close()
+      if (child.exitCode === null) child.kill()
+    }
+  })
+
+  it('settles concurrent extension reads through the real CLI child pipe', async () => {
+    const require = createRequire(import.meta.url)
+    const { createGenerationPanel } = require('../../../editor-extension/generation-host.js')
+    const folder = await mkdtemp(path.join(tmpdir(), 'generation-concurrent-bridge-'))
+    await mkdir(path.join(folder, 'docs'))
+    const content = `start\u2028middle\u2029${'context-'.repeat(730)}`
+    await writeFile(path.join(folder, 'docs/PROJECT_SPEC.md'), content)
+    await writeFile(path.join(folder, 'docs/secondary.md'), 'secondary context')
+    const cliUrl = new URL('./cli.ts', import.meta.url).href
+    const script = `import { stdioSession } from ${JSON.stringify(cliUrl)}; const io = stdioSession(async () => ({ failed: true, message: 'unused' }), '/blue', ${JSON.stringify(folder)}, {}); Promise.all([io.call('read_file', { path: 'docs/PROJECT_SPEC.md', format: 'page', offset: '0' }), io.call('read_file', { path: 'docs/secondary.md', format: 'page', offset: '0' })]).then(results => process.stdout.write(JSON.stringify({ type: 'done', payload: Buffer.from(JSON.stringify(results.map(result => ({ ok: result.ok, text: result.text, code: result.code })))).toString('base64') }) + '\\n', () => process.exit(results.every(result => result.ok) ? 0 : 1)))`
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--import', './test-register.mjs', '--input-type=module', '-e', script], { cwd: process.cwd(), env: { ...process.env, CLOUD_PROVIDER: 'false' } })
+    const lines = createInterface({ input: child.stdout })
+    const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+    panel.folder = folder
+    panel.blueprint = '/blue'
+    panel.runId = 1
+    let done: { payload: string } | undefined
+    let stderr = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => { stderr += chunk })
+    panel.child = {
+      result(id: string, ok: boolean, text: string, code: string) {
+        return new Promise<boolean>((resolve) => child.stdin.write(`${JSON.stringify({ type: 'result', id, ok, text, code })}\r\n`, (error) => resolve(!error)))
+      },
+      cancel() {},
+      stop() { if (child.exitCode === null) child.kill() }
+    }
+    child.stdout.setEncoding('utf8')
+    lines.on('line', (line) => {
+      let message: { type?: string; payload?: string }
+      try { message = JSON.parse(line) } catch { return }
+      if (message.type === 'done') done = message as { payload: string }
+      else panel.onLine(line)
+    })
+    try {
+      const code = await new Promise<number | null>((resolve, reject) => {
+        const timer = setTimeout(() => { child.kill(); reject(new Error(`Concurrent bridge subprocess timed out. stderr: ${stderr}`)) }, 3_000)
+        child.once('error', reject)
+        child.once('close', (exitCode) => { clearTimeout(timer); resolve(exitCode) })
+      })
+      assert.equal(code, 0, stderr)
+      const results = JSON.parse(Buffer.from(done!.payload, 'base64').toString('utf8')) as { ok: boolean; text: string; code?: string }[]
+      assert.equal(results.length, 2)
+      assert.equal(results.every((result) => result.ok), true)
+      assert.equal(JSON.parse(results[0]!.text).content, content)
+      assert.equal(JSON.parse(results[1]!.text).content, 'secondary context')
+    } finally {
+      lines.close()
+      panel.dispose()
+      if (child.exitCode === null) child.kill()
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('roundtrips real paged Markdown reads through the extension and fragmented result transport', async () => {
+    const require = createRequire(import.meta.url)
+    const { createGenerationPanel } = require('../../../editor-extension/generation-host.js')
+    const folder = await mkdtemp(path.join(tmpdir(), 'generation-tool-bridge-'))
+    const input = new PassThrough()
+    const content = 'Unicode context: café\n' + 'long-line'.repeat(1600)
+    await mkdir(path.join(folder, 'docs'))
+    await writeFile(path.join(folder, 'docs/PROJECT_SPEC.md'), content)
+    const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+    panel.folder = folder
+    panel.blueprint = '/blue'
+    panel.child = { result(id: string, ok: boolean, text: string, code: string) {
+      const response = Buffer.from(`${JSON.stringify({ type: 'result', id, ok, text, code })}\n`)
+      for (let offset = 0; offset < response.length; offset += 37) input.write(response.subarray(offset, offset + 37))
+    }, cancel() {} }
+    const io = stdioSession(async () => ({ failed: true, message: 'No provider calls' }), '/blue', folder, compileProjectSpec(loginGenerationInput()), '/blue', { input, write: (message) => panel.onLine(JSON.stringify(message)) })
+    try {
+      let rebuilt = ''
+      let offset = 0
+      for (;;) {
+        const result = await io.call('read_file', { path: 'docs/PROJECT_SPEC.md', format: 'page', offset: String(offset) }, { deadlineMs: 500 })
+        assert.equal(result.ok, true, result.text)
+        const page = JSON.parse(result.text)
+        rebuilt += page.content
+        if (page.next === null) break
+        offset = page.next
+      }
+      assert.equal(rebuilt, content)
+      const missing = await io.call('read_file', { path: 'docs/missing.md', format: 'page', offset: '0' }, { deadlineMs: 500 })
+      assert.equal(missing.code, 'not_found')
+    } finally {
+      input.destroy()
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+
   it('streams deferred model and tool waits from the harness through stdio into the Generate panel', async () => {
     const require = createRequire(import.meta.url)
     const { createGenerationPanel } = require('../../../editor-extension/generation-host.js')
@@ -124,6 +260,35 @@ describe('runCli', () => {
     const pending = eof.call('browser', { action: 'stop' })
     closed.end()
     assert.equal((await pending).ok, false)
+    const finalInput = new PassThrough()
+    const final = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input: finalInput, write() {} })
+    const finalResult = final.call('read_file', { path: 'last-result' })
+    finalInput.end(JSON.stringify({ type: 'result', id: '1', ok: true, text: 'Final JSONL record without newline' }))
+    assert.equal((await finalResult).text, 'Final JSONL record without newline')
+  })
+
+  it('uses the shared local deadline and ignores late or duplicate results without logging their bodies', async () => {
+    const input = new PassThrough()
+    const messages: unknown[] = []
+    const previous = process.env.GENERATION_LOCAL_TOOL_TIMEOUT_MS
+    process.env.GENERATION_LOCAL_TOOL_TIMEOUT_MS = '5'
+    const io = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input, write: (message) => messages.push(message) })
+    try {
+      assert.equal((await io.call('read_file', { path: 'docs/spec.md' })).code, 'timeout')
+      process.env.GENERATION_LOCAL_TOOL_TIMEOUT_MS = '100'
+      const next = io.call('read_file', { path: 'docs/next.md' })
+      input.write(`${JSON.stringify({ type: 'result', id: '1', ok: true, text: 'PRIVATE_DOCUMENT_BODY' })}\n`)
+      input.write(`${JSON.stringify({ type: 'result', id: '2', ok: true, text: 'Current result' })}\n`)
+      assert.equal((await next).text, 'Current result')
+      input.write(`${JSON.stringify({ type: 'result', id: '2', ok: true, text: 'Duplicate body' })}\n`)
+      assert.match(JSON.stringify(messages), /late or unmatched result ignored/)
+      assert.doesNotMatch(JSON.stringify(messages), /PRIVATE_DOCUMENT_BODY|Duplicate body|Current result/)
+      assert.equal(io.cancelled(), false)
+    } finally {
+      if (previous === undefined) delete process.env.GENERATION_LOCAL_TOOL_TIMEOUT_MS
+      else process.env.GENERATION_LOCAL_TOOL_TIMEOUT_MS = previous
+      input.destroy()
+    }
   })
 
   it('persists worker progress and grounding facts before a later provider failure', async (context) => {

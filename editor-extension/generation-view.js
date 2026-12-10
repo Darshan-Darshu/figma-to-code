@@ -88,7 +88,7 @@ function feedOf(feed) {
 
 function footer(state) {
   if (state.mode === 'running') return primary('Stop', 'stop')
-  if (state.mode === 'blocked' || state.mode === 'stuck') return primary('Retry', 'retry') + '<button type="button" class="row" id="review-plan">Review Plan</button>' + (state.budgetExhausted || state.restartRequired ? '<button type="button" class="row" data-action="restart" id="restart">Restart generation</button>' : '')
+  if (state.mode === 'blocked' || state.mode === 'stuck') return (state.budgetExhausted || state.restartRequired ? primary('Restart generation', 'restart') : primary('Retry', 'retry')) + '<button type="button" class="row" id="review-plan">Review Plan</button>'
   if (state.mode === 'verified') return primary('Open app', 'open-app')
   if (state.mode === 'stopped') return primary('Resume', 'continue')
   return primary('Generate', 'generate')
