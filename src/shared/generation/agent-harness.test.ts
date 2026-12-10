@@ -1360,6 +1360,51 @@ Check: npm run build
     assert.deepEqual(result.state.todos['session-check']?.context?.documents, ['custom/session.md'])
   })
 
+  it('continues a todo when PROJECT_SPEC.md exceeds the read deadline', async () => {
+    const ready = setup()
+    let reads = 0
+    let sawStop = false
+    const box = harness(async (messages) => {
+      sawStop = messages.some((message) => message.content.includes('passed 180 seconds'))
+      if (messages.some((message) => message.name === 'write_file')) return turn([call('report_phase', { summary: 'done' })])
+      return turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })])
+    }, (name, input) => {
+      if (name === 'glob_files' && input.format === 'page') return { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) }
+      if (name === 'read_file' && input.path === 'docs/PROJECT_SPEC.md') {
+        reads += 1
+        return { ok: false, code: 'timeout', text: 'docs/PROJECT_SPEC.md: tool result deadline expired.' }
+      }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(reads, 2)
+    assert.equal(sawStop, true)
+    assert.equal(result.state.todos['session-check']?.stage, 'completed')
+  })
+
+  it('delivers only the first page of PROJECT_SPEC.md during prepare_task', async () => {
+    const ready = setup()
+    const offsets: string[] = []
+    let sawRemainder = false
+    const box = harness(async (messages) => {
+      sawRemainder = messages.some((message) => message.content.includes('remainder is still on disk'))
+      if (messages.some((message) => message.name === 'write_file')) return turn([call('report_phase', { summary: 'done' })])
+      return turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })])
+    }, (name, input) => {
+      if (name === 'glob_files' && input.format === 'page') return { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) }
+      if (name === 'read_file' && input.path === 'docs/PROJECT_SPEC.md') {
+        offsets.push(input.offset ?? '')
+        return { ok: true, text: JSON.stringify({ path: input.path, offset: Number(input.offset || 0), content: 'Spec page', total: 20, next: 10 }) }
+      }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 0, result.message)
+    assert.deepEqual(offsets, ['0'])
+    assert.equal(sawRemainder, true)
+  })
+
   it('still requires an owned edit when a todo is marked Kind verification', async () => {
     const ready = setup()
     const commands: string[] = []

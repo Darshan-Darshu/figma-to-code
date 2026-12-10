@@ -255,7 +255,7 @@ export async function runAgentHarness(input: {
   const priorElapsed = state.elapsedMs ?? 0
   let phaseStarted = started
   let priorPhaseElapsed = state.phaseElapsedMs ?? 0
-  const limits = { phaseMs: 600_000, runMs: 1_800_000, deadlineMs: 180_000, toolMs: 60_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000, ...input.limits }
+  const limits = { phaseMs: 600_000, runMs: 1_800_000, deadlineMs: 180_000, toolMs: 180_000, shellMs: 300_000, browserMs: 120_000, cleanupMs: 15_000, ...input.limits }
   const remaining = () => Math.min(limits.runMs - priorElapsed - Math.max(0, now() - started), limits.phaseMs - priorPhaseElapsed - Math.max(0, now() - phaseStarted))
   const waitKind = () => remaining() >= limits.deadlineMs ? 'request deadline' : limits.runMs - priorElapsed - Math.max(0, now() - started) <= limits.phaseMs - priorPhaseElapsed - Math.max(0, now() - phaseStarted) ? 'run deadline' : 'phase deadline'
   const updateElapsed = () => {
@@ -295,7 +295,8 @@ export async function runAgentHarness(input: {
         if (io.signal?.aborted) abort()
       })
       const result = await Promise.race([input.io.call(name, args, { deadlineMs }), interrupted])
-      if (result.code === 'timeout' && !cleanup) fatalToolFailure = result.text
+      const documentRead = name === 'read_file' || name === 'glob_files'
+      if (result.code === 'timeout' && !cleanup && !documentRead) fatalToolFailure = result.text
       if (!result.ok) io.emit({ kind: 'feed', tone: 'note', line: result.text, taskId: state.activeScreen })
       return result
     } catch (error) {
@@ -1770,6 +1771,12 @@ function pinTaskContext(todo: CursorTodo, state: AgentState): void {
   opening.content = content
 }
 
+async function readContextPage(io: AgentIO, file: string, offset: number): Promise<ToolResult> {
+  const read = () => io.call('read_file', { path: file, format: 'page', offset: String(offset) })
+  const first = await read()
+  return first.code === 'timeout' ? read() : first
+}
+
 async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentState, io: AgentIO): Promise<ToolResult> {
   const context = state.todos[todo.id]?.context
   if (!context) return { ok: false, code: 'rejected', text: 'Task document discovery has not completed.' }
@@ -1779,15 +1786,22 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
   const required = [...new Set([...baseline, ...explicit, ...requested])]
   for (const file of required) if (!context.index.includes(file)) return { ok: false, code: 'not_found', text: `Required context ${file} is missing or not readable. Review the plan before implementing.` }
   let added = false
+  const notes: string[] = []
   try {
     for (const file of required) {
       if (context.documents.includes(file)) continue
+      const firstPageOnly = baseline.includes(file)
       let offset = 0
       let content = ''
       let total: number | undefined
+      let stopped = ''
       do {
         if (io.cancelled()) throw new Error('Context preparation stopped.')
-        const result = await io.call('read_file', { path: file, format: 'page', offset: String(offset) })
+        const result = await readContextPage(io, file, offset)
+        if (result.code === 'timeout') {
+          stopped = `${file}: the read passed 180 seconds. ${content ? 'Pages already received are included.' : 'Nothing from this file was loaded.'} The rest was not loaded. Call read_file with a start and end line for a smaller range.`
+          break
+        }
         if (!result.ok) throw new Error(`Cannot read required context ${file}: ${result.text}`)
         const page = JSON.parse(result.text)
         if (page.offset !== offset || typeof page.content !== 'string' || !Number.isSafeInteger(page.total) || (total !== undefined && total !== page.total)) throw new Error(`Invalid or changed context page for ${file}. Retry the task.`)
@@ -1798,10 +1812,15 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
           if (content.length !== total) throw new Error(`Incomplete context delivery for ${file}.`)
           break
         }
+        if (firstPageOnly) {
+          stopped = `${file}: the first page is included. The remainder is still on disk. Call read_file with a start and end line for a smaller range.`
+          break
+        }
         if (page.next !== offset + page.content.length || page.next <= offset) throw new Error(`Invalid context continuation for ${file}.`)
         offset = page.next
       } while (true)
-      context.text += `\n\nDocument: ${file}\n${content}`
+      if (stopped) notes.push(stopped)
+      context.text += `\n\nDocument: ${file}\n${content}${stopped ? `\n${stopped}` : ''}`
       context.documents.push(file)
       added = true
     }
@@ -1809,7 +1828,8 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
       context.ready = false
       context.summary = ''
       pinTaskContext(todo, state)
-      return { ok: true, text: 'Required documents were delivered in design_context. Read them, follow relevant cross-references, then call prepare_task with your implementation approach. Edits remain locked.' }
+      const note = notes.length ? `\n${notes.join('\n')}` : ''
+      return { ok: true, text: `Required documents were delivered in design_context. Read them, follow relevant cross-references, then call prepare_task with your implementation approach. Edits remain locked.${note}` }
     }
     const summary = String(call.arguments.summary ?? '').trim()
     if (!summary) return { ok: false, code: 'rejected', text: 'Review the Markdown index and delivered documents, then provide an implementation approach and validation strategy in summary.' }

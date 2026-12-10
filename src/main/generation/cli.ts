@@ -823,7 +823,7 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
       return new Promise((resolve) => {
         const timer = setTimeout(() => {
           settle({ ok: false, code: 'timeout', text: `${name}${input.path ? ` ${input.path}` : ''}: tool result deadline expired.` })
-          cancel()
+          if (name !== 'read_file' && name !== 'glob_files') cancel()
         }, Math.max(1, Math.min(wait?.deadlineMs ?? cap, cap)))
         const settle = (result: ToolResult) => { clearTimeout(timer); pending.delete(id); resolve(result) }
         pending.set(id, settle)
