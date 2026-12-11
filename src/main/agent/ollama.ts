@@ -374,7 +374,8 @@ export async function completeAgentTurn(
     }
     try {
       const turn = await untilAbort(generateVertexAgentTurn(messages, tools, provider.vertexTextModel, controller.signal, bump, undefined, {
-        streamFunctionCallArguments: wait.planning === true && tools.some((tool) => tool.function.name === 'write_plan')
+        streamFunctionCallArguments: wait.planning === true && tools.some((tool) => tool.function.name === 'write_plan'),
+        constrainTools: wait.generation === true && tools.length === 3 && ['edit_file', 'write_file', 'report_phase'].every((name) => tools.some((tool) => tool.function.name === name))
       }), controller.signal)
       if (!turn.content.trim() && turn.toolCalls.length === 0) return { content: '', toolCalls: [], message: 'Vertex AI did not return a generation tool call.', failed: true }
       return turn

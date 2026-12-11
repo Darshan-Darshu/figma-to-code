@@ -1,3 +1,4 @@
+import ts from 'typescript-api'
 import type { AgentMessage } from './agent-tools.js'
 import type { CursorTodo } from './planning-tools.js'
 import type { GenerationConfig, TaskContext, TaskGraph } from './types.js'
@@ -20,7 +21,8 @@ export function todoContextMessage(
   config: GenerationConfig,
   todo: CursorTodo,
   graph: TaskGraph,
-  contexts?: Record<string, TaskContext | undefined>
+  contexts?: Record<string, TaskContext | undefined>,
+  sequential = false
 ): AgentMessage {
   const design = todo.screenIds.length > 0
     ? [
@@ -123,7 +125,7 @@ export function todoContextMessage(
       todo.goal ? `File goal: ${todo.goal}` : '',
       todo.exportsName ? `Write:\nExports: ${todo.exportsName}\nData: ${todo.dataFlow}\nMount: ${todo.mount}\nConstraints: ${todo.constraints}` : '',
       todo.architecture ? `Project architecture:\n${todo.architecture}` : '',
-      todo.architecture ? 'Files is the intended path. You may edit the shell and other project files, and you may change, replace, or skip that path, when that is what makes the behavior goal true. You may install one package when the recipe cannot be met with the current stack. Do not change the framework or the styling system. Do not edit docs/.' : '',
+      todo.architecture ? sequential ? 'Only the declared Files are writable. Prerequisite source contracts are read-only inputs, not complete source or semantic verification. Later TODOs own remaining files and shell integration. Do not skip the declared path, install dependencies or edit docs/.' : 'Files is the intended path. You may edit the shell and other project files, and you may change, replace, or skip that path, when that is what makes the behavior goal true. You may install one package when the recipe cannot be met with the current stack. Do not change the framework or the styling system. Do not edit docs/.' : '',
       todo.behaviorId ? (todo.architecture ? 'Follow Use and Write. Leave the behavior decision for the goal check after this behavior\'s file todos.' : 'Follow Use. Leave the behavior decision for the goal check after the files in this behavior are written.') : '',
       `Approved implementation section:\n${todo.section}`,
       `Framework: ${config.framework}. Do not substitute another framework or component library.`,
@@ -143,6 +145,28 @@ export function todoContextMessage(
 
 export function serializedTodoContextSize(messages: AgentMessage[]): number {
   return JSON.stringify(messages.filter((message) => message.name === 'design_context')).length
+}
+
+export function prerequisiteSourceContract(path: string, content: string): string {
+  if (!/\.[cm]?[jt]sx?$/.test(path)) return content
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true, /[jt]sx$/.test(path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const declarations: ts.Statement[] = []
+  for (const statement of source.statements) {
+    if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) || ts.isEnumDeclaration(statement)) declarations.push(statement)
+    else if (ts.isFunctionDeclaration(statement)) {
+      if (!statement.type && statement.body) declarations.push(statement)
+      else declarations.push(ts.factory.updateFunctionDeclaration(statement, statement.modifiers?.filter((modifier) => modifier.kind !== ts.SyntaxKind.AsyncKeyword), statement.asteriskToken, statement.name, statement.typeParameters, statement.parameters, statement.type, undefined))
+    } else if (ts.isVariableStatement(statement)) {
+      const variables = statement.declarationList.declarations.map((declaration) => {
+        const initializer = declaration.initializer
+        if (declaration.type) return ts.factory.updateVariableDeclaration(declaration, declaration.name, declaration.exclamationToken, declaration.type, undefined)
+        if (initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer)) && initializer.type) return ts.factory.updateVariableDeclaration(declaration, declaration.name, undefined, ts.factory.createFunctionTypeNode(initializer.typeParameters, initializer.parameters, initializer.type), undefined)
+        return declaration
+      })
+      declarations.push(ts.factory.updateVariableStatement(statement, statement.modifiers, ts.factory.updateVariableDeclarationList(statement.declarationList, variables)))
+    } else declarations.push(statement)
+  }
+  return ts.createPrinter().printList(ts.ListFormat.MultiLine, ts.factory.createNodeArray(declarations), source)
 }
 
 function formatContext(context: TaskContext): string {

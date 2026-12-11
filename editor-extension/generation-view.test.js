@@ -3,6 +3,20 @@ const { describe, it } = require('node:test')
 const { applyGenerationEvent, emptyView, renderGeneration } = require('./generation-view')
 
 describe('generation view', () => {
+  it('distinguishes generated v2 files from pending final validation', () => {
+    let state = applyGenerationEvent(emptyView(), { kind: 'tasks', generationPolicy: 'sequential-final', tasks: [
+      { id: 'component', title: 'Generate component', behaviorId: 'screen', role: 'file' },
+      { id: 'goal:screen', title: 'The completed application renders the screen', behaviorId: 'screen', role: 'goal' }
+    ] })
+    state = applyGenerationEvent(state, { kind: 'task', id: 'component', stage: 'completed' })
+    assert.match(renderGeneration(state), /1 \/ 1 generated/)
+    assert.match(renderGeneration(state), />Generated</)
+    assert.match(renderGeneration(state), /Final Validation/)
+    const premature = applyGenerationEvent(state, { kind: 'status', mode: 'verified' })
+    assert.equal(premature.mode, 'blocked')
+    assert.doesNotMatch(renderGeneration(premature), /data-action="open-app"/)
+  })
+
   it('offers explicit Restart for nonprogress and returns to Retry for recoverable blockers', () => {
     let state = applyGenerationEvent(emptyView(), { kind: 'status', mode: 'blocked', label: 'Blocked', restartRequired: true, budgetExhausted: false })
     assert.match(renderGeneration(state), /data-action="restart"/)

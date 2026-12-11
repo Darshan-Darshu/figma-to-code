@@ -5,7 +5,8 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { lockWorkspace, resolveWorkspaceBlueprint, sourceBlueprint, workspaceOperation, workspaceSourceChanged } from './workspace-plan.js'
-import { completeAgentTurn, completeBoundedGenerationAgent, generationWaitSettings, completeGenerationTurn, completeJson, completePlanningAgentTurn, planningWaitSettings, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
+import { completeAgentTurn, completeBoundedGenerationAgent, GENERATION_MODEL, generationWaitSettings, completeGenerationTurn, completeJson, completePlanningAgentTurn, planningWaitSettings, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
+import { readAIProviderConfig } from '../agent/provider-config.js'
 import { agentStateText, readAgentState, runAgentHarness, type AgentIO } from '../../shared/generation/agent-harness.js'
 import { parseInbound, type ToolResult } from '../../shared/generation/protocol.js'
 import { compileDesignContract } from '../../shared/generation/design-contract.js'
@@ -772,7 +773,7 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
   const pending = new Map<string, (result: ToolResult) => void>()
   const controller = new AbortController()
   const write = transport.write ?? ((message: unknown) => process.stdout.write(`${JSON.stringify(message)}\n`))
-  const trace = (id: string, stage: string) => write({ type: 'event', event: { kind: 'trace', tone: 'tool', id, target, blueprint, line: `Tool ${/^\d+$/.test(id) ? id : 'unknown'}: ${stage}` } })
+  const trace = (id: string, stage: string) => write({ type: 'event', event: { kind: 'trace', tone: 'tool', id, target, blueprint, line: `${/^\d+$/.test(id) ? `Tool ${id}` : id === 'model' ? 'Model' : 'Transport'}: ${stage}` } })
   let seq = 0
   let cancelled = false
   let answer = ''
@@ -793,7 +794,7 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
   const receiveLine = (line: string) => {
     const message = parseInbound(line)
     if (!message) {
-      trace('unknown', `inbound line rejected (${Buffer.byteLength(line)} bytes; pending IDs ${[...pending.keys()].join(',') || 'none'})`)
+      trace('transport', `inbound line rejected (${Buffer.byteLength(line)} bytes; pending IDs ${[...pending.keys()].join(',') || 'none'})`)
       return
     }
     if (message.type === 'result') {
@@ -808,7 +809,7 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
     }
   }
   const receiveChunk = (chunk: Buffer | string) => {
-    trace('unknown', `stdin bytes received (${Buffer.byteLength(String(chunk))})`)
+    trace('transport', `stdin bytes received (${Buffer.byteLength(String(chunk))})`)
     inboundLine += typeof chunk === 'string' ? chunk : decoder.write(chunk)
     let newline = inboundLine.indexOf('\n')
     while (newline >= 0) {
@@ -899,7 +900,12 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
       if (cancelled) return Promise.resolve({ content: '', toolCalls: [], message: 'Stopped.', failed: true })
       const controller = new AbortController()
       activeModel = controller
-      return completeBoundedGenerationAgent(messages, tools, fetch, { deadlineMs: wait?.deadlineMs, signal: wait ? AbortSignal.any([controller.signal, wait.signal]) : controller.signal }).finally(() => {
+      const provider = readAIProviderConfig()
+      trace('model', JSON.stringify({ stage: 'request', provider: provider.cloudProvider ? 'vertex' : 'ollama', configuredModel: (provider.cloudProvider ? provider.vertexTextModel : process.env.OLLAMA_GENERATION_MODEL?.trim() || GENERATION_MODEL).slice(0, 120), offered: tools.slice(0, 32).map((tool) => tool.function.name) }))
+      return completeBoundedGenerationAgent(messages, tools, fetch, { deadlineMs: wait?.deadlineMs, signal: wait ? AbortSignal.any([controller.signal, wait.signal]) : controller.signal }).then((turn) => {
+        trace('model', JSON.stringify({ stage: 'response', calls: turn.toolCalls.length, returned: turn.toolCalls.slice(0, 32).map((call) => /^[a-z_]{1,64}$/.test(call.name) ? call.name : 'invalid-tool-name'), failed: turn.failed === true, timedOut: turn.timedOut === true }))
+        return turn
+      }).finally(() => {
         if (activeModel === controller) activeModel = null
       })
     },

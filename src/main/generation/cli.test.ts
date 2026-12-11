@@ -55,6 +55,49 @@ async function statusOf(blueprint: string, target: string) {
 }
 
 describe('runCli', () => {
+  it('labels model request and response traces without inventing an unknown tool', async (context) => {
+    const input = new PassThrough()
+    const lines: string[] = []
+    const cloud = process.env.CLOUD_PROVIDER
+    process.env.CLOUD_PROVIDER = 'false'
+    context.mock.method(globalThis, 'fetch', async () => new Response(`${JSON.stringify({ done: true, message: { content: 'Reviewed.', tool_calls: [{ function: { name: 'report_goal', arguments: { outcome: 'pass' } } }] } })}\n`))
+    const io = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input, write(message) {
+      const event = (message as { event?: { line?: string } }).event
+      if (event?.line) lines.push(event.line)
+    } })
+    try {
+      const result = await io.completeAgent([{ role: 'user', content: 'Review the completed files.' }], [])
+      assert.equal(result.failed, undefined)
+      assert.ok(lines.some((line) => line.startsWith('Model: ') && line.includes('"stage":"request"')))
+      assert.ok(lines.some((line) => line.startsWith('Model: ') && line.includes('"stage":"response"')))
+      assert.equal(lines.some((line) => line.includes('Tool unknown')), false)
+    } finally {
+      input.end()
+      if (cloud === undefined) delete process.env.CLOUD_PROVIDER
+      else process.env.CLOUD_PROVIDER = cloud
+    }
+  })
+
+  it('distinguishes transport diagnostics from numbered tool execution', async () => {
+    const input = new PassThrough()
+    const lines: string[] = []
+    const io = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input, write(message) {
+      const record = message as { type?: string; id?: string; event?: { line?: string } }
+      if (record.event?.line) lines.push(record.event.line)
+      if (record.type === 'tool') queueMicrotask(() => {
+        input.write('invalid JSON\n')
+        input.write(`${JSON.stringify({ type: 'result', id: record.id, ok: true, text: 'Complete.' })}\n`)
+      })
+    } })
+    try {
+      assert.equal((await io.call('read_file', { path: 'src/App.tsx' })).ok, true)
+      assert.ok(lines.some((line) => /^Transport: stdin bytes received/.test(line)))
+      assert.ok(lines.some((line) => /^Transport: inbound line rejected/.test(line)))
+      assert.ok(lines.some((line) => /^Tool \d+: result received/.test(line)))
+      assert.equal(lines.some((line) => line.includes('Tool unknown')), false)
+    } finally { input.end() }
+  })
+
   it('preserves boolean mutation evidence through JSONL while accepting older tool results', async () => {
     const input = new PassThrough()
     const values: unknown[] = [true, false, 'true', undefined]

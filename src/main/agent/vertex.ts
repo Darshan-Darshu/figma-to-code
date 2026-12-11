@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai'
+import { FunctionCallingConfigMode, GoogleGenAI, Type } from '@google/genai'
 import type { AgentMessage, AgentToolCall, AgentTurn, ToolDefinition } from '../../shared/generation/agent-tools.js'
 import type { AIProviderConfig } from './provider-config.js'
 import { readAIProviderConfig, vertexConfigurationError } from './provider-config.js'
@@ -100,7 +100,7 @@ export async function generateVertexAgentTurn(
   signal: AbortSignal,
   onChunk: () => void,
   client: GoogleGenAI = createVertexClient(),
-  options: { streamFunctionCallArguments?: boolean } = {}
+  options: { streamFunctionCallArguments?: boolean; constrainTools?: boolean } = {}
 ): Promise<AgentTurn> {
   const request = agentContents(messages)
   const stream = await client.models.generateContentStream({
@@ -109,7 +109,10 @@ export async function generateVertexAgentTurn(
     config: {
       ...(request.systemInstruction ? { systemInstruction: request.systemInstruction } : {}),
       abortSignal: signal,
-      ...(options.streamFunctionCallArguments && tools.length > 0 ? { toolConfig: { functionCallingConfig: { streamFunctionCallArguments: true } } } : {}),
+      ...((options.streamFunctionCallArguments || options.constrainTools) && tools.length > 0 ? { toolConfig: { functionCallingConfig: {
+        ...(options.streamFunctionCallArguments ? { streamFunctionCallArguments: true } : {}),
+        ...(options.constrainTools ? { mode: FunctionCallingConfigMode.ANY, allowedFunctionNames: tools.map((tool) => tool.function.name) } : {})
+      } } } : {}),
       ...(tools.length > 0 ? { tools: [{ functionDeclarations: tools.map((tool) => ({
         name: tool.function.name,
         description: tool.function.description,

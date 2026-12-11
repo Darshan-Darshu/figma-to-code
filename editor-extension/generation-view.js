@@ -7,6 +7,7 @@ function applyGenerationEvent(state, event) {
   if (!event || typeof event !== 'object') return next
   if (event.kind === 'tasks' && Array.isArray(event.tasks)) {
     next.artifactId = event.artifactId || ''
+    next.generationPolicy = event.generationPolicy === 'sequential-final' ? event.generationPolicy : undefined
     next.tasks = event.tasks.map((task) => ({ id: task.id, title: task.title, stage: 'pending', behaviorId: task.behaviorId || '', role: task.role === 'goal' ? 'goal' : 'file' }))
     return next
   }
@@ -75,9 +76,9 @@ function tasksOf(state) {
       const members = tasks.filter((task) => task.behaviorId === behaviorId)
       const fileTasks = members.filter((task) => task.role !== 'goal')
       const goal = members.find((task) => task.role === 'goal')
-      return `<section data-behavior="${escapeHtml(behaviorId)}"><h2>${escapeHtml(behaviorId)}</h2>${goal ? `<p class="meta">Goal <span class="task-stage">${escapeHtml(STAGES[goal.stage] || 'Pending')}</span></p><p class="task-detail">${escapeHtml(goal.title)}</p>` : ''}<ol class="tasks">${fileTasks.map((task, index) => taskItem(state, task, index)).join('')}</ol></section>`
+      return `<section data-behavior="${escapeHtml(behaviorId)}"><h2>${escapeHtml(behaviorId)}</h2>${goal ? `<p class="meta">${state.generationPolicy ? 'Final Validation' : 'Goal'} <span class="task-stage">${escapeHtml(STAGES[goal.stage] || 'Pending')}</span></p><p class="task-detail">${escapeHtml(goal.title)}</p>` : ''}<ol class="tasks">${fileTasks.map((task, index) => taskItem(state, task, index)).join('')}</ol></section>`
     }).join('')
-    return `<section aria-label="Implementation progress"><p class="meta progress" role="status">${completed} / ${counted.length} completed</p>${groups}</section>`
+    return `<section aria-label="Implementation progress"><p class="meta progress" role="status">${completed} / ${counted.length} ${state.generationPolicy ? 'generated' : 'completed'}</p>${groups}</section>`
   }
   return `<section aria-label="Implementation progress"><p class="meta progress" role="status">${completed} / ${counted.length} completed</p><ol class="tasks">${tasks.map((task, index) => taskItem(state, task, index)).join('')}</ol></section>`
 }
@@ -85,7 +86,8 @@ function tasksOf(state) {
 function taskItem(state, task, index) {
   const active = !['pending', 'completed'].includes(task.stage)
   const entries = state.feed.filter((item) => item.taskId === task.id)
-  return `<li><details class="task ${escapeHtml(task.stage)}" data-task="${escapeHtml(task.id)}" ${active ? 'open' : ''}><summary><span class="task-number">${index + 1}</span><span class="task-title">${escapeHtml(task.title)}</span><span class="task-stage">${STAGES[task.stage] || 'Pending'}</span></summary><div class="task-content">${task.detail ? `<p class="task-detail">${escapeHtml(task.detail)}</p>` : ''}${entries.length ? feedOf(entries) : ''}</div></details></li>`
+  const stage = state.generationPolicy && task.stage === 'completed' && task.role !== 'goal' ? 'Generated' : STAGES[task.stage] || 'Pending'
+  return `<li><details class="task ${escapeHtml(task.stage)}" data-task="${escapeHtml(task.id)}" ${active ? 'open' : ''}><summary><span class="task-number">${index + 1}</span><span class="task-title">${escapeHtml(task.title)}</span><span class="task-stage">${stage}</span></summary><div class="task-content">${task.detail ? `<p class="task-detail">${escapeHtml(task.detail)}</p>` : ''}${entries.length ? feedOf(entries) : ''}</div></details></li>`
 }
 
 function feedOf(feed) {

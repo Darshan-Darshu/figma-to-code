@@ -290,17 +290,15 @@ function summaryText(dropped: AgentMessage[], all: AgentMessage[]): string {
     for (const call of message.toolCalls ?? []) {
       if ((call.name === 'edit_file' || call.name === 'write_file') && call.arguments.path) files.push(call.arguments.path)
     }
-    if (message.role === 'user') {
-      for (const line of message.content.split('\n')) {
-        const trimmed = line.trim()
-        if (trimmed && /[\w./-]+\.[a-z]+$/.test(trimmed)) files.push(trimmed)
-      }
+    if (message.role === 'user' && message.content.startsWith('Earlier turns were compacted.')) {
+      const attempts = message.content.split('\n\n').find((section) => section.startsWith('Write attempts (not confirmed saves):\n'))
+      if (attempts) files.push(...attempts.split('\n').slice(1))
     }
   }
   const error = latestError(all)
   return [
     'Earlier turns were compacted.',
-    files.length > 0 ? `Files edited:\n${[...new Set(files)].join('\n')}` : '',
+    files.length > 0 ? `Write attempts (not confirmed saves):\n${[...new Set(files)].join('\n')}` : '',
     error ? `Latest error:\n${error}` : ''
   ].filter(Boolean).join('\n\n')
 }

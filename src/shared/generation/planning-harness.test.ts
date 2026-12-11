@@ -190,6 +190,47 @@ function research(messages: AgentMessage[]): AgentTurn {
 }
 
 describe('planning harness', () => {
+  it('corrects a missing Shell with formatted architecture within the writer allowance', async () => {
+    let writes = 0
+    const result = await runPlanning({
+      input: prepared(), session: null, action: 'continue',
+      completeAgent: async (messages) => {
+        if (phaseOf(messages) !== 'write') return research(messages)
+        writes += 1
+        const system = messages.find((message) => message.role === 'system')?.content ?? ''
+        assert.match(system, /Shell means the project UI file/)
+        assert.match(system, /## Architecture\nShell: <shell-file>\nTree:/)
+        const plan = planFromBrief(briefOf(messages))
+        if (writes === 1) return turn([call('write_plan', { body: plan.replace('Shell: src/App.tsx\n', '') })])
+        const feedback = messages.filter((message) => message.role === 'tool').map((message) => message.content).join('\n')
+        assert.match(feedback, /Shell: <project-relative source file>/)
+        const formatted = plan.replace(/^(Shell|Tree|Mounts|How to write):/gm, '- **$1:**')
+          .replace('- **Shell:** src/App.tsx', '- **Shell:** `src/App.tsx`')
+        return turn([call('write_plan', { body: formatted })])
+      }
+    })
+    assert.equal(writes, 2)
+    assert.equal(result.publish, true, result.message)
+  })
+
+  it('never publishes changing drafts that omit the shell after three attempts', async () => {
+    let writes = 0
+    const result = await runPlanning({
+      input: prepared(), session: null, action: 'continue',
+      completeAgent: async (messages) => {
+        if (phaseOf(messages) !== 'write') return research(messages)
+        writes += 1
+        const body = planFromBrief(briefOf(messages)).replace('Shell: src/App.tsx\n', '')
+          .replace('name: Feature', `name: Feature ${writes}`)
+        return turn([call('write_plan', { body })])
+      }
+    })
+    assert.equal(writes, 3)
+    assert.equal(result.publish, false)
+    assert.match(result.message, /initial draft and two corrections/)
+    assert.match(result.message, /Shell path/)
+  })
+
   it('passes completed semantic findings once without requiring repeated whole-screen prose', async () => {
     const finding = 'Submit binds op-login; authentication failure remains inline.'
     const result = await runPlanning({

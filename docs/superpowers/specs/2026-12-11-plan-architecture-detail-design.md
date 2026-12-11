@@ -19,6 +19,12 @@ Plans with no `## Architecture` section keep the current owned-file rules.
 
 No code fence.
 
+The writer emits plain labels on separate lines. `Shell` is the project-relative UI source file that renders the screens, not a terminal shell. A new project may plan this file; an unresolved consequential choice between existing files requires evidence or a question, not a guessed default.
+
+Architecture parsing also accepts horizontal indentation, an optional list marker, bold labels (`**Shell:**` or `**Shell**:`), and inline-code paths. The same formatting support applies to Tree, Mounts, and How to write. It preserves the original Markdown for generation and does not relax TODO or Decision parsing. Missing, empty, duplicate, or invalid Shell fields fail; an empty Shell cannot consume the next field. Tree and Mount paths remain project-relative, and all tree, mount, and Write consistency checks remain required.
+
+The writer receives a literal Architecture and Write format template with placeholders explicitly identified as non-evidence. A missing Shell diagnostic explains the expected syntax and the UI mounting role. Corrections remain bounded to the initial draft and two correction turns; no paths or mounts are inserted automatically.
+
 ## File todos
 
 Each file todo keeps `Use`, `Files`, and `Goal`. `Use` stays a short citation. `Write` adds:

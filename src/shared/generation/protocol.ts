@@ -26,6 +26,7 @@ export interface GenerationEvent {
   restartRequired?: boolean
   stage?: TodoStage
   artifactId?: string
+  generationPolicy?: 'sequential-final'
 }
 
 export type ToolCode = 'ok' | 'rejected' | 'not_found' | 'ambiguous' | 'timeout' | 'crash' | 'failed'

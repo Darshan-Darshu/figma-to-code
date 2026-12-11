@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import type { GoogleGenAI } from '@google/genai'
 import { compactMessages, type AgentMessage, type ToolDefinition } from '../../shared/generation/agent-tools.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
-import { completeAgentTurn, completePlanningAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
+import { completeAgentTurn, completeBoundedGenerationAgent, completePlanningAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
 import { setVertexClientFactoryForTesting } from './vertex.ts'
 
 const envKeys = ['CLOUD_PROVIDER', 'VERTEX_AI_PROJECT', 'VERTEX_AI_LOCATION', 'VERTEX_AI_TEXT_MODEL', 'VERTEX_AI_VISION_MODEL', 'VERTEX_AI_EMBEDDING_MODEL', 'VERTEX_AI_PLANNING_TIMEOUT_MS', 'PLANNING_FIRST_RESPONSE_TIMEOUT_MS'] as const
@@ -15,6 +15,21 @@ interface FakeModels {
 }
 
 describe('Vertex AI provider', () => {
+  for (const constrained of [false, true]) it(`constrains only the generation completion tool set: ${constrained}`, async (context) => {
+    let request: Record<string, unknown> = {}
+    useCloud(context, { generateContentStream: async function* (input) {
+      request = input
+      yield { candidates: [{ content: { parts: [{ functionCall: { name: 'report_phase', args: { summary: 'Saved.' } } }] } }] }
+    } })
+    const names = constrained ? ['edit_file', 'write_file', 'report_phase'] : ['read_file', 'report_phase']
+    const tools: ToolDefinition[] = names.map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: { summary: { type: 'string', description: 'Result.' } }, required: [] } } }))
+    const result = await completeBoundedGenerationAgent([{ role: 'user', content: 'Finish the active task.' }], tools)
+    assert.equal(result.failed, undefined)
+    const config = request.config as { toolConfig?: unknown; tools: { functionDeclarations: { name: string }[] }[] }
+    assert.deepEqual(config.tools[0]!.functionDeclarations.map((tool) => tool.name), names)
+    assert.deepEqual(config.toolConfig, constrained ? { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: names } } : undefined)
+  })
+
   it('streams and losslessly assembles large planning tool arguments', async (context) => {
     let request: Record<string, unknown> = {}
     const body = '---\ntaskSchemaVersion: 2\n---\n# A "quoted" plan\nC:\\work\n'

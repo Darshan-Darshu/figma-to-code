@@ -681,29 +681,49 @@ export interface PlanArchitecture {
   section: string
 }
 
+function architectureInline(text: string): string {
+  return marked.Lexer.lexInline(text).map((token) => {
+    if (token.type === 'strong') return architectureInline(token.text)
+    if (token.type === 'codespan') return token.text
+    return token.raw
+  }).join('')
+}
+
 export function readPlanArchitecture(markdown: string): PlanArchitecture | { error: string } | null {
   const body = markdown.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]*)$/)?.[1] ?? markdown
   const block = planSections(body).find((section) => section.depth === 2 && /^architecture$/i.test(section.title))
   if (!block) return null
-  if (block.text.includes('```')) return { error: 'Architecture cannot contain a code fence.' }
-  const shell = labeled(block.text, 'Shell')
-  if (!shell) return { error: 'Architecture needs a Shell path.' }
-  const howParts = block.text.split(/^How to write:\s*/mi)
-  const howToWrite = (howParts[1] ?? '').trim()
+  let containsCode = false
+  marked.walkTokens(marked.lexer(block.text), (token) => { if (token.type === 'code') containsCode = true })
+  if (containsCode || block.text.includes('```')) return { error: 'Architecture cannot contain a code fence.' }
+  const fields = new Map<string, string[]>()
+  let current = ''
+  for (const raw of block.text.split(/\r?\n/)) {
+    const line = architectureInline(raw.trim())
+    const field = line.match(/^(?:[-*+]\s+)?(Shell|Tree|Mounts|How to write):[ \t]*(.*)$/i)
+    if (field) {
+      current = (field[1] ?? '').toLowerCase()
+      if (fields.has(current)) return { error: `Architecture has duplicate ${field[1]} fields. Keep exactly one ${field[1]}: field.` }
+      fields.set(current, [field[2] ?? ''])
+    } else if (current && line) fields.get(current)?.push(line)
+  }
+  const shellLines = fields.get('shell') ?? []
+  const shell = (shellLines[0] ?? '').trim()
+  if (!shell) return { error: 'Architecture needs a Shell path. Under ## Architecture, write Shell: <project-relative source file> on one line; this is the UI file that renders the screens.' }
+  if (shellLines.length !== 1 || !SOURCE_FILE.test(shell)) return { error: 'Architecture Shell must be exactly one project-relative source-file path on the Shell: line, not prose, multiple paths, or a parent-directory path.' }
+  const howToWrite = (fields.get('how to write') ?? []).join('\n').trim()
   if (!howToWrite) return { error: 'Architecture needs How to write.' }
-  const head = howParts[0] ?? ''
-  const treeParts = head.split(/^Tree:\s*/mi)
-  const afterTree = treeParts[1] ?? ''
-  const mountParts = afterTree.split(/^Mounts:\s*/mi)
-  if (treeParts.length < 2 || mountParts.length < 2) return { error: 'Architecture needs Tree and Mounts.' }
-  const tree = [...(mountParts[0] ?? '').matchAll(/^[-*]\s+(\S+)/gm)].map((match) => match[1] ?? '').filter(Boolean)
+  if (!fields.has('tree') || !fields.has('mounts')) return { error: 'Architecture needs Tree: and Mounts: fields with file and screen bullets.' }
+  const tree = [...(fields.get('tree') ?? []).join('\n').matchAll(/^[-*+]\s+(\S+)/gm)].map((match) => match[1] ?? '').filter(Boolean)
   if (tree.length === 0) return { error: 'Architecture Tree needs a file.' }
+  if (tree.some((file) => !SOURCE_FILE.test(file))) return { error: 'Architecture Tree entries must start with project-relative file paths.' }
   const mounts: PlanMount[] = []
-  for (const raw of (mountParts[1] ?? '').split('\n')) {
-    const line = raw.trim().replace(/^[-*]\s+/, '')
+  for (const raw of fields.get('mounts') ?? []) {
+    const line = raw.trim().replace(/^[-*+]\s+/, '')
     if (!line) continue
     const match = line.match(/^([A-Za-z0-9_.:/#-]+):\s+([A-Za-z_][A-Za-z0-9_]*)\s+from\s+(\S+)\s+at\s+(\S+)\s+in\s+(\S+)$/)
     if (!match?.[1] || !match[2] || !match[3] || !match[4] || !match[5]) return { error: `Architecture mount could not be read: ${line}` }
+    if (!SOURCE_FILE.test(match[3]) || !SOURCE_FILE.test(match[5])) return { error: 'Architecture Mounts must use project-relative file and shell paths.' }
     mounts.push({ screenId: match[1], component: match[2], file: match[3], route: match[4], shell: match[5] })
   }
   return { shell, tree, mounts, howToWrite, section: block.text }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { acceptCursorPlan, cursorPlanDiagnostics, cursorPlanError, emptyFacts, executePlanningTool, planningToolState, readCursorPlan, readPlanValidation } from './planning-tools.ts'
+import { acceptCursorPlan, cursorPlanDiagnostics, cursorPlanError, emptyFacts, executePlanningTool, planningToolState, readCursorPlan, readPlanArchitecture, readPlanValidation } from './planning-tools.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 
 function ensureArchitecture(plan: string): string {
@@ -11,6 +11,43 @@ function ensureArchitecture(plan: string): string {
   const mounts = screens.map((id) => `- ${id}: LoginForm from src/App.tsx at /login in src/App.tsx`)
   return plan.replace('## Decisions', `## Architecture\nShell: src/App.tsx\nTree:\n${tree.map((file) => `- ${file} — planned file`).join('\n')}\nMounts:\n${mounts.join('\n')}\nHow to write:\nThe shell renders each mounted screen. Keep the selected framework and styling.\n## Decisions`)
 }
+
+describe('Architecture Markdown contract', () => {
+  const architecture = [
+    '## Architecture',
+    'Shell: src/App.tsx',
+    'Tree:',
+    '- src/App.tsx - application shell',
+    '- src/Login.tsx - login screen',
+    'Mounts:',
+    '- login: Login from src/Login.tsx at /login in src/App.tsx',
+    'How to write:',
+    'The shell renders Login.',
+    '## Decisions',
+    '- d-login: Render the login screen.'
+  ].join('\n')
+
+  it('reads equivalent plain, list, bold and inline-code architecture fields', () => {
+    const expected = readPlanArchitecture(architecture)
+    assert.ok(expected && !('error' in expected))
+    for (const format of ['list', 'bold', 'bold-colon', 'indented']) {
+      const formatted = architecture.replace(/^(Shell|Tree|Mounts|How to write):/gm, (_, label: string) =>
+        format === 'list' ? `- ${label}:` : format === 'bold' ? `**${label}**:` : format === 'bold-colon' ? `- **${label}:**` : `  ${label}:`)
+        .replaceAll('src/App.tsx', '`src/App.tsx`').replaceAll('src/Login.tsx', '`src/Login.tsx`')
+      const actual = readPlanArchitecture(formatted)
+      assert.ok(actual && !('error' in actual), `${format}: ${JSON.stringify(actual)}`)
+      assert.deepEqual({ ...actual, section: '' }, { ...expected, section: '' })
+    }
+  })
+
+  it('rejects missing, empty, duplicate and invalid shell paths', () => {
+    for (const shell of ['', 'Shell:', 'Shell: src/App.tsx\nShell: src/Other.tsx', 'Shell: ../App.tsx', 'Shell: src/App.tsx src/Other.tsx']) {
+      const actual = readPlanArchitecture(architecture.replace('Shell: src/App.tsx', shell))
+      assert.ok(actual && 'error' in actual, JSON.stringify(actual))
+      assert.match(actual.error, /Shell/)
+    }
+  })
+})
 
 function behaviorPlan(): string {
   return `---
