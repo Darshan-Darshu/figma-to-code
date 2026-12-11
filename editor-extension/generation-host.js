@@ -5,6 +5,9 @@ const { applyGenerationEvent, emptyView, renderGeneration } = require('./generat
 const { executeTool, resetTools } = require('./tools')
 
 const VIEW_ID = 'figmaGeneration.generate'
+const TRACE_STATE_KEY = 'figmaGeneration.toolTrace'
+const MAX_SAVED_TRACES = 300
+const MAX_TRACE_IDENTITIES = 8
 
 function createGenerationPanel(host) {
   return new GenerationPanel(host)
@@ -13,6 +16,7 @@ function createGenerationPanel(host) {
 class GenerationPanel {
   constructor(host) {
     this.host = host
+    this.context = host.context
     this.state = emptyView()
     this.child = null
     this.pendingTools = new Map()
@@ -38,8 +42,11 @@ class GenerationPanel {
     this.state = emptyView()
     if (!folder) return
     try {
-      const saved = JSON.parse(fs.readFileSync(path.join(folder, 'generation-state.json'), 'utf8'))
       const marker = JSON.parse(fs.readFileSync(path.join(folder, '.figma-plan.json'), 'utf8'))
+      this.state.identity = this.identityFor(folder, marker.artifactId || 'legacy')
+      this.state.artifactId = marker.artifactId || ''
+      this.restoreTraces(this.state.identity)
+      const saved = JSON.parse(fs.readFileSync(path.join(folder, 'generation-state.json'), 'utf8'))
       if (!saved.agentTodos || typeof saved.agentTodos !== 'object' || Array.isArray(saved.agentTodos)) return
       if (saved.agentBudgetArtifactId && saved.agentBudgetArtifactId !== (marker.artifactId || 'legacy')) {
         this.state.mode = 'blocked'
@@ -55,12 +62,12 @@ class GenerationPanel {
         this.state = applyGenerationEvent(this.state, { kind: 'task', id, stage: todo.stage, line: saved.blocked?.taskId === id ? saved.blocked.reason : '' })
         for (const check of Array.isArray(todo.checks) ? todo.checks : []) this.state = applyGenerationEvent(this.state, { kind: 'feed', taskId: id, tone: 'check', line: `${check.check}: ${check.detail}` })
       }
+      if (saved.agentValidation && typeof saved.agentValidation === 'object') this.state = applyGenerationEvent(this.state, { kind: 'validation', validation: saved.agentValidation })
       this.state.mode = saved.blocked ? 'blocked' : 'stopped'
       this.state.label = saved.blocked ? 'Blocked' : 'Saved progress'
       this.state.budgetExhausted = saved.agentBudgetExhausted === true || /time budget exhausted|(?:run|phase) deadline expired/i.test(saved.blocked?.reason || '')
       this.state.restartRequired = !!saved.blocked && saved.agentTaskProgress?.taskId === saved.blocked.taskId && saved.agentTaskProgress?.stopReason === 'nonprogress'
       if (saved.blocked?.reason) this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: saved.blocked.reason })
-      this.state.identity = `${folder}:${marker.artifactId || 'legacy'}`
     } catch (error) {
       if (error.code !== 'ENOENT') {
         this.state.mode = 'blocked'
@@ -114,7 +121,9 @@ class GenerationPanel {
     this.stopping = false
     if (this.child) this.child.stop()
     resetTools()
-    this.state = { ...emptyView(), identity: `${folder}:${this.blueprint}` }
+    const identity = this.identityFor(folder, current.status.artifactId || 'legacy')
+    const retained = this.state.identity === identity ? { trace: this.state.trace, validation: this.state.validation } : {}
+    this.state = { ...emptyView(), ...retained, identity, artifactId: current.status.artifactId || this.state.artifactId || '' }
     this.state.mode = 'running'
     this.state.label = 'Creating project'
     this.render()
@@ -138,7 +147,8 @@ class GenerationPanel {
     if (message.type === 'event') {
       if (message.event?.target && !sameFolder(message.event.target, this.folder)) return
       if (message.event?.blueprint && !sameFolder(message.event.blueprint, this.blueprint)) return
-      this.state = applyGenerationEvent(this.state, message.event)
+      if (message.event?.kind === 'trace') this.recordTrace(message.event)
+      else this.state = applyGenerationEvent(this.state, message.event)
       this.render()
       return
     }
@@ -149,7 +159,7 @@ class GenerationPanel {
       const cleanup = message.name === 'browser' && message.input?.action === 'stop'
       const trace = (stage) => {
         if (this.runId !== runId) return
-        this.state = applyGenerationEvent(this.state, { kind: 'trace', tone: 'tool', id: message.id, line: `Tool ${/^\d+$/.test(String(message.id)) ? message.id : 'unknown'}: ${stage}` })
+        this.recordTrace({ kind: 'trace', tone: 'tool', id: message.id, line: `Tool ${/^\d+$/.test(String(message.id)) ? message.id : 'unknown'}: ${stage}` })
       }
       trace('extension received request')
       if (!cleanup && (this.stopping || !sameFolder(this.folder, this.host.workspaceFolder()))) {
@@ -229,6 +239,34 @@ class GenerationPanel {
   render() {
     if (!this.view) return
     this.view.webview.html = renderGeneration({ ...this.state, runId: this.runId })
+  }
+
+  identityFor(folder, fallback = 'legacy') {
+    let artifactId = fallback
+    try { artifactId = JSON.parse(fs.readFileSync(path.join(folder, '.figma-plan.json'), 'utf8')).artifactId || fallback } catch {}
+    return `${path.resolve(folder)}:${artifactId}`
+  }
+
+  restoreTraces(identity) {
+    const all = this.context?.workspaceState?.get(TRACE_STATE_KEY) || {}
+    const saved = Array.isArray(all[identity]) ? all[identity].slice(-MAX_SAVED_TRACES) : []
+    for (const entry of saved) {
+      if (!entry || typeof entry !== 'object' || typeof entry.line !== 'string') continue
+      this.state = applyGenerationEvent(this.state, { kind: 'trace', tone: 'tool', id: String(entry.id || '').slice(0, 120), line: entry.line.slice(0, 1600) })
+    }
+  }
+
+  recordTrace(event) {
+    const id = String(event.id || '').slice(0, 120)
+    const line = String(event.line || '').slice(0, 1600)
+    this.state = applyGenerationEvent(this.state, { kind: 'trace', tone: 'tool', id, line })
+    if (!this.context?.workspaceState) return
+    const identity = this.state.identity || this.identityFor(this.folder || this.host.workspaceFolder() || '.', this.state.artifactId || 'legacy')
+    const all = { ...(this.context.workspaceState.get(TRACE_STATE_KEY) || {}) }
+    all[identity] = this.state.trace.slice(-MAX_SAVED_TRACES).map((entry) => ({ id: entry.id, line: entry.line }))
+    const identities = Object.keys(all)
+    for (const stale of identities.slice(0, Math.max(0, identities.length - MAX_TRACE_IDENTITIES))) delete all[stale]
+    void this.context.workspaceState.update(TRACE_STATE_KEY, all)
   }
 }
 

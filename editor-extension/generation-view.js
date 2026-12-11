@@ -1,9 +1,9 @@
 function emptyView() {
-  return { mode: 'idle', label: 'Idle', feed: [], tasks: [] }
+  return { mode: 'idle', label: 'Idle', feed: [], trace: [], tasks: [] }
 }
 
 function applyGenerationEvent(state, event) {
-  const next = { ...state, feed: state.feed.map((item) => ({ ...item })), tasks: (state.tasks || []).map((task) => ({ ...task })) }
+  const next = { ...state, feed: state.feed.map((item) => ({ ...item })), trace: (state.trace || []).map((item) => ({ ...item })), tasks: (state.tasks || []).map((task) => ({ ...task })) }
   if (!event || typeof event !== 'object') return next
   if (event.kind === 'tasks' && Array.isArray(event.tasks)) {
     next.artifactId = event.artifactId || ''
@@ -21,6 +21,26 @@ function applyGenerationEvent(state, event) {
     }
     return next
   }
+  if (event.kind === 'validation' && event.validation && next.generationPolicy === 'sequential-final' && next.tasks.some((task) => task.role !== 'goal') && next.tasks.filter((task) => task.role !== 'goal').every((task) => task.stage === 'completed')) {
+    next.validation = {
+      attempt: Number(event.validation.attempt) || 1,
+      status: ['running', 'passed', 'blocked'].includes(event.validation.status) ? event.validation.status : 'running',
+        status: ['running', 'passed', 'blocked', 'stopped'].includes(event.validation.status) ? event.validation.status : 'running',
+      checks: Array.isArray(event.validation.checks) ? event.validation.checks.slice(0, 24).flatMap((check) => {
+        if (!check || typeof check !== 'object') return []
+        return [{
+          name: String(check.name || '').slice(0, 120),
+          status: ['pending', 'running', 'passed', 'failed', 'skipped'].includes(check.status) ? check.status : 'pending',
+          detail: String(check.detail || '').slice(-2400)
+        }]
+      }) : [],
+      review: {
+        status: ['pending', 'running', 'passed', 'failed', 'skipped'].includes(event.validation.review?.status) ? event.validation.review.status : 'pending',
+        detail: String(event.validation.review?.detail || '').slice(-2400)
+      }
+    }
+    return next
+  }
   if (event.kind === 'status') {
     const incomplete = event.mode === 'verified' && next.tasks.some((task) => task.stage !== 'completed')
     next.mode = incomplete ? 'blocked' : event.mode || next.mode
@@ -30,7 +50,11 @@ function applyGenerationEvent(state, event) {
     next.pendingOperation = next.mode === 'running' && event.operation ? { taskId: event.taskId, operation: event.operation, id: event.id, elapsedMs: event.elapsedMs, limitMs: event.limitMs } : null
     return next
   }
-  if (event.kind === 'feed' || event.kind === 'trace') {
+  if (event.kind === 'trace') {
+    next.trace.push({ tone: event.tone || 'note', id: event.id || '', line: event.line || '' })
+    return next
+  }
+  if (event.kind === 'feed') {
     const item = {
       tone: event.tone || 'note',
       line: event.line || '',
@@ -46,7 +70,8 @@ function applyGenerationEvent(state, event) {
 }
 
 function renderGeneration(state) {
-  const globalFeed = state.feed.filter((item) => !item.taskId || !(state.tasks || []).some((task) => task.id === item.taskId))
+  const globalFeed = state.feed.filter((item) => (!item.taskId || !(state.tasks || []).some((task) => task.id === item.taskId)) && !(state.validation && ['command', 'measure'].includes(item.tone)))
+  const technicalDetails = state.trace?.length ? `<details class="technical-details" data-technical-details${state.technicalDetailsOpen ? ' open' : ''}><summary aria-label="View tool call details"><span>View tool call details</span><span class="meta">${state.trace.length}</span></summary><div class="technical-content">${feedOf(state.trace)}</div></details>` : ''
   return layout(`
     <header class="header">
       <div class="title-row">
@@ -55,8 +80,8 @@ function renderGeneration(state) {
         <span class="meta">${escapeHtml(state.label || 'Idle')}</span>
       </div>
     </header>
-    <div class="body" data-identity="${escapeHtml(state.identity || state.artifactId || '')}">${tasksOf(state)}${globalFeed.length || !state.tasks?.length ? feedOf(globalFeed) : ''}</div>
-    <footer class="footer">${footer(state)}</footer>
+    <div class="body" data-identity="${escapeHtml(state.identity || state.artifactId || '')}">${tasksOf(state)}${state.validation ? validationOf(state.validation) : ''}${globalFeed.length || !state.tasks?.length ? feedOf(globalFeed) : ''}</div>
+    <footer class="footer">${technicalDetails}${footer(state)}</footer>
     ${clientScript(state.runId)}
   `)
 }
@@ -85,7 +110,7 @@ function tasksOf(state) {
 
 function taskItem(state, task, index) {
   const active = !['pending', 'completed'].includes(task.stage)
-  const entries = state.feed.filter((item) => item.taskId === task.id)
+  const entries = state.feed.filter((item) => item.taskId === task.id && !(state.validation && item.tone === 'check'))
   const stage = state.generationPolicy && task.stage === 'completed' && task.role !== 'goal' ? 'Generated' : STAGES[task.stage] || 'Pending'
   return `<li><details class="task ${escapeHtml(task.stage)}" data-task="${escapeHtml(task.id)}" ${active ? 'open' : ''}><summary><span class="task-number">${index + 1}</span><span class="task-title">${escapeHtml(task.title)}</span><span class="task-stage">${stage}</span></summary><div class="task-content">${task.detail ? `<p class="task-detail">${escapeHtml(task.detail)}</p>` : ''}${entries.length ? feedOf(entries) : ''}</div></details></li>`
 }
@@ -102,6 +127,16 @@ function feedOf(feed) {
     const klass = item.tone === 'measure' || item.tone === 'command' || item.tone === 'check' ? 'check' : 'meta'
     return `<p class="${klass}">${escapeHtml(item.line)}</p>`
   }).join('')
+}
+
+function validationOf(validation) {
+  const checks = validation.checks.map((check) => `<li class="validation-check ${escapeHtml(check.status)}"><span>${escapeHtml(check.name)}</span><span class="task-stage">${validationStatus(check.status)}</span>${check.detail ? `<p class="check">${escapeHtml(check.detail)}</p>` : ''}</li>`).join('')
+  const review = `<div class="validation-review"><span>Whole-application review</span><span class="task-stage">${validationStatus(validation.review.status)}</span>${validation.review.detail ? `<p class="check">${escapeHtml(validation.review.detail)}</p>` : ''}</div>`
+  return `<section class="validation-panel" aria-label="Final application validation"><div class="validation-heading"><h2>Final validation</h2><span class="task-stage">Attempt ${validation.attempt}: ${validationStatus(validation.status)}</span></div>${checks ? `<ul class="validation-checks">${checks}</ul>` : '<p class="meta">Preparing checks.</p>'}${review}</section>`
+}
+
+function validationStatus(status) {
+  return ({ pending: 'Pending', running: 'Running', passed: 'Passed', failed: 'Failed', skipped: 'Skipped', blocked: 'Blocked', stopped: 'Stopped' })[status] || 'Pending'
 }
 
 function footer(state) {
@@ -129,8 +164,15 @@ function clientScript(runId) {
     document.querySelectorAll('details[data-task]').forEach((element) => {
       if (typeof current.expanded?.[element.dataset.task] === 'boolean') element.open = current.expanded[element.dataset.task]
     })
+    const technicalDetails = document.querySelector('details[data-technical-details]')
+    if (technicalDetails && typeof current.technicalDetailsOpen === 'boolean') technicalDetails.open = current.technicalDetailsOpen
     document.addEventListener('toggle', (event) => {
       const element = event.target
+      if (element.matches?.('details[data-technical-details]')) {
+        const stored = vscode.getState() || {}
+        vscode.setState({ ...stored, identity, technicalDetailsOpen: element.open })
+        return
+      }
       if (!element.matches?.('details[data-task]')) return
       const stored = vscode.getState() || {}
       vscode.setState({ ...stored, identity, expanded: { ...(stored.identity === identity ? stored.expanded : {}), [element.dataset.task]: element.open } })
@@ -180,6 +222,17 @@ function layout(body) {
   .task.completed .task-stage { color: var(--vscode-testing-iconPassed); }
   .task.blocked .task-stage, .task-detail { color: var(--vscode-editorError-foreground); }
   .task-content { margin: 8px 0 0 26px; font-size: 11px; overflow-wrap: anywhere; }
+  .technical-details { margin-bottom: 8px; }
+  .technical-details > summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; border: 1px solid var(--vscode-widget-border); border-radius: 4px; background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); cursor: pointer; font-size: 11px; }
+  .technical-details > summary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+  .technical-content { max-height: 36vh; overflow: auto; margin: 6px 0 0; padding: 4px 8px; border: 1px solid var(--vscode-widget-border); overflow-wrap: anywhere; }
+  .validation-panel { border-top: 1px solid var(--vscode-widget-border); margin: 12px 0; padding-top: 10px; }
+  .validation-heading, .validation-check > span:first-child, .validation-review > span:first-child { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .validation-checks { list-style: none; margin: 8px 0; padding: 0; }
+  .validation-check, .validation-review { border-bottom: 1px solid var(--vscode-widget-border); padding: 7px 0; font-size: 11px; overflow-wrap: anywhere; }
+  .validation-check.passed > span:nth-child(2), .validation-review > span:nth-child(2) { color: var(--vscode-testing-iconPassed); }
+  .validation-check.failed > span:nth-child(2) { color: var(--vscode-editorError-foreground); }
+  .validation-check .check, .validation-review .check { margin: 5px 0 0; white-space: pre-wrap; }
   .row { width: 100%; border: 0; border-bottom: 1px solid var(--vscode-widget-border); background: transparent; text-align: left; padding: 6px 2px; cursor: pointer; }
   .row:hover, .selected { background: var(--vscode-list-hoverBackground); }
   .mark { width: 8px; height: 8px; border-radius: 99px; background: var(--vscode-descriptionForeground); display: inline-block; }

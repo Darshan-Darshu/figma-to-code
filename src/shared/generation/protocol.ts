@@ -2,9 +2,17 @@ export type RunMode = 'idle' | 'running' | 'needs_you' | 'blocked' | 'stuck' | '
 export type TaskVisualState = 'waiting' | 'active' | 'written' | 'repairing' | 'verified' | 'blocked'
 export type TraceTone = 'note' | 'edit' | 'check' | 'screenshot' | 'thinking' | 'tool' | 'command' | 'measure'
 export type TodoStage = 'pending' | 'understanding' | 'implementing' | 'validating' | 'repairing' | 'completed' | 'blocked'
+export type ValidationItemStatus = 'pending' | 'running' | 'passed' | 'failed' | 'skipped'
+
+export interface ValidationSnapshot {
+  attempt: number
+  status: 'running' | 'passed' | 'blocked' | 'stopped'
+  checks: { name: string; status: ValidationItemStatus; detail: string }[]
+  review: { status: ValidationItemStatus; detail: string }
+}
 
 export interface GenerationEvent {
-  kind: 'status' | 'tasks' | 'task' | 'trace' | 'question' | 'feed'
+  kind: 'status' | 'tasks' | 'task' | 'trace' | 'question' | 'feed' | 'validation'
   mode?: RunMode
   label?: string
   tasks?: { id: string; title: string; behaviorId?: string; role?: 'file' | 'goal' }[]
@@ -27,6 +35,7 @@ export interface GenerationEvent {
   stage?: TodoStage
   artifactId?: string
   generationPolicy?: 'sequential-final'
+  validation?: ValidationSnapshot
 }
 
 export type ToolCode = 'ok' | 'rejected' | 'not_found' | 'ambiguous' | 'timeout' | 'crash' | 'failed'

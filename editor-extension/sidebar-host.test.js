@@ -3,7 +3,7 @@ const path = require('node:path')
 const fs = require('node:fs')
 const os = require('node:os')
 const { describe, it } = require('node:test')
-const { createGenerationPanel } = require('./generation-host')
+const { createGenerationPanel, TRACE_STATE_KEY } = require('./generation-host')
 const { createBugsPanel } = require('./sidebar-host')
 
 function webview() {
@@ -79,6 +79,66 @@ describe('bugs panel', () => {
       assert.match(page.htmlText, /npm test: Passed/)
       assert.match(page.htmlText, /Resume/)
       assert.doesNotMatch(page.htmlText, /data-action="open-app"/)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
+  it('restores final validation details with completed generated TODOs', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-validation-restore-'))
+    try {
+      fs.writeFileSync(path.join(folder, '.figma-plan.json'), JSON.stringify({ artifactId: 'approved' }))
+      fs.writeFileSync(path.join(folder, 'generation-state.json'), JSON.stringify({
+        agentBudgetArtifactId: 'approved',
+        agentGenerationPolicy: 'sequential-final',
+        agentValidation: {
+          attempt: 2,
+          status: 'blocked',
+          checks: [{ name: 'Production build', status: 'passed', detail: 'npm run build completed.' }, { name: 'Automated tests', status: 'failed', detail: 'Assertion failed.' }],
+          review: { status: 'skipped', detail: 'The application review did not run.' }
+        },
+        blocked: { taskId: 'agent', reason: 'Automated tests failed.' },
+        agentTodos: { api: { title: 'Implement API and tests', stage: 'completed', role: 'file' } }
+      }))
+      const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+      const page = webview()
+      panel.resolveWebviewView({ webview: page })
+      assert.match(page.htmlText, /Final application validation/)
+      assert.match(page.htmlText, /Attempt 2: Blocked/)
+      assert.match(page.htmlText, /Production build/)
+      assert.match(page.htmlText, /npm run build completed/)
+      assert.match(page.htmlText, /Automated tests/)
+      assert.match(page.htmlText, /Assertion failed/)
+      assert.match(page.htmlText, /The application review did not run/)
+      assert.equal(panel.state.validation.status, 'blocked')
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
+  it('keeps one footer tool-details button and restores the bounded trace history', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-trace-restore-'))
+    const savedState = memoryState()
+    try {
+      fs.writeFileSync(path.join(folder, '.figma-plan.json'), JSON.stringify({ artifactId: 'approved' }))
+      fs.writeFileSync(path.join(folder, 'generation-state.json'), JSON.stringify({
+        agentBudgetArtifactId: 'approved',
+        agentGenerationPolicy: 'sequential-final',
+        agentTodos: { api: { title: 'Implement API and tests', stage: 'completed', role: 'file' } }
+      }))
+      const createPanel = () => createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder, context: savedState.context })
+      const panel = createPanel()
+      const page = webview()
+      panel.resolveWebviewView({ webview: page })
+      panel.onLine(JSON.stringify({ type: 'event', event: { kind: 'trace', tone: 'tool', id: '1', line: 'Tool 1: sent read_file' } }))
+
+      assert.match(page.htmlText, /aria-label="View tool call details"/)
+      assert.match(page.htmlText, /Tool 1: sent read_file/)
+      assert.doesNotMatch(page.htmlText.slice(0, page.htmlText.indexOf('<details class="technical-details"')), /Tool 1: sent read_file/)
+      assert.equal(savedState.memory.value[`${folder}:approved`][0].line, 'Tool 1: sent read_file')
+
+      const reopened = createPanel()
+      const reopenedPage = webview()
+      reopened.resolveWebviewView({ webview: reopenedPage })
+      assert.match(reopenedPage.htmlText, /aria-label="View tool call details"/)
+      assert.match(reopenedPage.htmlText, /Tool 1: sent read_file/)
+      assert.match(reopenedPage.htmlText, /<details class="technical-details" data-technical-details>/)
     } finally { fs.rmSync(folder, { recursive: true, force: true }) }
   })
 

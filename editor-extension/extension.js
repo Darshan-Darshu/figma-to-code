@@ -14,6 +14,7 @@ const VIEW_ID = 'figmaGeneration.plan'
 function activate(context) {
   const generation = createGenerationPanel({
     vscode,
+    context,
     workspaceFolder,
     blueprintDir,
     runPlan,

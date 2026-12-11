@@ -4029,6 +4029,13 @@ describe('behavior generation', () => {
     assert.equal(result.state.matched, true)
     assert.equal(builds, 1)
     assert.equal(result.state.edits, 0)
+    assert.equal(result.state.validation?.status, 'passed')
+    assert.equal(result.state.validation?.review.status, 'passed')
+    assert.equal(result.state.validation?.checks.find((check) => check.name === 'Production build')?.status, 'passed')
+    assert.ok(box.events.some((event) => event.kind === 'validation' && event.validation?.review.status === 'running'))
+    assert.ok(box.events.some((event) => event.kind === 'validation' && event.validation?.review.status === 'passed'))
+    const restoredValidation = readAgentState(JSON.parse(agentStateText(result.state))).validation
+    assert.deepEqual(restoredValidation, result.state.validation)
     const waits = box.events.filter((event) => event.operation === 'model' && event.taskId === 'validation-read')
     assert.ok(waits.some((event) => /Waiting for model \(/.test(event.label ?? '')))
     assert.ok(waits.every((event) => event.label?.startsWith('Validating application: Waiting for model')))

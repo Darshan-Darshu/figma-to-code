@@ -9,7 +9,7 @@ import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
 import { readCursorPlan, readTaskSchemaVersion, readPlanValidation, readPlanBehaviors, readPlanArchitecture, cursorPlanError, type CursorTodo, type PlanArchitecture, type PlanBehavior, type PlanCheck } from './planning-tools.js'
 import { prerequisiteSourceContract, serializedTodoContextSize, sourceModuleReferences, taskContextPages, todoContextMessage, TODO_CONTEXT_CHAR_LIMIT, type TaskContextPackets } from './task-context.js'
 import { declarationsFromContracts, invalidCustomProperties, renderTokenCss } from './token-css.js'
-import type { GenerationEvent, TodoStage, ToolResult } from './protocol.js'
+import type { GenerationEvent, TodoStage, ToolResult, ValidationItemStatus, ValidationSnapshot } from './protocol.js'
 import {
   BUILD_FAILED_TEXT,
   buildStillFailingText,
@@ -105,6 +105,7 @@ export interface TaskProgress {
 
 export interface AgentState {
   generationPolicy?: 'sequential-final'
+  validation?: ValidationSnapshot
   taskProgress?: TaskProgress
   todos: Record<string, { title?: string; stage: TodoStage; edits: number; checks: { check: string; ok: boolean; detail: string }[]; behaviorId?: string; role?: 'file' | 'goal'; context?: { index: string[]; documents: string[]; text: string; summary: string; ready: boolean; receipts?: Record<string, DocumentReceipt>; sources?: Record<string, { version: string; contract: string }>; sourceIndex?: string[]; requestedSources?: string[]; packets?: TaskContextPackets; required?: string[]; preparationTurns?: number; approachTurns?: number } }>
   behaviors: Record<string, { stage: 'files' | 'goal' | 'completed' | 'blocked'; written: string[]; summary: string }>
@@ -205,6 +206,7 @@ export function readAgentState(value: unknown): AgentState {
   return {
     todos: readTodoProgress(record.agentTodos),
     generationPolicy: record.agentGenerationPolicy === 'sequential-final' ? 'sequential-final' : undefined,
+    validation: readValidationSnapshot(record.agentValidation),
     taskProgress: readTaskProgress(record.agentTaskProgress),
     behaviors: readBehaviors(record.agentBehaviors),
     emptyBuild: record.emptyBuild === true,
@@ -278,6 +280,7 @@ export function agentStateText(state: AgentState): string {
   return `${JSON.stringify({
     agentTodos: state.todos,
     agentGenerationPolicy: state.generationPolicy,
+    agentValidation: state.validation,
     agentTaskProgress: state.taskProgress,
     agentBehaviors: state.behaviors,
     agentBudgetExhausted: state.budgetExhausted === true,
@@ -459,6 +462,15 @@ export async function runAgentHarness(input: {
       state.matched = false
       code = 1; mode = 'blocked'; label = 'Blocked'
       message = fatalToolFailure || 'Generation stopped or exceeded its time budget before verification completed.'
+    }
+    if (state.phaseKind === 'validate' && state.validation) {
+      const status: ValidationSnapshot['status'] = mode === 'verified' ? 'passed' : mode === 'stopped' ? 'stopped' : 'blocked'
+      const review = { ...state.validation.review }
+      if (mode === 'blocked' && review.status === 'running') { review.status = 'failed'; review.detail = message.slice(0, 2400) }
+      else if (mode === 'blocked' && review.status === 'pending') { review.status = 'skipped'; review.detail = 'The application review did not run because validation was blocked.' }
+      else if (mode === 'stopped' && review.status === 'running') { review.status = 'pending'; review.detail = 'The application review was interrupted.' }
+      state.validation = { ...state.validation, status, review }
+      io.emit({ kind: 'validation', validation: state.validation })
     }
     state.budgetExhausted = mode === 'blocked' && remaining() <= 0
     await save()
@@ -1177,12 +1189,22 @@ export async function runAgentHarness(input: {
         const prior = state.screenNotes.find((note) => note.screenId === 'application')
         const attempts = (prior?.status === 'fail' ? prior.attempts : 0) + 1
         state.screenNotes = [...state.screenNotes.filter((note) => note.screenId !== 'application'), { screenId: 'application', status: 'fail', note: issue, attempts }]
+        if (state.validation) {
+          state.validation = { ...state.validation, review: { status: 'failed', detail: issue.slice(0, 2400) } }
+          emitValidation(state, io)
+        }
       }
       return 'fail'
     }
     remember(state, call, { ok: true, text: validationPassedMessage() })
     rememberVerdict(state, null)
-    if (sequential) state.screenNotes = [...state.screenNotes.filter((note) => note.screenId !== 'application'), { screenId: 'application', status: 'pass', note: summary, attempts: 1 }]
+    if (sequential) {
+      state.screenNotes = [...state.screenNotes.filter((note) => note.screenId !== 'application'), { screenId: 'application', status: 'pass', note: summary, attempts: 1 }]
+      if (state.validation) {
+        state.validation = { ...state.validation, review: { status: 'passed', detail: summary.slice(0, 2400) } }
+        emitValidation(state, io)
+      }
+    }
     return 'pass'
   }
 
@@ -1213,16 +1235,24 @@ export async function runAgentHarness(input: {
     let browserReady = false
     for (const check of checks) {
       if (check.kind === 'build' || check.kind === 'test') {
+        const name = validationCheckName(check, input.spec)
+        updateValidationCheck(state, io, name, 'running')
         const command = check.kind === 'build' ? input.config.verify : { command: 'npm', args: ['test'] }
         if (sequential && check.kind === 'test') {
           const manifest = await io.call('read_file', { path: 'package.json' })
           let hasTest = false
           try { hasTest = manifest.ok && typeof JSON.parse(sourceText(manifest.text)).scripts?.test === 'string' } catch {}
-          if (!hasTest) return { ok: false, issue: 'Infrastructure verification failed: the approved npm test check requires a test script in package.json. Configure the required test runner and Retry; this check has not passed.' }
+          if (!hasTest) {
+            const issue = 'Infrastructure verification failed: the approved npm test check requires a test script in package.json. Configure the required test runner and Retry; this check has not passed.'
+            updateValidationCheck(state, io, name, 'failed', issue)
+            return { ok: false, issue }
+          }
         }
         const ran = await io.call('shell', { command: command.command, args: command.args.join('\n'), role: 'model' })
         const explained = await explainBuild(io, ran.text)
-        io.emit({ kind: 'feed', tone: 'command', line: `${commandText(command)}\n${explained.split('\n').slice(-8).join('\n')}`.trim() })
+        const detail = `${commandText(command)}\n${explained.split('\n').slice(-8).join('\n')}`.trim().slice(-2400)
+        io.emit({ kind: 'feed', tone: 'command', line: detail })
+        updateValidationCheck(state, io, name, ran.ok ? 'passed' : 'failed', detail || (ran.ok ? 'Passed.' : 'The command failed.'))
         if (!ran.ok) return { ok: false, issue: checkIssue(check, explained || 'The command failed.') }
         if (check.kind === 'build') {
           state.builtEdits = state.edits
@@ -1232,16 +1262,26 @@ export async function runAgentHarness(input: {
       }
       if (check.kind === 'read') continue
       if (check.kind !== 'measure') continue
+      const name = validationCheckName(check, input.spec)
+      updateValidationCheck(state, io, name, 'running')
       const screen = input.spec.screens.find((item) => item.id === check.screenId)
-      if (!screen) return { ok: false, issue: `The plan cites ${check.screenId} but that screen is not in the spec.` }
+      if (!screen) {
+        const issue = `The plan cites ${check.screenId} but that screen is not in the spec.`
+        updateValidationCheck(state, io, name, 'failed', issue)
+        return { ok: false, issue }
+      }
       if (!browserReady) {
         const prepared = await prepareMeasure(input.config, io, built)
-        if (!prepared.ok) return prepared
+        if (!prepared.ok) {
+          updateValidationCheck(state, io, name, 'failed', prepared.issue)
+          return prepared
+        }
         if (prepared.built) state.builtEdits = state.edits
         browserReady = true
         built = true
       }
       const measured = await measureScreen(screen, io, input.spec.operations)
+      updateValidationCheck(state, io, name, measured.ok ? 'passed' : 'failed', measured.ok ? 'Screen and runtime checks passed.' : measured.issue)
       for (const todo of todos.filter((item) => item.screenIds.includes(screen.id))) {
         const progress = state.todos[todo.id]!
         const check = `measure screen:${screen.id}`
@@ -1251,7 +1291,9 @@ export async function runAgentHarness(input: {
       if (!measured.ok) return { ok: false, issue: checkIssue(check, measured.issue) }
     }
     if (sequential && architecture) {
+      updateValidationCheck(state, io, 'Application mounts', 'running')
       const issue = await verifyMountedExport({ id: 'final-mount', name: 'report_goal', arguments: {} }, { id: 'application' } as PlanBehavior, architecture, todos, new Set(todos.flatMap((todo) => todo.files)), io, true)
+      updateValidationCheck(state, io, 'Application mounts', issue ? 'failed' : 'passed', issue || 'Every planned screen is exported and mounted.')
       if (issue) return { ok: false, issue }
     }
     return { ok: true }
@@ -1274,8 +1316,19 @@ export async function runAgentHarness(input: {
     io.emit({ kind: 'status', mode: 'running', label: sequential ? 'Validating application' : 'Measuring' })
     const commands = planChecks.filter((check) => check.kind !== 'read')
     if (!commands.some((check) => check.kind === 'build')) commands.unshift({ kind: 'build', outcome: 'The generated project compiles.' })
+    if (sequential) {
+      const checks = commands.map((check) => ({ name: validationCheckName(check, input.spec), status: 'pending' as const, detail: '' }))
+      if (architecture) checks.push({ name: 'Application mounts', status: 'pending' as const, detail: '' })
+      state.validation = { attempt: (state.validation?.attempt ?? 0) + 1, status: 'running', checks: checks.slice(0, 24), review: { status: 'pending', detail: '' } }
+      emitValidation(state, io)
+    }
     const first = await runPlanChecks(commands)
     if (!first.ok) {
+      if (sequential && state.validation) {
+        state.validation = { ...state.validation, checks: state.validation.checks.map((check) => check.status === 'pending' ? { ...check, status: 'skipped', detail: 'Not run because an earlier validation check failed.' } : check) }
+        if (first.issue.startsWith('Infrastructure verification failed:')) state.validation = { ...state.validation, status: 'blocked', review: { status: 'skipped', detail: 'The application review did not run because environment validation was blocked.' } }
+        emitValidation(state, io)
+      }
       io.emit({ kind: 'feed', tone: 'measure', line: first.issue })
       state.lastVerdict = first.issue
       if (first.issue.startsWith('Infrastructure verification failed:')) {
@@ -1307,6 +1360,10 @@ export async function runAgentHarness(input: {
       resetPhaseTime()
     }
     activeTodo = null
+    if (sequential && state.validation) {
+      state.validation = { ...state.validation, status: 'running', review: { status: 'running', detail: 'Reviewing the complete approved application.' } }
+      emitValidation(state, io)
+    }
     const lines = reads.map((check) => `- ${check.outcome} Decision: ${check.decisionId}. Files: ${check.files.join(', ')}`)
     state.messages = [
       { role: 'system', content: sequential ? 'Review the whole approved application as one integrated system, not one behavior at a time. Do not edit. Check every approved requirement, behavior goal, route, interaction, API contract, test case, and architecture integration for missing or inconsistent work. Read the implementation plan, every declared source/test file and shell completely using read_file format: page from offset 0, following next until null; batch independent reads. Individual checks are coverage criteria, not separate validation tasks. Call report_phase with summary pass only when the entire application satisfies its approved scope; otherwise summary fail with concrete missing or broken functionality and affected files. Do not claim runtime or visual checks that were not executed.' : 'You check validation reads. Do not edit the project. Read every named file and docs/planning/implementation-plan.md, then call report_phase. Use summary pass when every read check holds, or summary fail and the outcome that is missing.' },
@@ -1318,7 +1375,16 @@ export async function runAgentHarness(input: {
     if (stopped.status === 'pass') {
       state.matched = true
       state.blocked = null
+      if (sequential && state.validation) {
+        const summary = state.screenNotes.find((note) => note.screenId === 'application' && note.status === 'pass')?.note || validationPassedMessage()
+        state.validation = { ...state.validation, status: 'passed', review: { status: 'passed', detail: summary.slice(0, 2400) } }
+        emitValidation(state, io)
+      }
       return finish(0, validationPassedMessage(), 'verified', 'Matched')
+    }
+    if (sequential && state.validation) {
+      state.validation = { ...state.validation, review: { status: 'failed', detail: (state.lastVerdict || 'The whole-application review failed.').slice(0, 2400) } }
+      emitValidation(state, io)
     }
     if (sequential && (state.screenNotes.find((note) => note.screenId === 'application')?.attempts ?? 0) >= 2) {
       state.blocked = { taskId: 'application', reason: `The whole application failed validation after repair. ${state.lastVerdict}` }
@@ -1762,6 +1828,33 @@ function checkIssue(check: PlanCheck, detail: string): string {
   if (detail.startsWith('Infrastructure verification failed:')) return detail
   const outcome = check.kind === 'read' ? check.outcome : check.outcome
   return [outcome, detail].filter(Boolean).join('\n')
+}
+
+function validationCheckName(check: PlanCheck, spec: ProjectSpec): string {
+  if (check.kind === 'build') return 'Production build'
+  if (check.kind === 'test') return 'Automated tests'
+  if (check.kind === 'measure') return `Screen measurement: ${spec.screens.find((screen) => screen.id === check.screenId)?.name ?? check.screenId}`
+  return `Read check: ${check.outcome}`
+}
+
+function emitValidation(state: AgentState, io: AgentIO): void {
+  if (!state.validation) return
+  io.emit({ kind: 'validation', validation: {
+    ...state.validation,
+    checks: state.validation.checks.map((check) => ({ ...check })),
+    review: { ...state.validation.review }
+  } })
+}
+
+function updateValidationCheck(state: AgentState, io: AgentIO, name: string, status: ValidationItemStatus, detail = ''): void {
+  if (!state.validation) return
+  const checks = [...state.validation.checks]
+  const index = checks.findIndex((check) => check.name === name)
+  const result = { name: name.slice(0, 120), status, detail: detail.slice(-2400) }
+  if (index >= 0) checks[index] = result
+  else if (checks.length < 24) checks.push(result)
+  state.validation = { ...state.validation, checks }
+  emitValidation(state, io)
 }
 
 const measuredScreens = new WeakMap<AgentState, Set<string>>()
@@ -2470,6 +2563,7 @@ async function shellStep(io: AgentIO, command: { command: string; args: string[]
 function copyState(state: AgentState): AgentState {
   return {
     generationPolicy: state.generationPolicy,
+    validation: state.validation ? { ...state.validation, checks: state.validation.checks.map((check) => ({ ...check })), review: { ...state.validation.review } } : undefined,
     taskProgress: state.taskProgress ? { ...state.taskProgress, evidence: [...state.taskProgress.evidence], recentActions: [...state.taskProgress.recentActions] } : undefined,
     todos: readTodoProgress(state.todos),
     behaviors: readBehaviors(state.behaviors),
@@ -2588,6 +2682,27 @@ function readPhaseUsage(value: unknown): AgentState['phaseUsage'] {
   return {
     prompt: typeof record.prompt === 'number' ? record.prompt : 0,
     completion: typeof record.completion === 'number' ? record.completion : 0
+  }
+}
+
+function readValidationSnapshot(value: unknown): ValidationSnapshot | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const statuses: ValidationItemStatus[] = ['pending', 'running', 'passed', 'failed', 'skipped']
+  if (!['running', 'passed', 'blocked', 'stopped'].includes(String(record.status))) return undefined
+  const checks = Array.isArray(record.checks) ? record.checks.slice(0, 24).flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return []
+    const check = entry as Record<string, unknown>
+    if (typeof check.name !== 'string' || typeof check.status !== 'string' || !statuses.includes(check.status as ValidationItemStatus)) return []
+    return [{ name: check.name.slice(0, 120), status: check.status as ValidationItemStatus, detail: typeof check.detail === 'string' ? check.detail.slice(0, 2400) : '' }]
+  }) : []
+  const review = record.review && typeof record.review === 'object' ? record.review as Record<string, unknown> : {}
+  const reviewStatus = typeof review.status === 'string' && statuses.includes(review.status as ValidationItemStatus) ? review.status as ValidationItemStatus : 'pending'
+  return {
+    attempt: Math.max(1, Math.min(1000, finiteDuration(record.attempt) ?? 1)),
+    status: record.status as ValidationSnapshot['status'],
+    checks,
+    review: { status: reviewStatus, detail: typeof review.detail === 'string' ? review.detail.slice(0, 2400) : '' }
   }
 }
 

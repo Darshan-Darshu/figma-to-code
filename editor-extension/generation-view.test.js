@@ -87,6 +87,68 @@ describe('generation view', () => {
     assert.match(matched, /Matched/)
   })
 
+  it('keeps low-level activity inside a collapsed technical details disclosure', () => {
+    let state = emptyView()
+    state = applyGenerationEvent(state, { kind: 'status', mode: 'running', label: 'Implementing' })
+    state = applyGenerationEvent(state, { kind: 'feed', tone: 'note', line: 'Generating the requested component.' })
+    state = applyGenerationEvent(state, { kind: 'trace', tone: 'tool', id: 'tool-1', line: 'Tool 1: sent read_file' })
+    state = applyGenerationEvent(state, { kind: 'trace', tone: 'tool', id: 'model', line: 'Model: response received' })
+
+    const html = renderGeneration(state)
+    const details = html.match(/<details class="technical-details"[^>]*>([\s\S]*?)<\/details>/)
+
+    assert.ok(details)
+    assert.doesNotMatch(html.match(/<details class="technical-details"[^>]*>/)[0], /\bopen\b/)
+    assert.match(details[1], /Tool 1: sent read_file/)
+    assert.match(details[1], /Model: response received/)
+    assert.doesNotMatch(html.slice(0, html.indexOf('<details class="technical-details"')), /Tool 1: sent read_file|Model: response received/)
+    assert.match(html, /Generating the requested component/)
+    assert.match(html, /aria-label="View tool call details"/)
+    assert.ok(html.indexOf('<footer class="footer">') < html.indexOf('<details class="technical-details"'))
+    assert.match(html, /<span>View tool call details<\/span>/)
+    assert.match(html, /current\.technicalDetailsOpen/)
+    assert.match(html, /technicalDetailsOpen: element\.open/)
+    assert.match(renderGeneration({ ...state, technicalDetailsOpen: true }), /<details class="technical-details" data-technical-details open>/)
+  })
+
+  it('shows live final validation details only after the generated TODOs enter validation', () => {
+    let state = applyGenerationEvent(emptyView(), { kind: 'tasks', generationPolicy: 'sequential-final', tasks: [{ id: 'component', title: 'Generate component', role: 'file' }] })
+    state = applyGenerationEvent(state, { kind: 'task', id: 'component', stage: 'completed' })
+    assert.doesNotMatch(renderGeneration(state), /Final application validation/)
+
+    state = applyGenerationEvent(state, { kind: 'validation', validation: {
+      attempt: 1,
+      status: 'running',
+      checks: [{ name: 'Production build', status: 'passed', detail: 'npm run build completed.' }, { name: 'Automated tests', status: 'running', detail: '' }],
+      review: { status: 'running', detail: 'Reviewing the complete application.' }
+    } })
+    state = applyGenerationEvent(state, { kind: 'feed', tone: 'command', line: 'duplicate global build output' })
+    const running = renderGeneration(state)
+    assert.match(running, /aria-label="Final application validation"/)
+    assert.match(running, /Production build/)
+    assert.match(running, /Passed/)
+    assert.match(running, /Automated tests/)
+    assert.match(running, /Running/)
+    assert.match(running, /Reviewing the complete application/)
+  assert.doesNotMatch(running, /duplicate global build output/)
+
+    state = applyGenerationEvent(state, { kind: 'validation', validation: {
+      attempt: 1,
+      status: 'blocked',
+      checks: [{ name: 'Production build', status: 'passed', detail: 'npm run build completed.' }, { name: 'Automated tests', status: 'failed', detail: 'Assertion failed.' }],
+      review: { status: 'pending', detail: '' }
+    } })
+    assert.match(renderGeneration(state), /Assertion failed/)
+
+    state = applyGenerationEvent(state, { kind: 'validation', validation: {
+      attempt: 1,
+      status: 'stopped',
+      checks: [],
+      review: { status: 'pending', detail: 'The application review was interrupted.' }
+    } })
+    assert.match(renderGeneration(state), /Attempt 1: Stopped/)
+  })
+
   it('groups file todos under a behavior and keeps the goal out of the file count', () => {
     let state = applyGenerationEvent(emptyView(), { kind: 'tasks', artifactId: 'approved', tasks: [
       { id: 'login-form', title: 'Render the form', behaviorId: 'login-submit', role: 'file' },
