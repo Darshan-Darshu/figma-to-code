@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict')
 const { afterEach, describe, test } = require('node:test')
-const { act, beginLiveView, closeBrowser, collectRuntimeErrors, prepareCapture, reset, setPageFactory, visible } = require('./browser')
+const { act, appCommand, beginLiveView, closeBrowser, collectRuntimeErrors, prepareCapture, requestFieldIssue, reset, setPageFactory, visible } = require('./browser')
 const { createBrowserView } = require('./browser-view')
 const { EventEmitter } = require('node:events')
 
@@ -51,6 +51,21 @@ function pageWithoutLiveView() {
   }
 }
 
+test('uses registered framework-specific dev-server commands without Vite flags on Next or Angular', () => {
+  assert.equal(appCommand('react'), 'npm run dev -- --host 127.0.0.1 --port 5173 --strictPort')
+  assert.equal(appCommand('vue'), appCommand('react'))
+  assert.equal(appCommand('next'), 'npm run dev -- --hostname 127.0.0.1 --port 5173')
+  assert.equal(appCommand('angular'), 'npm run start -- --host 127.0.0.1 --port 5173')
+  assert.throws(() => appCommand('unregistered'), /no registered dev-server/)
+})
+
+test('verifies mapped API request values without including actual payloads in failures', () => {
+  const request = { url: () => 'http://127.0.0.1:5173/api?limit=5', postDataJSON: () => ({ credentials: { email: 'ada@example.com' } }) }
+  assert.equal(requestFieldIssue(request, [{ path: 'body.credentials.email', value: 'ada@example.com' }, { path: 'query.limit', value: '5' }]), null)
+  assert.match(requestFieldIssue(request, [{ path: 'body.credentials.email', value: 'different' }]), /body.credentials.email/)
+  assert.doesNotMatch(requestFieldIssue(request, [{ path: 'body.credentials.email', value: 'different' }]), /ada@example.com|different/)
+})
+
 test('does not count hidden elements as visible', async () => {
   const page = { locator() { return { count: async () => 2, nth: (index) => ({ isVisible: async () => index === 1 }) } } }
   assert.equal(await visible(page, '[data-screen]'), true)
@@ -93,6 +108,20 @@ test('does not swallow capture readiness failures', async () => {
 describe('live browser tab', { concurrency: false }, () => {
 afterEach(() => { reset() })
 
+test('disposes a browser that finishes launching after cancellation and never navigates it', async () => {
+  let deliver
+  let closed = 0
+  let navigated = 0
+  setPageFactory(() => new Promise((resolve) => { deliver = resolve }))
+  const controller = new AbortController()
+  const pending = act(fakeVscode(), process.cwd(), { action: 'open', url: 'http://127.0.0.1:5173/' }, controller.signal)
+  controller.abort()
+  deliver({ browser: { async close() { closed += 1 } }, page: { ...pageWithoutLiveView(), async goto() { navigated += 1 } } })
+  assert.equal((await pending).ok, false)
+  assert.equal(closed, 1)
+  assert.equal(navigated, 0)
+})
+
 test('browser session opens a tab and leaves it open after close', async () => {
   const vscode = fakeVscode()
   beginLiveView(vscode)
@@ -105,6 +134,31 @@ test('browser session opens a tab and leaves it open after close', async () => {
   assert.equal(vscode.disposed, 0)
   assert.equal(vscode.created, 1)
   assert.equal(vscode.panel.webview.messages.at(-1).text, 'Browser session ended')
+})
+
+test('uses approved response fixtures and blocks unmatched API traffic', async () => {
+  let handler
+  let navigated = 0
+  setPageFactory(async () => ({ ...pageWithoutLiveView(), async route(_pattern, route) { handler = route }, async goto() { navigated += 1 } }))
+  const responses = JSON.stringify([{ method: 'POST', path: '/api/items/{id}', status: 200, body: { saved: true }, available: true }])
+  assert.equal((await act(fakeVscode(), process.cwd(), { action: 'open', url: 'http://127.0.0.1:5173/', responses })).ok, true)
+  let fulfilled
+  let blocked = false
+  const route = { request: () => ({ method: () => 'POST', url: () => 'https://unused.invalid/api/items/12', resourceType: () => 'fetch' }), fulfill: async (value) => { fulfilled = value }, abort: async () => { blocked = true } }
+  await handler(route)
+  assert.equal(fulfilled.body, '{"saved":true}')
+  fulfilled = null
+  await handler({ ...route, request: () => ({ method: () => 'POST', url: () => 'https://unused.invalid/api/items/12', resourceType: () => 'document' }) })
+  assert.equal(fulfilled.body, '{"saved":true}')
+  await handler({ ...route, request: () => ({ method: () => 'DELETE', url: () => 'https://unused.invalid/api/items/12', resourceType: () => 'fetch' }) })
+  assert.equal(blocked, true)
+  blocked = false
+  await handler({ ...route, request: () => ({ method: () => 'POST', url: () => 'https://unused.invalid/unapproved', resourceType: () => 'document' }) })
+  assert.equal(blocked, true)
+  const unavailable = await act(fakeVscode(), process.cwd(), { action: 'open', url: 'http://127.0.0.1:5173/', responses: '[{"available":false}]' })
+  assert.equal(unavailable.ok, false)
+  assert.match(unavailable.text, /approved API response example/)
+  assert.equal(navigated, 1)
 })
 
 test('a closed browser tab stays closed until the next session action', () => {

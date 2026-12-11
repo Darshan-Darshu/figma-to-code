@@ -52,7 +52,8 @@ function toolNames(messages: AgentMessage[]): string[] {
 }
 
 function planFromBrief(brief: string): string {
-  const graph = compileBlueprint(prepared(), 'approved').graph
+  const bundle = compileBlueprint(prepared(), 'approved')
+  const graph = bundle.graph
   const facts = brief.slice(brief.indexOf('Facts:\n') + 'Facts:\n'.length)
   const screens = [...facts.matchAll(/^screen:(\S+) route=(\S+) frame=\S+ text=(.*)$/gm)].map((match) => ({
     id: match[1] ?? '',
@@ -74,14 +75,17 @@ function planFromBrief(brief: string): string {
     : documents.map((document) => ({ id: 'feature', title: 'Feature', read: document.id, line: document.excerpt.slice(0, 80) }))
   const documentSteps = documents.map((document) => ({ id: document.id.replace(/[:#]/g, '-'), title: 'Document', read: document.id, line: document.excerpt.slice(0, 80) }))
   const used = [...steps, ...documentSteps]
-  const planned = used.length > 0 ? used : [{ id: 'feature', title: 'Feature', read: '', line: 'Implement the recorded behavior.' }]
+  const planned = [...(used.length > 0 ? used : [{ id: 'feature', title: 'Feature', read: '', line: 'Implement the recorded behavior.' }]), ...operations.map((operation) => ({ id: `api-${operation.id}`, title: operation.id, read: `operation:${operation.id}`, line: `${operation.method} ${operation.path}` }))]
   const operationLine = operations.map((operation) => `${operation.method} ${operation.path} fields ${operation.fields.join(' ')} (${`operation:${operation.id}`})`).join('\n')
   const todos = planned.map((step) => {
-    const category = step.read.startsWith('screen:') ? 'frontend-route' : 'shared-foundation'
+    const category = step.read.startsWith('screen:') ? 'screen-component' : step.read.startsWith('operation:') ? 'api-client' : 'shared-foundation'
     const graphTaskId = graph.tasks.find((task) => task.screenId === step.id && task.phase === 'screen')?.id
+    const nodeId = bundle.spec.screens.find((screen) => screen.id === step.id)?.frames[0]?.nodeId ?? ''
+    const operationId = step.read.slice('operation:'.length)
+    const operationTaskId = graph.tasks.find((task) => task.operationIds.includes(operationId))?.id ?? ''
     const scope = step.read.startsWith('screen:')
-      ? `scope:\n      screens: [${step.id}]\n      graphTasks: [${graphTaskId ?? ''}]`
-      : 'scope: {}'
+      ? `scope:\n      screens: [${step.id}]\n      nodes: ["${nodeId}"]\n      graphTasks: [${graphTaskId ?? ''}]`
+      : step.read.startsWith('operation:') ? `scope:\n      operations: [${operationId}]\n      graphTasks: [${operationTaskId}]` : 'scope: {}'
     return `  - id: ${step.id}\n    behavior: ${step.id}\n    content: Implement ${step.title}.\n    status: pending\n    category: ${category}\n    ${scope}`
   }).join('\n')
   const sections = planned.map((step) => [
@@ -625,6 +629,7 @@ describe('planning harness', () => {
         if (isLead(tools)) return leadTurn(messages)
         if (phaseOf(messages) === 'screen' && briefOf(messages).includes('Screen screen-login\n')) {
           if (!toolNames(messages).includes('read_screen')) return turn([call('read_screen', { screenId: 'screen-login' })])
+          if (!toolNames(messages).includes('read_operation')) return turn([call('read_operation', { operationId: 'op-login' })])
           return turn([call('report_note', { text: 'Read screen-login.' })])
         }
         return { content: '', toolCalls: [], failed: true, message: 'stop after the login screen' }

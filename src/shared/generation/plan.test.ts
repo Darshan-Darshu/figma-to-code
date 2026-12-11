@@ -65,7 +65,8 @@ Goal: Register the login screen route.
 `
     const model = { ...bundle.model, cursorPlan: createPlan('router configuration') }
     const valid = validatePlan(model, renderPlanDocuments(model), input)
-    assert.equal(valid.ok, true, valid.message)
+    assert.equal(valid.ok, false)
+    assert.match(valid.message, /do not cover required work|do not implement selected screens/)
     const taskBreakdown = renderPlanDocuments(model)['planning/task-breakdown.md'] ?? ''
     assert.match(taskBreakdown, /## Frontend routing/)
     assert.match(taskBreakdown, /## Backend route handlers/)

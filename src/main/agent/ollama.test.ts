@@ -366,6 +366,16 @@ describe('completeAgentTurn', () => {
     assert.deepEqual(counted.usage, { prompt: 40, completion: 3, cached: 12 })
     assert.equal(parseAgentToolCalls({ tool_calls: [{ function: { name: 'read_file', arguments: '{"path":"src/main.ts"}' } }] })[0]?.arguments.path, 'src/main.ts')
   })
+
+  it('preserves same-name tool calls across streamed records using explicit identities only', async () => {
+    for (const indexed of [false, true]) {
+      const records = ['src/a.ts', 'src/b.ts'].map((path, index) => ({ message: { tool_calls: [{ function: { name: 'read_file', arguments: { path }, ...(indexed ? { index } : {}) } }] } }))
+      if (indexed) records.push(records[1]!)
+      const result = await completeAgentTurn([{ role: 'user', content: 'Read both files.' }], [], async () => new Response(records.map((record) => JSON.stringify(record)).join('\n')))
+      assert.deepEqual(result.toolCalls.map((call) => call.arguments.path), ['src/a.ts', 'src/b.ts'])
+      assert.equal(new Set(result.toolCalls.map((call) => call.id)).size, 2)
+    }
+  })
 })
 
 describe('judgeScreenshot', () => {

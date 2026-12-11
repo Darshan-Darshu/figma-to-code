@@ -57,6 +57,23 @@ function firstFailure(model: PlanModel, documents: Record<string, string>, input
       const size = serializedTodoContextSize([todoContextMessage(model.config, todo, model.graph, contexts)])
       if (size > TODO_CONTEXT_CHAR_LIMIT) return `Todo ${todo.id} requires ${size} serialized context characters; the limit is ${TODO_CONTEXT_CHAR_LIMIT}. Split this TODO in Plan.`
     }
+    const executable = model.graph.tasks.filter((task) => task.kind !== 'scaffold' && task.kind !== 'verify' && task.id !== 'design-tokens')
+    const referencedTasks = new Set(todos.flatMap((todo) => todo.graphTaskIds))
+    const coveredRequirements = new Set([
+      ...todos.flatMap((todo) => todo.requirementIds),
+      ...executable.filter((task) => referencedTasks.has(task.id)).flatMap((task) => task.requirementIds)
+    ])
+    const requiredRequirements = new Set(executable.flatMap((task) => task.requirementIds))
+    const missingRequirements = [...requiredRequirements].filter((id) => !coveredRequirements.has(id))
+    if (missingRequirements.length > 0) return `The implementation TODOs do not cover required work: ${missingRequirements.join(', ')}.`
+    const requiredScreens = new Set(executable.flatMap((task) => task.screenId ? [task.screenId] : []))
+    const implementedScreens = new Set(todos.filter((todo) => todo.category !== 'frontend-route' && todo.category !== 'api-client' && todo.category !== 'verification').flatMap((todo) => todo.screenIds))
+    const missingScreens = [...requiredScreens].filter((id) => !implementedScreens.has(id))
+    if (missingScreens.length > 0) return `The implementation TODOs do not implement selected screens: ${missingScreens.join(', ')}.`
+    const requiredOperations = new Set(executable.flatMap((task) => task.operationIds))
+    const implementedOperations = new Set(todos.filter((todo) => todo.category === 'api-client' || todo.category === 'backend-handler' || todo.category === 'integration').flatMap((todo) => todo.operationIds))
+    const missingOperations = [...requiredOperations].filter((id) => !implementedOperations.has(id))
+    if (missingOperations.length > 0) return `The implementation TODOs do not implement required API operations: ${missingOperations.join(', ')}.`
   }
   const nodes = input.design?.nodes ?? {}
   for (const id of citedNodes(model)) {

@@ -40,6 +40,18 @@ Goal: Returns the API error text.
 }
 
 describe('behavior plan parser', () => {
+  it('preserves root config and dynamic route paths and rejects invalid mixed file lists', () => {
+    for (const path of ['app/users/[id]/page.tsx', 'app/[...slug]/page.tsx', 'app/(account)/page.tsx', 'package.json']) {
+      const plan = behaviorPlan().replace('src/auth/LoginForm.tsx', path)
+      assert.equal(cursorPlanError(plan), null, path)
+      assert.deepEqual(readCursorPlan(plan)?.[0]?.files, [path])
+    }
+    const invalid = behaviorPlan().replace('Files: src/auth/LoginForm.tsx', 'Files: src/auth/LoginForm.tsx, ../outside.ts')
+    assert.match(cursorPlanError(invalid) ?? '', /invalid Files path/)
+    const invalidCheck = behaviorPlan().replace('Decision: d-auth. Files: src/auth/LoginForm.tsx', 'Decision: d-auth. Files: src/auth/LoginForm.tsx, ../outside.ts')
+    assert.match(cursorPlanError(invalidCheck) ?? '', /Invalid validation Files path/)
+  })
+
   it('accepts split route, component and API tasks without copying screen labels or API contracts into each task', () => {
     const plan = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n')
       .replace('    content: Render the login form\n    status: pending', '    content: Register the login route\n    status: pending\n    category: frontend-route\n    scope:\n      screens: [login]\n      graphTasks: [login-route]')

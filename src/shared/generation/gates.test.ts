@@ -36,13 +36,26 @@ describe('generation gates', () => {
     assert.deepEqual(steps.filter((step) => step.action === 'value').map((step) => step.expect), ['local@example.com', 'edited@example.com'])
   })
 
-  it('does not borrow navigation from a different action or assume an error frame is the happy path', () => {
-    const screen = compileProjectSpec(loginGenerationInput()).screens[0]!
+  it('checks every action in an isolated visit without borrowing another action navigation', () => {
+    const spec = compileProjectSpec(loginGenerationInput())
+    const screen = spec.screens[0]!
     screen.actions[0]!.onSuccess = []
     screen.actions.push({ ...screen.actions[0]!, id: 'other', onSuccess: ['navigate /other'] })
-    const steps = browserScript(screen)
-    assert.equal(steps.some((step) => step.expect === '/other'), false)
+    const steps = browserScript(screen, 'after-actions', spec.operations)
+    assert.equal(steps.some((step) => step.expect === '/other'), true)
+    const clicks = steps.filter((step) => step.action === 'click')
+    assert.equal(clicks.length, 4)
+    assert.equal(steps.filter((step) => step.action === 'reset').length, 3)
+    assert.equal(clicks[0]?.requestMethod, 'POST')
+    assert.equal(clicks[0]?.requestPath, '/api/auth/login')
+    assert.match(clicks[0]?.requestFields ?? '', /ada@example.com/)
+    const secondClick = steps.findIndex((step) => step.selector?.includes('data-action="other"'))
+    assert.equal(steps.slice(0, secondClick).filter((step) => step.action === 'open').length, 3)
+    assert.equal(steps.slice(0, secondClick).some((step) => step.expect === '/other'), false)
     assert.equal(steps.some((step) => step.action === 'text' && step.expect?.includes('Invalid')), false)
+    const legacy = browserScript(screen)
+    assert.equal(legacy.filter((step) => step.action === 'click').length, 1)
+    assert.equal(legacy.some((step) => step.action === 'reset' || step.responses !== undefined), false)
   })
 
   it('names the screen, url, and selector when a browser step fails', () => {

@@ -19,7 +19,8 @@ import type { AgentTurn } from '../../shared/generation/agent-tools.ts'
 import { compileProjectSpec } from '../../shared/generation/spec.ts'
 import { prepareGeneration } from './prepare.ts'
 import { saveProjectFolder } from './project-folder.ts'
-import { workspaceBlueprint } from './workspace-plan.ts'
+import { resolveWorkspaceBlueprint, workspaceBlueprint } from './workspace-plan.ts'
+import { createSession } from '../../shared/generation/session.ts'
 import type { ChildProcess } from 'node:child_process'
 
 function groundedEnrichment() {
@@ -54,6 +55,22 @@ async function statusOf(blueprint: string, target: string) {
 }
 
 describe('runCli', () => {
+  it('preserves boolean mutation evidence through JSONL while accepting older tool results', async () => {
+    const input = new PassThrough()
+    const values: unknown[] = [true, false, 'true', undefined]
+    const io = stdioSession(async () => ({ failed: true, message: 'Unused' }), '/blue', '/app', compileProjectSpec(loginGenerationInput()), '/blue', { input, write(message) {
+      const record = message as { type?: string; id?: string }
+      if (record.type === 'tool') queueMicrotask(() => input.write(`${JSON.stringify({ type: 'result', id: record.id, ok: true, text: 'Tool completed.', changed: values.shift() })}\n`))
+    } })
+    try {
+      for (const expected of [true, false, undefined, undefined]) {
+        const result = await io.call('edit_file', { path: 'src/App.tsx' })
+        assert.equal(result.ok, true)
+        assert.equal(result.changed, expected)
+      }
+    } finally { input.end() }
+  })
+
   it('preserves Unicode line separators in a result split across child stdin chunks', async () => {
     const cliUrl = new URL('./cli.ts', import.meta.url).href
     const script = `import { stdioSession } from ${JSON.stringify(cliUrl)}; const io = stdioSession(async () => ({ failed: true, message: 'unused' }), '/blue', '/target', {}); io.call('read_file', { path: 'docs/PROJECT_SPEC.md' }).then(result => { process.stdout.write(JSON.stringify({ type: 'done', result: Buffer.from(JSON.stringify(result)).toString('base64') }) + '\\n'); process.exit(result.ok ? 0 : 1) })`
@@ -562,6 +579,59 @@ describe('runCli', () => {
     }
     const code = await runCli(['task', '--blueprint', blueprint, '--target', target, '--id', 'login-form'])
     assert.equal(code, 1)
+  })
+
+  for (const changedArtifact of [true, false]) it(changedArtifact ? 'reapplies install and config on changed-artifact Restart without recreating the project' : 'renews explicit Restart phase allowances without deleting completed work', async (context) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'generation-artifact-restart-'))
+    context.after(() => rm(root, { recursive: true, force: true }))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    const source = loginGenerationInput()
+    source.project.plan.framework = 'react'
+    const bundle = compileBlueprint(source, 'approved')
+    for (const [name, contents] of Object.entries(blueprintFiles(bundle))) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    await mkdir(target, { recursive: true })
+    const workspace = await resolveWorkspaceBlueprint(blueprint, target, true)
+    await mkdir(path.join(workspace, 'planning'), { recursive: true })
+    await writeFile(path.join(workspace, 'planning/session.json'), JSON.stringify({ ...createSession(bundle.spec.fileKey, bundle.spec.revision), status: 'approved', approval: 'approved', approvedFolder: target }))
+    await mkdir(path.join(target, 'docs'), { recursive: true })
+    await writeFile(path.join(target, 'docs/PROJECT_SPEC.md'), 'Approved project specification.')
+    await writeFile(path.join(target, '.figma-plan.json'), JSON.stringify({ written: true }))
+    await writeFile(path.join(target, 'preserve.txt'), 'existing user content')
+    await writeFile(path.join(target, 'generation-state.json'), JSON.stringify({ emptyBuild: true, scaffoldSteps: ['create-project', 'install-packages', 'write-structure', 'write-config', 'empty-build'], agentBudgetArtifactId: changedArtifact ? 'previous-approved-artifact' : 'legacy', agentElapsedMs: 200, agentPendingModelAt: 1, agentPendingModelLimitMs: 180_000, agentIteration: 99, agentPhaseUsage: { prompt: 299999, completion: 0, cached: 0 }, agentTodos: { completed: { stage: 'completed', edits: 1, checks: [] } } }))
+    const input = new PassThrough()
+    context.after(() => input.destroy())
+    const commands: string[] = []
+    const edits: string[] = []
+    let providerCalls = 0
+    const io = stdioSession(async () => { providerCalls += 1; return { failed: true, message: 'Stopped at the fresh attempt.' } }, blueprint, target, bundle.spec, blueprint, {
+      input,
+      write(message) {
+        const request = message as { type?: string; id: string; name: string; input: Record<string, string> }
+        if (request.type !== 'tool') return
+        if (request.name === 'shell') commands.push(`${request.input.command} ${request.input.args.replaceAll('\n', ' ')}`)
+        if (request.name === 'edit_file') edits.push(request.input.path)
+        const stopAtEmptyBuild = changedArtifact ? request.name === 'shell' && request.input.args === 'run\nbuild' : request.name === 'edit_file'
+        input.write(`${JSON.stringify({ type: 'result', id: request.id, ok: !stopAtEmptyBuild, text: stopAtEmptyBuild ? 'Stopped at the rerun empty build.' : 'ok' })}\n`)
+      }
+    })
+    io.completeAgent = async () => { providerCalls += 1; return { content: '', toolCalls: [], failed: true, message: 'Stopped at the fresh attempt.' } }
+    assert.equal(await runCli(['run', '--restart', '--blueprint', blueprint, '--target', target], { sessionIo: io }), 1)
+    assert.deepEqual(commands, changedArtifact ? ['npm install', 'npm run build'] : [])
+    assert.equal(edits.length > 0, changedArtifact)
+    assert.equal(providerCalls, changedArtifact ? 0 : 1)
+    assert.equal(await readFile(path.join(target, 'preserve.txt'), 'utf8'), 'existing user content')
+    const state = JSON.parse(await readFile(path.join(target, 'generation-state.json'), 'utf8'))
+    assert.equal(state.emptyBuild, !changedArtifact)
+    assert.equal(state.scaffoldSteps.includes('write-config'), true)
+    assert.equal(state.agentPendingModelAt, undefined)
+    assert.equal(state.agentIteration, 0)
+    assert.equal(state.agentPhaseUsage.prompt, 0)
+    if (!changedArtifact) assert.equal(state.agentTodos.completed.stage, 'completed')
   })
 
   it('approves the login plan only after React is selected and refuses to scaffold a draft', async () => {

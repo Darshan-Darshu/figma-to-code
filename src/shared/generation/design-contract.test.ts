@@ -1,9 +1,54 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { compileDesignContract, contractNodeText, contractPrompt, contractQuery, sectionClassOf, tokenPage } from './design-contract.ts'
+import { compileDesignContract, contractLevelPage, contractNodeText, contractPrompt, contractQuery, sectionClassOf, tokenPage } from './design-contract.ts'
 import type { DesignNode } from '../design.ts'
 
 describe('compileDesignContract', () => {
+  it('delivers a component and its sibling labels together without unrelated sections', () => {
+    const nodes = loginNodes()
+    nodes['2:2'] = node({ id: '2:2', name: 'Menu', parentId: '2:1', childIds: ['wrapper-a', 'wrapper-b'] })
+    for (const suffix of ['a', 'b']) {
+      nodes[`wrapper-${suffix}`] = node({ id: `wrapper-${suffix}`, name: `Link ${suffix}`, parentId: '2:2', childIds: [`label-${suffix}`] })
+      nodes[`label-${suffix}`] = node({ id: `label-${suffix}`, name: 'Label', type: 'TEXT', parentId: `wrapper-${suffix}`, text: `Exact label ${suffix}` })
+    }
+    const contract = compileDesignContract(nodes, '2:1', 'screen-login')!
+    const page = contractLevelPage(contract, '2:2', 0)
+    assert.ok(!('error' in page))
+    assert.equal(page.nodes.length, 5)
+    assert.equal(page.next, null)
+    assert.match(page.nodes.join('\n'), /Exact label a/)
+    assert.match(page.nodes.join('\n'), /Exact label b/)
+    assert.doesNotMatch(page.nodes.join('\n'), /data-node="2:3"/)
+    assert.doesNotMatch(contractQuery(contract, '2:2')!, /Exact label a/)
+    assert.ok('error' in contractLevelPage(contract, '', 0))
+    assert.ok('error' in contractLevelPage(contract, 'unknown', 0))
+    assert.ok('error' in contractLevelPage(contract, '2:2', -1))
+  })
+
+  it('pages component evidence losslessly within node and serialized character limits', () => {
+    const nodes = loginNodes()
+    nodes['2:2'] = node({ id: '2:2', name: 'Menu', parentId: '2:1', childIds: Array.from({ length: 85 }, (_, index) => `label-${index}`) })
+    for (let index = 0; index < 85; index += 1) nodes[`label-${index}`] = node({ id: `label-${index}`, name: 'Label', type: 'TEXT', parentId: '2:2', text: `${index}-${'escaped " content'.repeat(30)}` })
+    const contract = compileDesignContract(nodes, '2:1', 'screen-login')!
+    const delivered: string[] = []
+    let offset: number | null = 0
+    while (offset !== null) {
+      const page = contractLevelPage(contract, '2:2', offset)
+      assert.ok(!('error' in page))
+      assert.equal(page.offset, delivered.length)
+      assert.equal(page.total, 86)
+      assert.ok(page.nodes.length <= 40)
+      assert.ok(JSON.stringify(page).length <= 12000)
+      delivered.push(...page.nodes)
+      offset = page.next
+    }
+    assert.equal(delivered.length, 86)
+    assert.equal(new Set(delivered).size, 86)
+    assert.ok('error' in contractLevelPage(contract, '2:2', 87))
+    contract.nodes.find((item) => item.nodeId === 'label-0')!.text = 'x'.repeat(13000)
+    assert.ok('error' in contractLevelPage(contract, '2:2', 1))
+  })
+
   it('clusters tokens and marks children positioned when the frame has no auto-layout', () => {
     const contract = compileDesignContract(loginNodes(), '2:1', 'screen-login', [{
       id: 'text',

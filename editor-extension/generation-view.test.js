@@ -3,6 +3,16 @@ const { describe, it } = require('node:test')
 const { applyGenerationEvent, emptyView, renderGeneration } = require('./generation-view')
 
 describe('generation view', () => {
+  it('offers explicit Restart for nonprogress and returns to Retry for recoverable blockers', () => {
+    let state = applyGenerationEvent(emptyView(), { kind: 'status', mode: 'blocked', label: 'Blocked', restartRequired: true, budgetExhausted: false })
+    assert.match(renderGeneration(state), /data-action="restart"/)
+    assert.doesNotMatch(renderGeneration(state), /data-action="retry"/)
+    assert.equal(state.budgetExhausted, false)
+    state = applyGenerationEvent(state, { kind: 'status', mode: 'blocked', label: 'Missing evidence', restartRequired: false })
+    assert.match(renderGeneration(state), /data-action="retry"/)
+    assert.doesNotMatch(renderGeneration(state), /data-action="restart"/)
+  })
+
   it('renders ordered task stages and scoped evidence and refuses premature completion', () => {
     let state = applyGenerationEvent(emptyView(), { kind: 'tasks', artifactId: 'approved', tasks: [{ id: 'api', title: 'Implement API' }, { id: 'screen', title: 'Implement screen' }] })
     state = applyGenerationEvent(state, { kind: 'task', id: 'api', stage: 'completed' })

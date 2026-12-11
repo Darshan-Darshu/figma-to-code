@@ -34,10 +34,11 @@ export interface ToolResult {
   ok: boolean
   text: string
   code?: ToolCode
+  changed?: boolean
 }
 
 export type InboundMessage =
-  | { type: 'result'; id: string; ok: boolean; text: string; code?: ToolCode }
+  | { type: 'result'; id: string; ok: boolean; text: string; code?: ToolCode; changed?: boolean }
   | { type: 'cancel' }
   | { type: 'answer'; text: string }
 
@@ -50,7 +51,7 @@ export function parseInbound(line: string): InboundMessage | null {
     if (record.type === 'answer' && typeof record.text === 'string') return { type: 'answer', text: record.text }
     if (record.type === 'result' && typeof record.id === 'string' && typeof record.ok === 'boolean') {
       const code = typeof record.code === 'string' ? record.code as ToolCode : undefined
-      return { type: 'result', id: record.id, ok: record.ok, text: typeof record.text === 'string' ? record.text : '', ...(code ? { code } : {}) }
+      return { type: 'result', id: record.id, ok: record.ok, text: typeof record.text === 'string' ? record.text : '', ...(code ? { code } : {}), ...(typeof record.changed === 'boolean' ? { changed: record.changed } : {}) }
     }
     return null
   } catch {

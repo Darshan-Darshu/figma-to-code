@@ -76,7 +76,8 @@ function harness(complete: AgentIO['completeAgent'], call?: (name: string, input
     },
     call(name, input) {
       const custom = call?.(name, input)
-      if (custom) return Promise.resolve(custom)
+      if (custom) return Promise.resolve(custom.ok && (name === 'write_file' || name === 'edit_file') && custom.changed === undefined ? { ...custom, changed: true } : custom)
+      if (name === 'write_file' || name === 'edit_file') return Promise.resolve({ ok: true, changed: true, text: 'Saved content change.' })
       if (name === 'glob_files' && input.format === 'page') return Promise.resolve({ ok: true, text: JSON.stringify({ files: [], next: null }) })
       if (name === 'read_file' && input.format === 'page') return Promise.resolve({ ok: true, text: JSON.stringify({ path: input.path, offset: 0, content: '', total: 0, next: null }) })
       if (name === 'browser' && input.action === 'measure') return Promise.resolve({ ok: true, text: MEASURED })
@@ -99,6 +100,19 @@ function call(name: string, args: Record<string, string>, id = name): AgentToolC
 }
 
 describe('runAgentHarness', () => {
+  it('charges interrupted model waits once, bounded by their saved request deadline', async () => {
+    const ready = setup()
+    const saved = readAgentState(JSON.parse(agentStateText({ ...emptyAgentState(), emptyBuild: true, elapsedMs: 35, pendingModelAt: 900, pendingModelLimitMs: 80 })))
+    const box = harness(async () => { throw new Error('An exhausted run must not contact the provider.') })
+    const result = await runAgentHarness({ ...ready, state: saved, io: box.io, now: () => 10_000, limits: { runMs: 100 } })
+    assert.equal(result.code, 1)
+    assert.equal(box.calls, 0)
+    assert.equal(result.state.elapsedMs, 115)
+    assert.equal(result.state.pendingModelAt, undefined)
+    const retry = await runAgentHarness({ ...ready, state: readAgentState(JSON.parse(agentStateText(result.state))), io: box.io, now: () => 20_000, limits: { runMs: 100 } })
+    assert.equal(retry.state.elapsedMs, 115)
+  })
+
   it('stops a pending model immediately without starting another request', async () => {
     const ready = setup()
     const controller = new AbortController()
@@ -671,6 +685,37 @@ describe('runAgentHarness', () => {
     assert.equal(result.state.messages.some((message) => message.content.includes('You are a coding agent')), false)
   })
 
+  it('recovers orphaned Vertex results on Retry without discarding valid batches or prior work', async () => {
+    const ready = setup()
+    const validCall = { ...call('read_file', { path: 'src/App.tsx' }, 'valid-read'), thoughtSignature: 'saved-signature' }
+    const saved = readAgentState({
+      emptyBuild: true, agentEdits: 2, agentElapsedMs: 123,
+      blocked: { taskId: 'agent', reason: 'Vertex AI request failed: Vertex AI tool result has no associated assistant call batch.' },
+      agentMessages: [
+        { role: 'user', name: 'design_context', content: 'Keep approved task evidence.' },
+        { role: 'tool', name: 'read_file', toolCallId: 'lost-call', content: 'Orphaned source result' },
+        { role: 'tool', name: 'get_tokens', toolCallId: 'lost-tokens', content: 'Orphaned tokens' },
+        { role: 'assistant', content: '', toolCalls: [validCall] },
+        { role: 'tool', name: 'read_file', toolCallId: validCall.id, content: 'Preserved current source' }
+      ]
+    })
+    let sent: AgentMessage[] = []
+    const box = harness(async (messages) => {
+      sent = messages
+      return { content: '', toolCalls: [], failed: true, message: 'stop after repaired Retry' }
+    })
+    const result = await runAgentHarness({ ...ready, state: readAgentState(JSON.parse(agentStateText(saved))), io: box.io })
+    assert.equal(result.message, 'stop after repaired Retry')
+    assert.equal(sent.some((message) => message.toolCallId === 'lost-call' || message.toolCallId === 'lost-tokens'), false)
+    assert.ok(sent.some((message) => message.toolCalls?.some((toolCall) => toolCall.id === validCall.id && toolCall.thoughtSignature === validCall.thoughtSignature)))
+    assert.ok(sent.some((message) => message.toolCallId === validCall.id && message.content === 'Preserved current source'))
+    assert.ok(sent.some((message) => message.name === 'design_context'))
+    assert.equal(result.state.edits, 2)
+    assert.ok((result.state.elapsedMs ?? 0) >= 123)
+    assert.match(box.events.map((event) => event.line).join('\n'), /removed 2 orphaned tool results/)
+    assert.equal(saved.messages.length, 5)
+  })
+
   it('drops an unsigned Vertex call and result when retrying its signature error', async () => {
     const ready = setup()
     const saved = readAgentState({
@@ -1146,11 +1191,13 @@ describe('agent tool helpers', () => {
 
   it('keeps the latest build error in the compaction note', () => {
     const error = `src/App.tsx(94,1): error TS1005: ';' expected.\n${'x'.repeat(800)}`
-    const messages: AgentMessage[] = [
-      ...Array.from({ length: 8 }, () => ({ role: 'tool' as const, name: 'read_file', content: 'y'.repeat(500) })),
-      { role: 'tool', name: 'run_command', content: error },
-      ...Array.from({ length: 6 }, () => ({ role: 'tool' as const, name: 'read_file', content: 'z'.repeat(500) }))
-    ]
+    const messages: AgentMessage[] = Array.from({ length: 15 }, (_, index) => {
+      const toolCall = call(index === 8 ? 'run_command' : 'read_file', {}, `history-${index}`)
+      return [
+        { role: 'assistant' as const, content: '', toolCalls: [toolCall] },
+        { role: 'tool' as const, name: toolCall.name, toolCallId: toolCall.id, content: index === 8 ? error : (index < 8 ? 'y' : 'z').repeat(500) }
+      ]
+    }).flat()
     const compacted = compactMessages(messages, 100)
     const note = compacted.map((message) => message.content).join('\n')
     assert.match(note, /error TS1005/)
@@ -1432,6 +1479,26 @@ Check: npm run build
     assert.equal(result.state.todos['session-check']?.context?.receipts?.['docs/PROJECT_SPEC.md']?.status, 'received-complete')
   })
 
+  it('allows an approach after genuinely new documents arrive late in preparation', async () => {
+    const ready = setup()
+    let turns = 0
+    const box = harness(async () => {
+      turns += 1
+      if (turns === 1) return turn([call('prepare_task', { documents: '' })])
+      if (turns === 2) return turn([call('read_file', { path: 'src/auth/session.ts' })])
+      if (turns === 3) return turn([call('prepare_task', { documents: 'custom/extra.md' })])
+      if (turns === 4) return turn([call('prepare_task', { summary: 'Implement session expiry and validate the session file.' })])
+      if (turns === 5) return turn([call('write_file', { path: 'src/auth/session.ts', contents: 'export {}' })])
+      return turn([call('report_phase', { summary: 'done' })])
+    }, (name, input) => name === 'glob_files' && input.format === 'page'
+      ? { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md', 'custom/extra.md'], next: null }) }
+      : null, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.todos['session-check']?.edits, 1)
+    assert.equal(result.state.todos['session-check']?.context?.ready, true)
+  })
+
   it('gives one approach reminder then blocks a model that keeps browsing delivered context', async () => {
     const ready = setup()
     let turns = 0
@@ -1449,6 +1516,35 @@ Check: npm run build
     assert.equal(result.state.todos['session-check']?.edits, 0)
     assert.equal(result.state.todos['session-check']?.context?.approachTurns, 2)
     assert.equal(readAgentState(JSON.parse(agentStateText(result.state))).todos['session-check']?.context?.approachTurns, 2)
+  })
+
+  it('does not acknowledge newly delivered documents and write in the same model response', async () => {
+    const ready = setup()
+    let turns = 0
+    const writes: string[] = []
+    const box = harness(async (messages) => {
+      turns += 1
+      if (turns === 1) return turn([
+        call('prepare_task', { documents: '' }, 'deliver'),
+        call('prepare_task', { summary: 'An unread approach.' }, 'too-early'),
+        call('write_file', { path: 'src/auth/session.ts', contents: 'wrong' }, 'premature-write')
+      ])
+      if (turns === 2) {
+        assert.match(messages.find((message) => message.toolCallId === 'too-early')!.content, /next model turn/)
+        return turn([call('prepare_task', { summary: 'Implement session expiry and validate the session file.' })])
+      }
+      if (turns === 3) return turn([call('write_file', { path: './src/auth/session.ts', contents: 'export {}' })])
+      return turn([call('report_phase', { summary: 'done' })])
+    }, (name, input) => {
+      if (name === 'glob_files' && input.format === 'page') return { ok: true, text: JSON.stringify({ files: ['docs/PROJECT_SPEC.md'], next: null }) }
+      if (name === 'write_file') writes.push(input.path!)
+      return null
+    }, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: documentPlan(), io: box.io, state: { ...emptyAgentState(), emptyBuild: true } })
+    assert.equal(result.code, 0, result.message)
+    assert.deepEqual(writes, ['src/auth/session.ts'])
+    assert.equal(result.state.todos['session-check']?.edits, 1)
+    assert.equal(box.events.some((event) => event.line?.includes('approach accepted, edits unlocked')), true)
   })
 
   it('fully delivers an explicitly selected baseline document before approach, owned edit and checks', async () => {
@@ -1766,6 +1862,25 @@ Edit src/App.tsx for screen:portfolio.
     assert.equal(urls.some((url) => url.includes('/reset')), false)
   })
 
+  for (const failedAction of ['start', 'open']) it(`rechecks an infrastructure failure at browser ${failedAction} without demanding a source edit`, async () => {
+    const ready = setup()
+    let unavailable = true
+    const box = harness(async (messages) => {
+      assert.equal(messages.some((message) => message.content.includes('The plan validation failed')), false)
+      if (!messages.some((message) => message.name === 'write_file')) return turn([call('write_file', { path: 'src/auth/login.tsx', contents: 'export {}' })])
+      return turn([call('report_phase', { summary: 'done' })])
+    }, (name, input) => name === 'browser' && input.action === failedAction && unavailable ? { ok: false, text: failedAction === 'start' ? 'Port 5173 is occupied.' : 'Infrastructure verification failed: an approved API response example is required.' } : null)
+    const blocked = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(blocked.code, 1)
+    assert.match(blocked.message, /no source edit is required/)
+    const callsBeforeRetry = box.calls
+    unavailable = false
+    const resumed = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state: readAgentState(JSON.parse(agentStateText(blocked.state))), io: box.io })
+    assert.equal(resumed.code, 0, resumed.message)
+    assert.equal(box.calls, callsBeforeRetry)
+    assert.equal(resumed.state.edits, blocked.state.edits)
+  })
+
   it('returns every cited screen and operation from one section', () => {
     const plan = `---
 name: Both
@@ -1894,7 +2009,7 @@ operation:op-login
     })
     const result = await runAgentHarness({ ...ready, cursorPlan: loginTodoPlan(), state, io: box.io })
     assert.deepEqual(reads, ['docs/specs/design-specification.md', 'src/unrelated.ts'])
-    assert.match(result.state.messages.map((message) => message.content).join('\n'), /enough context/)
+    assert.match(result.state.messages.map((message) => message.content).join('\n'), /call report_phase/)
     assert.match(result.state.messages.find((message) => message.toolCallId === 'cited-nodes')?.content ?? '', /Unknown section|Email/)
     assert.equal(result.state.messages.find((message) => message.toolCallId === 'other-file')?.content.includes('Repository exploration is paused'), false)
   })
@@ -2121,6 +2236,381 @@ function versionedBehaviorPlan(): string {
 }
 
 describe('behavior generation', () => {
+  it('reads menu labels and independent tokens in one bounded batch before writing the owned file', async () => {
+    const ready = setup()
+    const menu = contract()
+    const template = menu.nodes[0]!
+    menu.nodes = [{ ...template, nodeId: 'menu', className: 'menu', kind: 'section', childIds: [] }]
+    const labels = ['Home', 'Case Studies', 'Testimonials', 'Recent work', 'Get In Touch']
+    for (const [index, label] of labels.entries()) {
+      menu.nodes[0]!.childIds!.push(`wrapper-${index}`)
+      menu.nodes.push({ ...template, nodeId: `wrapper-${index}`, className: `wrapper-${index}`, parentId: 'menu', kind: 'section', childIds: [`label-${index}`] })
+      menu.nodes.push({ ...template, nodeId: `label-${index}`, className: `label-${index}`, parentId: `wrapper-${index}`, text: label })
+    }
+    menu.sections = [menu.nodes[0]!]
+    let implementationTurns = 0
+    const box = harness(async (messages, tools) => {
+      const context = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      if (context.includes('Implement todo login-api')) return { content: '', toolCalls: [], failed: true, message: 'Stopped after verifying menu implementation.' }
+      if (!/Implementation approach:\n\S/.test(context)) return turn([call('prepare_task', { summary: 'Read the complete menu and token categories together, implement the owned component and verify its goal.' })])
+      implementationTurns += 1
+      if (implementationTurns === 1) {
+        assert.match(JSON.stringify(messages), /Batch independent/)
+        assert.ok(tools.find((tool) => tool.function.name === 'get_nodes')!.function.parameters.properties.depth)
+        return turn([call('get_nodes', { screenId: 'screen-login', parentId: 'menu', depth: '2', offset: '0' }, 'menu-evidence'), call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'owned-source'), ...['colors', 'type', 'space'].map((kind) => call('get_tokens', { screenId: 'screen-login', kind }, `tokens-${kind}`))])
+      }
+      if (implementationTurns === 2) {
+        const page = JSON.parse(messages.find((message) => message.toolCallId === 'menu-evidence')!.content)
+        assert.equal(page.next, null)
+        for (const label of labels) assert.ok(page.nodes.some((line: string) => line.includes(label)))
+        assert.match(messages.find((message) => message.toolCallId === 'owned-source')!.content, /not found/)
+        return turn([call('write_file', { path: 'src/auth/LoginForm.tsx', contents: `export const labels = ${JSON.stringify(labels)}` })])
+      }
+      return turn([call('report_phase', { summary: 'The owned navigation component is implemented.' })])
+    }, (name, input) => name === 'read_file' && input.path === 'src/auth/LoginForm.tsx' ? { ok: false, code: 'not_found', text: 'File not found.' } : null, emptyAgentState(), { autoContext: false })
+    box.io.designContract = () => menu
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan().replace('Use: TextField and Button', 'Use: screen:screen-login, TextField and Button'), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.message, 'Stopped after verifying menu implementation.')
+    assert.equal(implementationTurns, 3)
+    assert.equal(result.state.todos['login-form']?.stage, 'completed')
+    assert.equal(result.state.todos['login-form']?.edits, 1)
+  })
+
+  it('rejects invalid component read depth, offsets, roots and uncited screens', async () => {
+    const ready = setup()
+    let turns = 0
+    const box = harness(async (messages) => {
+      turns += 1
+      if (turns === 1) return turn([
+        call('get_nodes', { screenId: 'screen-login', parentId: '2:2', depth: '3' }, 'invalid-depth'),
+        call('get_nodes', { screenId: 'screen-login', parentId: '2:2', depth: '2', offset: '-1' }, 'invalid-offset'),
+        call('get_nodes', { screenId: 'screen-login', parentId: 'unknown', depth: '2' }, 'invalid-root'),
+        call('get_nodes', { screenId: 'other-screen', parentId: '2:2', depth: '2' }, 'uncited-screen')
+      ])
+      for (const id of ['invalid-depth', 'invalid-offset', 'invalid-root', 'uncited-screen']) assert.match(messages.find((message) => message.toolCallId === id)!.content, /depth|offset|exact known|Rejected/)
+      return turn([call('report_phase', { outcome: 'blocked', reason: 'Missing approved component evidence after invalid read checks.', summary: 'No guessed node mapping.' })])
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan().replace('Use: TextField and Button', 'Use: screen:screen-login, TextField and Button'), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.state.todos['login-form']?.edits, 0)
+    assert.equal(result.state.taskProgress?.reads, 4)
+  })
+
+  it('explicitly rehydrates preparation on Retry instead of replaying obsolete delivery success', async () => {
+    const ready = setup()
+    let paused = false
+    const first = harness(async () => turn([call('prepare_task', { documents: '' }, 'previous-delivery')]), (name, input) => name === 'glob_files' && input.format === 'page' ? { ok: true, text: JSON.stringify({ files: ['README.md'], next: null }) } : null, emptyAgentState(), { autoContext: false })
+    first.io.cancelled = () => paused
+    const saved = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: first.io, persist: async (state) => { if (state.todos['login-form']?.context?.documents.includes('README.md')) paused = true } })
+    assert.equal(saved.state.todos['login-form']?.context?.ready, false)
+    const retry = harness(async (messages, tools) => {
+      assert.equal(messages.some((message) => message.toolCallId === 'previous-delivery'), false)
+      const progress = messages.find((message) => message.name === 'task_progress')?.content ?? ''
+      assert.match(progress, /prepare_task.*documents|documents.*prepare_task/i)
+      assert.equal(tools.some((tool) => tool.function.name === 'prepare_task'), true)
+      return turn([call('report_phase', { outcome: 'blocked', reason: 'Stopped after verifying consistent preparation recovery.', summary: 'Regression check complete.' })])
+    }, undefined, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: readAgentState(JSON.parse(agentStateText(saved.state))), io: retry.io })
+    assert.match(result.message, /consistent preparation recovery/)
+    const exploring = harness(async () => turn([call('read_file', { path: 'src/auth/LoginForm.tsx' })]), undefined, emptyAgentState(), { autoContext: false })
+    const staleReason = readAgentState(JSON.parse(agentStateText(saved.state)))
+    staleReason.taskProgress!.stopReason = 'time'
+    const exhausted = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: staleReason, io: exploring.io })
+    assert.match(exhausted.message, /6\/6 preparation turns, 0\/2 approach turns/)
+    assert.equal(exhausted.state.taskProgress?.stopReason, 'preparation')
+  })
+
+  for (const action of ['prepare', 'diagnostics', 'empty', 'noop-edit', 'noop-write', 'failed-edit']) it(`does not renew implementation allowance for ${action}`, async () => {
+    const ready = setup()
+    let turns = 0
+    const box = harness(async () => {
+      turns += 1
+      if (turns > 8) return { content: '', toolCalls: [], failed: true, message: 'Unexpected allowance refill.' }
+      if (action === 'empty') return turn([])
+      if (action === 'prepare') return turn([call('prepare_task', { summary: 'Implement the approved form, then validate the behavior.' }, `prepare-again-${turns}`)])
+      if (action === 'diagnostics') return turn([call('diagnostics', { paths: 'src/auth/LoginForm.tsx' }, `diagnostics-${turns}`)])
+      if (action === 'noop-write') return turn([call('write_file', { path: 'src/auth/LoginForm.tsx', contents: 'existing content' }, `noop-${turns}`)])
+      return turn([call('edit_file', { path: 'src/auth/LoginForm.tsx', old_string: 'existing content', new_string: action === 'noop-edit' ? 'existing content' : 'updated content' }, `edit-${turns}`)])
+    }, (name, input) => {
+      if (name === 'read_file' && input.path === 'src/auth/LoginForm.tsx') return { ok: true, text: 'existing content' }
+      if (name === 'edit_file') return { ok: false, text: 'The current replacement could not be saved.' }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.match(result.message, /no implementation progress/)
+    assert.equal(turns, 8)
+    assert.equal(result.state.taskProgress?.turns, 8)
+    assert.equal(result.state.taskProgress?.revision, 0)
+    assert.equal(result.state.todos['login-form']?.edits, 0)
+    assert.deepEqual(result.state.phaseFiles, [])
+  })
+
+  it('preserves consumed allowance and compact progress across Stop and repeated Retry', async () => {
+    const ready = setup()
+    let stopped = false
+    const first = harness(async () => turn([call('diagnostics', { paths: 'src/auth/LoginForm.tsx' })]))
+    first.io.cancelled = () => stopped
+    const paused = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: first.io, persist: async (state) => { if (state.taskProgress?.turns === 4) stopped = true } })
+    assert.equal(paused.code, 0)
+    assert.equal(paused.state.taskProgress?.turns, 4)
+    const retry = harness(async (messages, tools) => {
+      assert.match(messages.find((message) => message.name === 'task_progress')?.content ?? '', /remaining|allowance/i)
+      assert.equal(tools.some((tool) => ['glob_files', 'grep_repo', 'list_dir'].includes(tool.function.name)), false)
+      return turn([call('diagnostics', { paths: 'src/auth/LoginForm.tsx' })])
+    })
+    const restored = readAgentState(JSON.parse(agentStateText(paused.state)))
+    restored.messages = compactMessages([...restored.messages, ...bloatedHistory('x'.repeat(20_000))], 12_000)
+    assert.equal(restored.messages.filter((message) => message.name === 'task_progress').length, 1)
+    const exhausted = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: restored, io: retry.io })
+    assert.equal(retry.calls, 4)
+    assert.equal(exhausted.state.taskProgress?.turns, 8)
+    let rediscovery = 0
+    const again = harness(async () => { throw new Error('Retry must not renew an exhausted implementation allowance.') }, (name) => { if (name === 'glob_files') rediscovery += 1; return null }, emptyAgentState(), { autoContext: false })
+    const blocked = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: readAgentState(JSON.parse(agentStateText(exhausted.state))), io: again.io })
+    assert.equal(again.calls, 0)
+    assert.equal(rediscovery, 0)
+    assert.match(blocked.message, /Restart generation/)
+    assert.equal((again.events.at(-1) as { restartRequired?: boolean }).restartRequired, true)
+    assert.equal(blocked.state.budgetExhausted, false)
+    assert.equal(blocked.state.taskProgress?.stopReason, 'nonprogress')
+  })
+
+  it('renews allowance only after a real owned content change', async () => {
+    const ready = setup()
+    let steps = 0
+    const box = harness(async () => {
+      steps += 1
+      if (steps <= 7) return turn([call('diagnostics', { paths: 'src/auth/LoginForm.tsx' }, `diagnostic-${steps}`)])
+      if (steps === 8) return turn([call('write_file', { path: 'src/auth/LoginForm.tsx', contents: 'corrected form' })])
+      return turn([call('report_phase', { outcome: 'blocked', reason: 'Missing approved response schema after the form correction.', summary: 'Form corrected.' })])
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(steps, 9)
+    assert.equal(result.state.taskProgress?.revision, 1)
+    assert.equal(result.state.taskProgress?.turns, 1)
+    assert.equal(result.state.taskProgress?.reads, 0)
+    assert.equal(result.state.taskProgress?.warned, false)
+    assert.equal(result.state.todos['login-form']?.edits, 1)
+  })
+
+  for (const changed of [true, false]) it(`compares saved content for an older tool response without mutation metadata: changed=${changed}`, async () => {
+    const ready = setup()
+    let current = 'existing form'
+    let steps = 0
+    const box = harness(async () => {
+      steps += 1
+      return turn([steps === 1 ? call('write_file', { path: 'src/auth/LoginForm.tsx', contents: 'corrected form' }) : call('report_phase', { outcome: 'blocked', reason: 'Missing approved response schema.', summary: 'Stopped for missing evidence.' })])
+    })
+    const original = box.io.call
+    box.io.call = async (name, input, options) => {
+      if (name === 'read_file' && input.path === 'src/auth/LoginForm.tsx') return { ok: true, text: current }
+      if (name === 'write_file') { if (changed) current = input.contents!; return { ok: true, text: 'Tool completed.' } }
+      return original(name, input, options)
+    }
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.state.todos['login-form']?.edits, changed ? 1 : 0)
+    assert.equal(result.state.taskProgress?.revision, changed ? 1 : 0)
+  })
+
+  it('reuses retained complete evidence only after fresh content confirms it is unchanged', async () => {
+    const ready = setup()
+    let steps = 0
+    let current = 'original source'
+    const box = harness(async (messages) => {
+      steps += 1
+      if (steps === 3) current = 'externally updated source'
+      if (steps === 4) {
+        assert.match(messages.find((message) => message.toolCallId === 'read-2')?.content ?? '', /unchanged.*read-1/)
+        assert.match(messages.find((message) => message.toolCallId === 'read-3')?.content ?? '', /externally updated source/)
+        return turn([call('report_phase', { outcome: 'blocked', reason: 'Missing approved response schema.', summary: 'Evidence reviewed.' })])
+      }
+      return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, `read-${steps}`)])
+    }, (name, input) => name === 'read_file' && input.path === 'src/auth/LoginForm.tsx' ? { ok: true, text: current } : null)
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.state.taskProgress?.reads, 3)
+    assert.equal(result.state.taskProgress?.evidence.length, 2)
+  })
+
+  for (const scenario of ['pass', 'build-failure', 'review-failure', 'review-unavailable', 'changed-during-review', 'missing-reads']) it(`independently verifies unchanged files: ${scenario}`, async () => {
+    const ready = setup()
+    let reviewed = false
+    let builds = 0
+    let writes = 0
+    const box = harness(async (messages, tools) => {
+      const context = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      if (context.includes('Independent no-change verification')) {
+        reviewed = true
+        assert.deepEqual(tools.map((tool) => tool.function.name), ['report_goal'])
+        assert.match(context, /Existing file contents/)
+        if (scenario === 'review-unavailable') return { content: '', toolCalls: [], failed: true, message: 'Verification provider unavailable.' }
+        return turn([call('report_goal', { outcome: scenario === 'review-failure' ? 'fail' : 'pass', summary: scenario === 'review-failure' ? 'Missing approved error state.' : 'The owned files satisfy the approved goal.' })])
+      }
+      if (context.includes('Implement todo login-api')) return { content: '', toolCalls: [], failed: true, message: 'Stopped after verifying the existing form.' }
+      if (scenario !== 'missing-reads' && !messages.some((message) => message.toolCallId === 'current-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'current-form')])
+      return turn([call('report_phase', { outcome: 'unchanged', summary: 'The current form already implements the approved behavior.' })])
+    }, (name, input) => {
+      if (name === 'write_file' || name === 'edit_file') writes += 1
+      if (name === 'shell') { builds += 1; if (scenario === 'build-failure') return { ok: false, text: 'The current project does not build.' } }
+      if (name === 'read_file' && input.path === 'src/auth/LoginForm.tsx') return { ok: true, text: scenario === 'changed-during-review' && reviewed ? 'changed externally' : 'existing approved form implementation' }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(writes, 0)
+    if (scenario === 'pass') {
+      assert.equal(result.state.todos['login-form']?.stage, 'completed')
+      assert.equal(result.state.todos['login-form']?.edits, 0)
+      assert.equal(result.state.todos['login-form']?.checks.some((check) => check.ok && check.check.includes('no-change')), true)
+      assert.equal(builds, 1)
+    } else assert.notEqual(result.state.todos['login-form']?.stage, 'completed')
+    if (scenario === 'missing-reads') assert.equal(reviewed, false)
+    if (scenario === 'review-unavailable') {
+      assert.equal(result.state.taskProgress?.stopReason, 'verification_unavailable')
+      assert.equal(result.state.taskProgress?.pass, 1)
+      assert.equal(box.calls, 3)
+    }
+  })
+
+  for (const mixed of [false, true]) it(`completes owned-file accounting, behavior review and final validation with verified unchanged files: mixed=${mixed}`, async () => {
+    const ready = setup()
+    let reviews = 0
+    const box = harness(async (messages) => {
+      const context = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      const has = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (context.includes('Independent no-change verification')) { reviews += 1; return turn([call('report_goal', { outcome: 'pass', summary: 'Every current owned file satisfies the approved goal.' })]) }
+      if (context.includes('Behavior goal for')) {
+        if (!has('goal-files')) return turn(['docs/planning/implementation-plan.md', 'src/auth/LoginForm.tsx', 'src/auth/login-api.ts', 'src/auth/login-api.test.ts'].map((path, index) => call('read_file', { path }, index === 0 ? 'goal-files' : `goal-${index}`)))
+        return turn([call('report_goal', { outcome: 'pass', summary: 'The current files satisfy the complete behavior goal.' })])
+      }
+      const form = context.includes('Implement todo login-form')
+      if (mixed && !form && !has('changed-api')) return turn([call('write_file', { path: 'src/auth/login-api.ts', contents: 'corrected API implementation' }, 'changed-api')])
+      if (mixed && !form && !has('early-report')) return turn([call('report_phase', { summary: 'Only one owned file changed.' }, 'early-report')])
+      if (mixed && !form) assert.match(messages.find((message) => message.toolCallId === 'early-report')?.content ?? '', /login-api\.test\.ts/)
+      if (!has('owned-files')) return turn((form ? ['src/auth/LoginForm.tsx'] : ['src/auth/login-api.ts', 'src/auth/login-api.test.ts']).map((path, index) => call('read_file', { path }, index === 0 ? 'owned-files' : `owned-${index}`)))
+      return turn([call('report_phase', { outcome: 'unchanged', summary: 'The remaining owned files already satisfy their approved goals.' })])
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.matched, true)
+    assert.equal(reviews, 2)
+    assert.equal(result.state.edits, mixed ? 1 : 0)
+    assert.equal(result.state.todos['login-api']?.stage, 'completed')
+    assert.equal(result.state.behaviors['login-submit']?.stage, 'completed')
+    assert.equal(result.state.behaviors['login-submit']?.written.length, 3)
+  })
+
+  it('bounds a real automatic repair even after the first pass wrote its owned files', async () => {
+    const ready = setup()
+    let goals = 0
+    let repairReads = 0
+    const box = harness(async (messages) => {
+      const context = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      const has = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (context.includes('Behavior goal for')) {
+        if (!has('goal-files')) return turn(['docs/planning/implementation-plan.md', 'src/auth/LoginForm.tsx', 'src/auth/login-api.ts', 'src/auth/login-api.test.ts'].map((path, index) => call('read_file', { path }, index === 0 ? 'goal-files' : `goal-${index}`)))
+        goals += 1
+        return turn([call('report_goal', { outcome: 'fail', summary: 'The approved API error is not displayed.' })])
+      }
+      if (goals > 0) {
+        repairReads += 1
+        if (repairReads > 8) return { content: '', toolCalls: [], failed: true, message: 'Repair did not enforce progress.' }
+        return turn([call('read_file', { path: `src/variation-${repairReads}.ts` }, `repair-${repairReads}`)])
+      }
+      const files = context.includes('Implement todo login-form') ? ['src/auth/LoginForm.tsx'] : ['src/auth/login-api.ts', 'src/auth/login-api.test.ts']
+      if (!has('first-write')) return turn(files.map((path, index) => call('write_file', { path, contents: 'first implementation' }, index === 0 ? 'first-write' : `first-${index}`)))
+      return turn([call('report_phase', { summary: 'Initial implementation written.' })])
+    })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /no implementation progress/)
+    assert.equal(repairReads, 8)
+    assert.equal(goals, 1)
+    assert.equal(result.state.todos['login-form']?.edits, 1)
+    assert.deepEqual(result.state.phaseFiles, [])
+    assert.equal(result.state.taskProgress?.revision, 0)
+  })
+
+  it('preflights oversized read batches and settles every call without dispatching the rejected tail', async () => {
+    const ready = setup()
+    let reads = 0
+    const box = harness(async (messages) => {
+      const context = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      if (!/Implementation approach:\n\S/.test(context)) return turn([call('prepare_task', { summary: 'Inspect the existing form and implement the error state.' })])
+      return turn(Array.from({ length: 24 }, (_, index) => call('read_file', { path: `src/file-${index}.tsx` }, `batch-${index}`)))
+    }, (name, input) => { if (name === 'read_file' && input.path.startsWith('src/file-')) reads += 1; return null }, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(reads, 16)
+    assert.match(result.message, /no implementation progress/)
+    for (let index = 0; index < 24; index += 1) assert.equal(result.state.messages.filter((message) => message.role === 'tool' && message.toolCallId === `batch-${index}`).length, 1)
+    assert.equal(result.state.taskProgress?.reads, 16)
+  })
+
+  it('stops on an explicit missing-evidence blocker without replaying automatic repair', async () => {
+    const ready = setup()
+    const box = harness(async () => turn([call('report_phase', { outcome: 'blocked', reason: 'Missing approved contact response schema.', summary: 'Cannot implement safely.' })]))
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /Missing approved contact response schema/)
+    assert.equal(box.calls, 1)
+    assert.equal(result.state.taskProgress?.stopReason, 'information_missing')
+    assert.equal(result.state.todos['login-form']?.stage, 'blocked')
+    assert.equal(result.state.todos['login-api']?.stage, 'pending')
+  })
+
+  it('bounds mixed exploration in a resumed pass despite edit credit from an earlier pass', async () => {
+    const ready = setup()
+    let exploration = 0
+    let writes = 0
+    const box = harness(async (messages) => {
+      const context = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      if (!/Implementation approach:\n\S/.test(context)) return turn([call('prepare_task', { summary: 'Read the existing form, implement the approved API error handling, then validate the form.' })])
+      exploration += 1
+      if (exploration > 8) return { content: '', toolCalls: [], failed: true, message: 'The harness allowed another unproductive request.' }
+      const tools = ['read_file', 'glob_files', 'grep_repo']
+      return turn([call(tools[(exploration - 1) % tools.length]!, { path: `src/variation-${exploration}.tsx`, pattern: `variation-${exploration}` }, `explore-${exploration}`)])
+    }, (name) => { if (name === 'write_file' || name === 'edit_file') writes += 1; return null }, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({
+      ...ready, cursorPlan: behaviorPlan(), io: box.io,
+      state: { ...emptyAgentState(), emptyBuild: true, activeScreen: 'login-form', phaseKind: 'coding', screenEdits: 2, edits: 2, todos: { 'login-form': { stage: 'repairing', edits: 1, checks: [] } }, messages: [{ role: 'user', name: 'design_context', content: 'Resume the approved form task.' }] }
+    })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /no .*progress|without .*change/i)
+    assert.equal(exploration, 8)
+    assert.equal(writes, 0)
+    assert.equal(result.state.blocked?.taskId, 'login-form')
+    assert.equal(box.events.some((event) => /remaining|without .*change/i.test(event.line ?? '')), true)
+    assert.equal(result.state.todos['login-api']?.stage, 'pending')
+  })
+
+  it('starts fresh bounded preparation after a failed goal without inheriting exhausted approach turns', async () => {
+    const ready = setup()
+    let goals = 0
+    const box = harness(async (messages) => {
+      const context = messages.find((message) => message.name === 'design_context')?.content ?? ''
+      const read = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (context.includes('Behavior goal for')) {
+        if (!read('goal-files')) return turn([
+          call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'goal-files'),
+          call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'goal-form'),
+          call('read_file', { path: 'src/auth/login-api.ts' }, 'goal-api'),
+          call('read_file', { path: 'src/auth/login-api.test.ts' }, 'goal-test')
+        ])
+        goals += 1
+        return turn([call('report_goal', { outcome: goals === 1 ? 'fail' : 'pass', summary: goals === 1 ? 'Missing API error.' : 'Error shown.' })])
+      }
+      if (!context.includes('Document: README.md')) return turn([call('prepare_task', { documents: '' })])
+      if (!read('inspect-current')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'inspect-current')])
+      if (!/Implementation approach:\n\S/.test(context)) return turn([call('prepare_task', { summary: 'Implement the approved file and API error handling, then validate the behavior.' })])
+      const form = context.includes('Implement todo login-form')
+      if (!read('owned-write')) return turn([call('write_file', { path: form ? 'src/auth/LoginForm.tsx' : 'src/auth/login-api.ts', contents: 'export {}' }, 'owned-write')])
+      if (!form && !read('owned-test')) return turn([call('write_file', { path: 'src/auth/login-api.test.ts', contents: 'export {}' }, 'owned-test')])
+      return turn([call('report_phase', { summary: 'done' })])
+    }, (name, input) => name === 'glob_files' && input.format === 'page' ? { ok: true, text: JSON.stringify({ files: ['README.md'], next: null }) } : null, emptyAgentState(), { autoContext: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(goals, 2)
+    assert.equal(result.state.todos['login-form']?.edits, 2)
+    assert.equal(result.state.todos['login-form']?.context?.preparationTurns, 2)
+  })
+
   it('rejects a v2 todo write outside its declared file list', async () => {
     const ready = setup()
     const attempted: string[] = []
@@ -2243,12 +2733,44 @@ describe('behavior generation', () => {
     const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(), state: readAgentState(JSON.parse(agentStateText(saved))), io: box.io })
     assert.equal(result.code, 0, result.message)
     assert.equal(seen.some((text) => text.includes('Implement todo login-form')), false)
+    assert.match(seen[0]!, /Behavior goal for login-submit/)
+    assert.match(seen[0]!, /Show the API error under the form/)
     assert.equal(result.state.screenNotes.find((note) => note.screenId === 'login-form')?.attempts, 1)
+  })
+
+  for (const paged of [false, true]) it(`resumes final read validation without source edits${paged ? ' and rejects partial evidence until every page is delivered' : ''}`, async () => {
+    const ready = setup()
+    const box = harness(async (messages) => {
+      const read = (id: string) => messages.some((message) => message.toolCallId === id)
+      assert.match(messages.find((message) => message.name === 'design_context')!.content, /Read these validation checks/)
+      if (!read('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+      if (paged) {
+        if (!read('read-range')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx', start: '1', end: '1' }, 'read-range')])
+        if (!read('range-report')) return turn([call('report_phase', { summary: 'pass' }, 'range-report')])
+        assert.match(messages.find((message) => message.toolCallId === 'range-report')!.content, /Read the Decisions section/)
+        if (!read('page-one')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx', format: 'page', offset: '0' }, 'page-one')])
+        if (!read('page-report')) return turn([call('report_phase', { summary: 'pass' }, 'page-report')])
+        assert.match(messages.find((message) => message.toolCallId === 'page-report')!.content, /Read the Decisions section/)
+        if (!read('page-two')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx', format: 'page', offset: '6' }, 'page-two')])
+      } else if (!read('read-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'read-form')])
+      return turn([call('report_phase', { summary: 'pass' })])
+    }, (name, input) => name === 'read_file' && input.format === 'page' ? { ok: true, text: JSON.stringify({ path: input.path, offset: Number(input.offset), total: 10, content: input.offset === '0' ? 'export' : ' {};', next: input.offset === '0' ? 6 : null }) } : null, emptyAgentState(), { autoContext: false })
+    const saved: AgentState = {
+      ...emptyAgentState(), emptyBuild: true, phaseKind: 'validate', activeScreen: 'validation-read', edits: 1, builtEdits: 1,
+      screenNotes: ['login-form', 'login-api', 'goal:login-submit'].map((screenId) => ({ screenId, status: 'pass', note: 'passed', attempts: 1 })),
+      messages: [{ role: 'user', name: 'design_context', content: 'Read these validation checks.' }]
+    }
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(true), state: saved, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.edits, 1)
+    assert.equal(result.state.matched, true)
   })
 
   it('sends a failed read check outcome to the validation fix worker', async () => {
     const ready = setup()
     let readPasses = 0
+    let goalPasses = 0
+    let builds = 0
     let fixText = ''
     const box = harness(async (messages) => {
       const text = messages.map((message) => message.content).join('\n')
@@ -2269,6 +2791,7 @@ describe('behavior generation', () => {
         if (!wrote('read-form')) return turn([call('read_file', { path: 'src/auth/LoginForm.tsx' }, 'read-form')])
         if (!wrote('read-api')) return turn([call('read_file', { path: 'src/auth/login-api.ts' }, 'read-api')])
         if (!wrote('read-test')) return turn([call('read_file', { path: 'src/auth/login-api.test.ts' }, 'read-test')])
+        goalPasses += 1
         return turn([call('report_goal', { outcome: 'pass', summary: 'shown' }, 'goal-pass')])
       }
       if (text.includes('Implement todo login-form')) {
@@ -2279,13 +2802,16 @@ describe('behavior generation', () => {
       if (!wrote('write-test')) return turn([call('write_file', { path: 'src/auth/login-api.test.ts', contents: 'test("api", () => {})\n' }, 'write-test')])
       return turn([call('report_phase', { summary: 'api' }, 'report-api')])
     }, (name, input) => {
+      if (name === 'shell' && input.args === 'run\nbuild') builds += 1
       if (name === 'write_file' || name === 'edit_file') return { ok: true, text: `Wrote ${input.path}.` }
       return null
     }, emptyAgentState(), { autoLead: false })
-    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(true), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    const result = await runAgentHarness({ ...ready, cursorPlan: behaviorPlan(true).replace('- build: The auth files compile.\n', ''), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
     assert.equal(result.code, 0, result.message)
     assert.match(fixText, /The API error is visible under the form/)
     assert.equal(readPasses >= 2, true)
+    assert.equal(goalPasses, 2)
+    assert.equal(builds >= 2, true)
   })
 })
 

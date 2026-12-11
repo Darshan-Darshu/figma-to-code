@@ -725,15 +725,23 @@ async function runSessionCommand(
   const io = deps.sessionIo ?? stdioSession(deps.complete ?? completeGenerationTurn, blueprint, target, stored.spec, await sourceBlueprint(blueprint))
   if (restart) {
     state.elapsedMs = 0; state.phaseElapsedMs = 0; state.phaseRetries = 0
+    state.phaseUsage = { prompt: 0, completion: 0 }
+    state.iteration = 0; state.implementationTurns = 0; state.implementationRequired = false
+    state.phaseFiles = []; state.phaseReads = []
+    state.pendingModelAt = undefined; state.pendingModelLimitMs = undefined
+    state.taskProgress = undefined
     if (state.budgetArtifactId && state.budgetArtifactId !== (stored.config.artifactId ?? 'legacy')) {
       state.screenNotes = []; state.todos = {}; state.messages = []; state.leadMessages = []
       state.activeScreen = ''; state.phaseKind = ''; state.matched = false
       state.blocked = null; state.phaseFiles = []; state.implementationRequired = false
       state.iteration = 0; state.implementationTurns = 0; state.budgetTaskId = undefined
+      state.scaffoldSteps = state.emptyBuild || state.scaffoldSteps.includes('create-project') ? ['create-project'] : []
+      state.emptyBuild = false
+      state.builtEdits = -1
     }
     state.budgetArtifactId = stored.config.artifactId ?? 'legacy'
     state.taskContextKey = undefined
-    io.emit({ kind: 'feed', tone: 'note', line: 'Started a new generation time budget. Existing project files and completed work are preserved and checks will run again.' })
+    io.emit({ kind: 'feed', tone: 'note', line: 'Started a new generation attempt budget. Existing project files and completed work are preserved and checks will run again.' })
   }
   const result = await runAgentHarness({
     spec: stored.spec,
@@ -791,7 +799,7 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
     if (message.type === 'result') {
       const settle = pending.get(message.id)
       trace(message.id, settle ? `result received (${Buffer.byteLength(line)} bytes; ${message.text.length} characters)` : `late or unmatched result ignored (pending IDs ${[...pending.keys()].join(',') || 'none'})`)
-      settle?.({ ok: message.ok, text: message.text, ...(message.code ? { code: message.code } : {}) })
+      settle?.({ ok: message.ok, text: message.text, ...(message.code ? { code: message.code } : {}), ...(typeof message.changed === 'boolean' ? { changed: message.changed } : {}) })
     } else if (message.type === 'cancel') {
       cancel()
     } else if (message.type === 'answer') {
@@ -849,7 +857,8 @@ export function stdioSession(complete: CompleteTurn, blueprint: string, target: 
       write({ type: 'event', event: { ...event, target, blueprint } })
     },
     call(name, input, wait?: { deadlineMs: number }) {
-      if (cancelled) return Promise.resolve({ ok: false, code: 'failed', text: 'Generation stopped.' })
+      const cleanup = name === 'browser' && input.action === 'stop'
+      if (cancelled && !cleanup) return Promise.resolve({ ok: false, code: 'failed', text: 'Generation stopped.' })
       const id = String(++seq)
       const settings = generationWaitSettings()
       const cap = LOCAL_FILE_TOOLS.has(name) ? settings.localToolMs : name === 'browser' && input.action === 'stop' ? settings.cleanupMs : name === 'shell' || name === 'run_command' ? settings.shellMs : name === 'browser' ? settings.browserMs : settings.toolMs

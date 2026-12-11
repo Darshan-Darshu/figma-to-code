@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { GoogleGenAI } from '@google/genai'
-import type { AgentMessage, ToolDefinition } from '../../shared/generation/agent-tools.ts'
+import { compactMessages, type AgentMessage, type ToolDefinition } from '../../shared/generation/agent-tools.ts'
 import { designAssetUrl } from '../figma/design-url.ts'
 import { completeAgentTurn, completePlanningAgentTurn, completeGenerationTurn, completeJson, completePlanDraft, describeFrameImage, judgeScreenshot, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './ollama.ts'
 import { setVertexClientFactoryForTesting } from './vertex.ts'
@@ -97,6 +97,29 @@ describe('Vertex AI provider', () => {
     assert.equal(result.failed, true)
     assert.equal(result.toolCalls.length, 0)
     assert.match(result.message ?? '', /unsupported streamed argument path/)
+  })
+
+  it('keeps generation multi-call batches valid after repeated compaction', async (context) => {
+    let requests = 0
+    useCloud(context, { generateContentStream: async function* () {
+      requests += 1
+      yield { candidates: [{ content: { parts: [{ text: 'Continue implementation.' }] } }] }
+    } })
+    let messages: AgentMessage[] = [{ role: 'system', content: 'Implement the approved task.' }]
+    for (let batch = 0; batch < 12; batch += 1) {
+      const toolCalls = Array.from({ length: 3 }, (_, position) => ({
+        id: `batch-${batch}-${position}`, name: 'read_file', arguments: { path: `src/file-${position}.tsx` }, thoughtSignature: `signature-${batch}-${position}`
+      }))
+      messages.push({ role: 'assistant', content: '', toolCalls })
+      messages.push(...toolCalls.map((call) => ({ role: 'tool' as const, name: call.name, toolCallId: call.id, content: 'source'.repeat(100) })))
+    }
+    for (let pass = 0; pass < 3; pass += 1) {
+      messages = compactMessages(messages, 100)
+      const result = await completeAgentTurn(messages, [])
+      assert.equal(result.failed, undefined, result.message)
+    }
+    assert.equal(requests, 3)
+    assert.ok(messages.some((message) => message.toolCalls?.some((call) => call.id === 'batch-11-2')))
   })
 
   it('preserves separate same-name calls, merges only explicit-ID fragments, and batches matching results', async (context) => {

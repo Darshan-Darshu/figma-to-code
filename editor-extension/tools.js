@@ -29,7 +29,13 @@ async function executeTool(vscode, folder, blueprint, request, signal) {
     if (request.name === 'diagnostics') return tag(await diagnostics(vscode, folder, input.paths))
     if (request.name === 'shell') return tag(await runShell(vscode, folder, blueprint, input, signal))
     if (request.name === 'ensure_dir') return tag(ensureDir(folder, input.path))
-    if (request.name === 'browser') return tag(await browser.act(vscode, folder, input))
+    if (request.name === 'browser') {
+      if (input.action === 'start') {
+        const config = JSON.parse(fs.readFileSync(path.join(blueprint, 'generation', 'generation-config.json'), 'utf8'))
+        return tag(await browser.act(vscode, folder, { ...input, framework: config.framework }, signal))
+      }
+      return tag(await browser.act(vscode, folder, input, signal))
+    }
     if (request.name === 'git_commit') return tag(await commit(folder, input))
     return tag({ ok: false, text: 'Unknown tool.' })
   } catch (error) {
@@ -52,7 +58,7 @@ function tag(result) {
 function readFile(folder, relative, startLine, endLine) {
   if (reviewAgentPath(folder, relative)) return { ok: false, text: `Rejected ${relative}.` }
   const file = path.resolve(folder, relative)
-  if (!fs.existsSync(file)) return { ok: true, text: '' }
+  if (!fs.existsSync(file)) return { ok: false, code: 'not_found', text: `File not found: ${relative}.` }
   const text = fs.readFileSync(file, 'utf8')
   const start = Number(startLine)
   const end = Number(endLine)
@@ -104,8 +110,11 @@ async function editFile(vscode, folder, input, signal) {
   if (rejection) return { ok: false, text: rejection }
   const file = vscode.Uri.file(path.join(folder, input.path))
   const edit = new vscode.WorkspaceEdit()
+  let before
   try {
     const document = await vscode.workspace.openTextDocument(file)
+    before = document.getText()
+    if (before === (input.contents || '') && !document.isDirty) return { ok: true, changed: false, text: `No content change in ${input.path}.` }
     const full = new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length))
     edit.replace(file, full, input.contents || '')
   } catch {
@@ -124,7 +133,8 @@ async function editFile(vscode, folder, input, signal) {
     const document = await vscode.workspace.openTextDocument(file)
     await vscode.window.showTextDocument(document, { preview: false, viewColumn: vscode.ViewColumn.One })
   }
-  return { ok: true, text: `Wrote ${input.path}.` }
+  if (written.getText() !== (input.contents || '')) return { ok: false, changed: false, text: `The saved content did not match the requested edit in ${input.path}.` }
+  return { ok: true, changed: before === undefined || before !== written.getText(), text: `Wrote ${input.path}.` }
 }
 
 async function applyPatch(vscode, folder, input, signal) {

@@ -359,7 +359,7 @@ function planSections(body: string): { title: string; text: string; depth: numbe
 }
 
 const TEST_FILE = /\.(?:test|spec)\.tsx?$/
-const SOURCE_FILE = /^(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]+$/
+const SOURCE_FILE = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?:[\w.@()[\]-]+\/)*[\w.@()[\]-]+\.[A-Za-z0-9]+$/
 
 function isBehaviorPlan(body: string): boolean {
   return planSections(body).some((block) => block.depth === 2 && /^behavior\s+\S+/i.test(block.title))
@@ -387,7 +387,7 @@ function splitIds(value: string): string[] {
 }
 
 function listedFiles(section: string): string[] {
-  return [...new Set(splitIds(labeled(section, 'Files')).filter((item) => SOURCE_FILE.test(item)))]
+  return [...new Set(splitIds(labeled(section, 'Files')))]
 }
 
 function decisionEntries(body: string): { id: string; statement: string }[] | { error: string } {
@@ -461,6 +461,8 @@ function analyzeBehaviorPlan(body: string, todos: ParsedTodo[]): { todos: Cursor
     const use = labeled(section, 'Use')
     const goal = labeled(section, 'Goal')
     const files = listedFiles(section)
+    const invalidFile = files.find((file) => !SOURCE_FILE.test(file))
+    if (invalidFile) return { error: `Todo ${todo.id} has an invalid Files path: ${invalidFile}.` }
     if (!use || !goal) return { error: `Todo ${todo.id} needs Use and Goal.` }
     if (files.length < 1 || files.length > 2 || TEST_FILE.test(files[0] ?? '') || (files.length === 2 && !TEST_FILE.test(files[1] ?? ''))) return { error: `Todo ${todo.id} needs one source file and an optional test file.` }
     const behavior = behaviors.find((item) => item.id === behaviorId)!
@@ -551,7 +553,9 @@ function parseValidationLine(line: string): PlanCheck | { error: string } {
   const filesMatch = body.match(/^(.*?)(?:\.\s+|\s+)Files:\s*(.+)$/i)
   if (filesMatch) {
     body = (filesMatch[1] ?? '').trim().replace(/\.$/, '').trim()
-    files = [...new Set((filesMatch[2] ?? '').split(',').map((item) => item.trim()).filter((item) => SOURCE_FILE.test(item)))]
+    files = [...new Set((filesMatch[2] ?? '').split(',').map((item) => item.trim()))]
+    const invalidFile = files.find((file) => !SOURCE_FILE.test(file))
+    if (invalidFile) return { error: `Invalid validation Files path: ${invalidFile}.` }
   }
   const decisionMatch = body.match(/^(.*?)(?:\.\s+|\s+)Decision:\s*([A-Za-z0-9_-]+)\s*\.?$/i)
   if (decisionMatch) {
@@ -608,6 +612,10 @@ export function cursorPlanError(markdown: string): string | null {
   } else {
     const mapped = taskSections(parsed.body, parsed.todos)
     if ('error' in mapped) return mapped.error
+    for (const step of mapped.steps) {
+      const invalidFile = listedFiles(step.text).find((file) => !SOURCE_FILE.test(file))
+      if (invalidFile) return `Invalid Files path: ${invalidFile}.`
+    }
   }
   const validation = readPlanValidation(markdown)
   if ('error' in validation) return validation.error

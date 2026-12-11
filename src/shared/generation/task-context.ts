@@ -26,6 +26,7 @@ export function todoContextMessage(
     ? [
         'Read docs/specs/design-specification.md for the design idea.',
         `Call get_screen, get_nodes, get_tokens, and read_region only for ${todo.screenIds.join(', ')}. A cited screen unlocks that screen's sections and tokens.`,
+        'Use get_nodes with depth 2 and an exact component parentId for its labels, layout and style references. Follow explicit next offsets. Batch independent token categories or sibling reads in one response, then read the owned source and implement; do not explore one sibling per turn.',
         'Call report_phase when every file in Files has been written. The harness does not run Check: lines or measure this screen until final Validation.'
       ]
     : ['Do not call get_screen, get_nodes, get_tokens, read_region, or measure_screen. Call report_phase when the files for this todo are written.']

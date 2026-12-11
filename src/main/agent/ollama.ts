@@ -458,7 +458,8 @@ async function readAgentStream(response: Response, signal: AbortSignal, onBytes:
   const decoder = new TextDecoder()
   let buffer = ''
   let content = ''
-  let toolCalls: AgentToolCall[] = []
+  const toolCalls: AgentToolCall[] = []
+  const callIndices = new Map<string, number>()
   let usage: AgentTurn['usage']
   const take = (line: string) => {
     const trimmed = line.trim()
@@ -474,8 +475,21 @@ async function readAgentStream(response: Response, signal: AbortSignal, onBytes:
       }
       if (!isRecord(payload.message)) return
       if (typeof payload.message.content === 'string') content += payload.message.content
-      const calls = parseAgentToolCalls(payload.message)
-      if (calls.length > 0) toolCalls = calls
+      if (Array.isArray(payload.message.tool_calls)) for (const raw of payload.message.tool_calls) {
+        const call = parseAgentToolCalls({ tool_calls: [raw] })[0]
+        if (!call || !isRecord(raw)) continue
+        const fn = isRecord(raw.function) ? raw.function : raw
+        const identity = typeof raw.id === 'string' ? `id:${raw.id}` : typeof fn.index === 'number' ? `index:${fn.index}` : ''
+        const previous = identity ? callIndices.get(identity) : undefined
+        if (previous !== undefined) {
+          const prior = toolCalls[previous]!
+          toolCalls[previous] = { ...call, id: prior.id, arguments: { ...prior.arguments, ...call.arguments } }
+        } else {
+          if (typeof raw.id !== 'string') call.id = `ollama-call-${toolCalls.length + 1}`
+          if (identity) callIndices.set(identity, toolCalls.length)
+          toolCalls.push(call)
+        }
+      }
     } catch {
       // A partial line is completed by the next chunk.
     }

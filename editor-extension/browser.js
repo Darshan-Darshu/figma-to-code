@@ -13,11 +13,12 @@ let runtimeErrors = []
 let mirror
 let editor
 let pageFactory
+let browserGeneration = 0
+let mockRouter
 
 function reset() {
-  if (mirror?.detach) void mirror.detach().catch(() => undefined)
-  browser = null
-  page = null
+  if (appTerminal) appTerminal.dispose()
+  void closeBrowser()
   appTerminal = null
   runtimeErrors = []
   mirror = null
@@ -29,21 +30,28 @@ function setPageFactory(factory) {
   pageFactory = factory
 }
 
-async function act(vscode, folder, input) {
+async function act(vscode, folder, input, signal) {
   const rejection = reviewBrowser(input)
   if (rejection) return { ok: false, text: rejection }
+  const cleanup = input.action === 'stop'
+  if (!cleanup && signal?.aborted) return { ok: false, text: 'Generation stopped.' }
+  const abort = () => reset()
+  if (!cleanup) signal?.addEventListener('abort', abort, { once: true })
   try {
     return await perform(vscode, folder, input)
   } catch (error) {
     return { ok: false, text: error instanceof Error ? error.message.split('\n')[0] : 'The browser action failed.' }
-  }
+  } finally { signal?.removeEventListener('abort', abort) }
 }
 
 async function perform(vscode, folder, input) {
   if (input.action === 'start') {
+    const generation = browserGeneration
     beginLiveView(vscode)
-    if (await portOpen(5173)) return appTerminal && path.resolve(appTerminal.creationOptions.cwd) === path.resolve(folder) ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'Port 5173 is occupied by an unverified server. Stop it before verification.' }
-    const started = await startApp(vscode, folder)
+    const open = await portOpen(5173)
+    if (generation !== browserGeneration) return { ok: false, text: 'Generation stopped.' }
+    if (open) return appTerminal && path.resolve(appTerminal.creationOptions.cwd) === path.resolve(folder) ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'Port 5173 is occupied by an unverified server. Stop it before verification.' }
+    const started = await startApp(vscode, folder, input.framework || 'react')
     return started ? { ok: true, text: 'The dev server is running.' } : { ok: false, text: 'The dev server did not start.' }
   }
   if (input.action === 'stop') {
@@ -60,6 +68,22 @@ async function perform(vscode, folder, input) {
   const ready = await ensurePage(vscode)
   if (!ready.ok) return ready
   if (input.action === 'open') {
+    if (input.responses) {
+      const responses = JSON.parse(input.responses)
+      if (responses.some((response) => !response.available)) return { ok: false, text: 'Infrastructure verification failed: an approved API response example is required for browser verification.' }
+      if (mockRouter) await page.unroute('**/*', mockRouter)
+      mockRouter = async (route) => {
+        const request = route.request()
+        const url = new URL(request.url())
+        const response = responses.find((item) => item.method === request.method() && matchRequestPath(item.path, url.pathname))
+        if (!response) {
+          if (['fetch', 'xhr'].includes(request.resourceType()) || !['GET', 'HEAD'].includes(request.method()) || (request.resourceType() === 'document' && url.origin !== 'http://127.0.0.1:5173')) return route.abort('blockedbyclient')
+          return route.continue()
+        }
+        return route.fulfill({ status: response.status, contentType: 'application/json', headers: { 'Access-Control-Allow-Origin': '*' }, body: response.body === undefined ? '' : JSON.stringify(response.body) })
+      }
+      await page.route('**/*', mockRouter)
+    }
     const width = Number(input.width)
     const height = Number(input.height)
     if (width > 0 && height > 0) await page.setViewportSize({ width: Math.round(width), height: Math.round(height) })
@@ -78,7 +102,17 @@ async function perform(vscode, folder, input) {
   if (input.action === 'value') return { ok: true, text: await page.locator(input.selector).inputValue() }
   if (input.action === 'click') {
     const before = page.url()
-    await page.click(input.selector)
+    if (input.requestMethod) {
+      const fields = JSON.parse(input.requestFields || '[]')
+      let requestPath = input.requestPath
+      for (const field of fields) if (field.path.startsWith('path.')) requestPath = requestPath.replace(`{${field.path.slice(5)}}`, encodeURIComponent(field.value))
+      const [request] = await Promise.all([
+        page.waitForRequest((request) => request.method() === input.requestMethod && matchRequestPath(requestPath, new URL(request.url()).pathname), { timeout: 10_000 }),
+        page.click(input.selector)
+      ])
+      const issue = requestFieldIssue(request, fields)
+      if (issue) return { ok: false, text: issue }
+    } else await page.click(input.selector)
     await page.waitForURL((url) => url.href !== before, { timeout: 3000 }).catch(() => undefined)
     return { ok: true, text: page.url() }
   }
@@ -96,6 +130,27 @@ async function perform(vscode, folder, input) {
   }
   if (input.action === 'measure') return measurePage(input)
   return { ok: false, text: 'Rejected browser action.' }
+}
+
+function requestFieldIssue(request, fields) {
+  const url = new URL(request.url())
+  let body
+  try { body = request.postDataJSON() } catch { body = null }
+  for (const field of fields) {
+    const [location, ...parts] = field.path.split('.')
+    if (location === 'path') continue
+    const actual = location === 'query' ? url.searchParams.get(parts.join('.'))
+      : location === 'body' ? parts.reduce((value, part) => value && typeof value === 'object' && Object.hasOwn(value, part) ? value[part] : undefined, body) : undefined
+    if (location !== 'body' && location !== 'query') return `Request mapping ${field.path} cannot be verified automatically.`
+    if (String(actual) !== String(field.value)) return `The API request did not contain the expected value for ${field.path}.`
+  }
+  return null
+}
+
+function matchRequestPath(template, pathname) {
+  const expected = template.split('/')
+  const actual = pathname.split('/')
+  return expected.length === actual.length && expected.every((part, index) => /^\{[^{}]+\}$/.test(part) ? actual[index].length > 0 : part === actual[index])
 }
 
 async function measurePage(input) {
@@ -165,12 +220,20 @@ async function runTerminal(vscode, cwd, name, command, args, logsDir, signal) {
   } finally { listener?.dispose() }
 }
 
-function startApp(vscode, cwd) {
+function appCommand(framework) {
+  if (framework === 'next') return 'npm run dev -- --hostname 127.0.0.1 --port 5173'
+  if (framework === 'angular') return 'npm run start -- --host 127.0.0.1 --port 5173'
+  if (framework === 'react' || framework === 'vue') return 'npm run dev -- --host 127.0.0.1 --port 5173 --strictPort'
+  throw new Error('The approved framework has no registered dev-server command.')
+}
+
+function startApp(vscode, cwd, framework = 'react') {
+  const command = appCommand(framework)
   appTerminal = vscode.window.createTerminal({
     name: 'App',
     cwd,
     shellPath: '/bin/bash',
-    shellArgs: ['-lc', withNode('npm run dev -- --host 127.0.0.1 --port 5173 --strictPort')]
+    shellArgs: ['-lc', withNode(command)]
   })
   appTerminal.show(true)
   return waitForPort(5173, 60_000)
@@ -197,6 +260,7 @@ function revealLive(vscode, activePage) {
 }
 
 async function ensurePage(vscode) {
+  let generation = browserGeneration
   if (vscode) editor = vscode
   if (page) {
     revealLive(vscode, page)
@@ -215,37 +279,51 @@ async function ensurePage(vscode) {
   ]
   let last = 'Playwright could not start.'
   for (const launch of launches) {
+    let launched
     try {
-      browser = await launch()
-      page = await browser.newPage({ deviceScaleFactor: 1, reducedMotion: 'reduce' })
+      launched = await launch()
+      if (generation !== browserGeneration) { await launched.close(); return { ok: false, text: 'Generation stopped.' } }
+      const created = await launched.newPage({ deviceScaleFactor: 1, reducedMotion: 'reduce', serviceWorkers: 'block' })
+      if (generation !== browserGeneration) { await launched.close(); return { ok: false, text: 'Generation stopped.' } }
+      browser = launched
+      page = created
       collectRuntimeErrors(page, runtimeErrors)
       page.setDefaultTimeout(15000)
       await startMirror(vscode, page)
+      if (generation !== browserGeneration) return { ok: false, text: 'Generation stopped.' }
       return { ok: true, text: 'ready' }
     } catch (error) {
+      if (generation !== browserGeneration) { await launched?.close().catch(() => undefined); return { ok: false, text: 'Generation stopped.' } }
       last = error instanceof Error ? error.message.split('\n')[0] : last
+      if (launched && browser !== launched) await launched.close().catch(() => undefined)
       await closeBrowser()
+      generation = browserGeneration
     }
   }
   return { ok: false, text: last }
 }
 
 async function adoptPage(vscode, factory) {
+  const generation = browserGeneration
   try {
     const created = await factory()
+    if (generation !== browserGeneration) { await created.browser?.close(); return { ok: false, text: 'Generation stopped.' } }
     browser = created.browser || { async close() {} }
     page = created.page || created
     collectRuntimeErrors(page, runtimeErrors)
     if (page.setDefaultTimeout) page.setDefaultTimeout(15000)
     await startMirror(vscode, page)
+    if (generation !== browserGeneration) return { ok: false, text: 'Generation stopped.' }
     return { ok: true, text: 'ready' }
   } catch (error) {
+    if (generation !== browserGeneration) return { ok: false, text: 'Generation stopped.' }
     await closeBrowser()
     return { ok: false, text: error instanceof Error ? error.message.split('\n')[0] : 'Playwright could not start.' }
   }
 }
 
 async function startMirror(vscode, activePage) {
+  const generation = browserGeneration
   let view
   let session
   try {
@@ -253,6 +331,7 @@ async function startMirror(vscode, activePage) {
     const current = typeof activePage.url === 'function' ? activePage.url() : ''
     view.show(current && current !== 'about:blank' ? current : 'Starting the app')
     session = await activePage.context().newCDPSession(activePage)
+    if (generation !== browserGeneration) { await session.detach?.(); return }
     mirror = session
     session.on('Page.screencastFrame', (frame) => {
       try { view.frame(frame.data) } catch { /* a dropped frame does not stop validation */ }
@@ -276,6 +355,8 @@ async function startMirror(vscode, activePage) {
 }
 
 async function closeBrowser() {
+  browserGeneration += 1
+  mockRouter = null
   const current = browser
   const session = mirror
   browser = null
@@ -374,10 +455,12 @@ function portOpen(port) {
 
 function waitForPort(port, timeout) {
   const start = Date.now()
+  const generation = browserGeneration
   return new Promise((resolve) => {
     const tick = () => {
       portOpen(port).then((open) => {
-        if (open) resolve(true)
+        if (generation !== browserGeneration) resolve(false)
+        else if (open) resolve(true)
         else if (Date.now() - start > timeout) resolve(false)
         else setTimeout(tick, 250)
       })
@@ -419,4 +502,4 @@ function collectRuntimeErrors(activePage, errors) {
   activePage.on('requestfailed', (request) => record('requestfailed', `${request.method()} ${new URL(request.url()).pathname}`))
 }
 
-module.exports = { act, beginLiveView, closeBrowser, collectRuntimeErrors, commandResultText, gitCommit, prepareCapture, reset, runTerminal, setPageFactory, startApp, visible }
+module.exports = { act, appCommand, beginLiveView, closeBrowser, collectRuntimeErrors, commandResultText, gitCommit, prepareCapture, requestFieldIssue, reset, runTerminal, setPageFactory, startApp, visible }

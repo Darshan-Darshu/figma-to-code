@@ -72,6 +72,7 @@ describe('bugs panel', () => {
       fs.writeFileSync(path.join(folder, '.figma-plan.json'), JSON.stringify({ artifactId: 'approved' }))
       for (const saved of [
         { agentBudgetArtifactId: 'approved', agentBudgetExhausted: true, blocked: { taskId: 'api', reason: 'Time budget exhausted.' } },
+        { agentBudgetArtifactId: 'approved', agentTaskProgress: { taskId: 'api', stopReason: 'nonprogress', turns: 8, reads: 8 }, blocked: { taskId: 'api', reason: 'No implementation allowance remains.' } },
         { agentBudgetArtifactId: 'old', blocked: { taskId: 'api', reason: 'Old artifact.' } }
       ]) {
         fs.writeFileSync(path.join(folder, 'generation-state.json'), JSON.stringify({ ...saved, agentTodos: { api: { title: 'Implement API', stage: 'blocked' } } }))
@@ -84,6 +85,68 @@ describe('bugs panel', () => {
         panel.start()
         assert.equal(panel.child, null)
       }
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
+  for (const stopReason of ['preparation', 'information_missing', 'verification_unavailable']) it(`keeps ${stopReason} recovery retryable after reopen`, () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-retry-restore-'))
+    try {
+      fs.writeFileSync(path.join(folder, '.figma-plan.json'), JSON.stringify({ artifactId: 'approved' }))
+      fs.writeFileSync(path.join(folder, 'generation-state.json'), JSON.stringify({ agentBudgetArtifactId: 'approved', blocked: { taskId: 'api', reason: 'Missing required evidence.' }, agentTaskProgress: { taskId: 'api', stopReason, turns: 2, reads: 1 }, agentTodos: { api: { title: 'Implement API', stage: 'blocked' } } }))
+      const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+      const page = webview()
+      panel.resolveWebviewView({ webview: page })
+      assert.match(page.htmlText, /data-action="retry"/)
+      assert.doesNotMatch(page.htmlText, /data-action="restart"/)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
+  it('keeps live nonprogress Restart after CLI close and accepts only the current run action', () => {
+    const starts = []
+    const panel = createGenerationPanel({
+      vscode: { window: { showErrorMessage() {} }, commands: { executeCommand() {} } },
+      workspaceFolder: () => '/proj', blueprintDir: () => '/blue', planWritten: () => true,
+      runPlan: () => ({ status: { canBuild: true, approved: true, approvedFolder: '/proj' } }),
+      spawnRun: (...args) => { starts.push(args.at(-1)); return { cancel() {}, result() {}, stop() {} } }
+    })
+    const page = webview()
+    panel.resolveWebviewView({ webview: page })
+    panel.folder = '/proj'
+    panel.runId = 7
+    panel.child = { cancel() {} }
+    panel.onLine(JSON.stringify({ type: 'event', event: { kind: 'status', mode: 'blocked', label: 'Blocked', restartRequired: true, budgetExhausted: false } }))
+    panel.onClose(1, 'No implementation allowance remains.')
+    assert.match(page.htmlText, /data-action="restart"/)
+    assert.doesNotMatch(page.htmlText, /data-action="retry"/)
+    panel.onMessage({ command: 'restart', runId: 6 })
+    panel.onMessage({ command: 'retry', runId: 7 })
+    assert.deepEqual(starts, [])
+    panel.onMessage({ command: 'restart', runId: 7 })
+    assert.deepEqual(starts, [true])
+  })
+
+  it('forwards authoritative no-change editor evidence to the CLI child', async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-mutation-evidence-'))
+    const results = []
+    const panel = createGenerationPanel({
+      vscode: {
+        Uri: { file: (file) => file }, WorkspaceEdit: class {},
+        workspace: { openTextDocument: async () => ({ getText: () => 'existing content', isDirty: false }) },
+        window: { showErrorMessage() {} }
+      }, workspaceFolder: () => folder
+    })
+    panel.folder = folder
+    panel.blueprint = '/blue'
+    panel.child = { result: (...args) => { results.push(args); return true } }
+    try {
+      fs.mkdirSync(path.join(folder, 'src'))
+      fs.writeFileSync(path.join(folder, 'src/App.tsx'), 'existing content')
+      panel.onLine(JSON.stringify({ type: 'tool', id: 'unchanged', name: 'edit_file', input: { path: 'src/App.tsx', allow: 'src/App.tsx', contents: 'existing content' } }))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(results.length, 1)
+      assert.equal(results[0][0], 'unchanged')
+      assert.equal(results[0][1], true)
+      assert.equal(results[0][4], false)
     } finally { fs.rmSync(folder, { recursive: true, force: true }) }
   })
 
@@ -118,7 +181,7 @@ describe('bugs panel', () => {
     } finally { fs.rmSync(folder, { recursive: true, force: true }) }
   })
 
-  it('rejects stale generation actions and blocks replacement until an aborted edit settles', async () => {
+  for (const stopFirst of [true, false]) it(`rejects stale generation actions and aborts edits after ${stopFirst ? 'Stop' : 'an unexpected CLI exit'}`, async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-stop-'))
     fs.mkdirSync(path.join(folder, 'src'))
     fs.writeFileSync(path.join(folder, 'src/App.tsx'), 'initial')
@@ -141,8 +204,8 @@ describe('bugs panel', () => {
       assert.equal(starts, 1)
       panel.onLine(JSON.stringify({ type: 'tool', id: 'write', name: 'edit_file', input: { path: 'src/App.tsx', scope: 'agent', old_string: 'initial', new_string: 'changed' } }))
       assert.equal(panel.pendingTools.size, 1)
-      panel.stop()
-      panel.onClose(0, '')
+      if (stopFirst) panel.stop()
+      panel.onClose(stopFirst ? 0 : 1, '')
       panel.start()
       assert.equal(starts, 1)
       assert.equal(panel.state.label, 'Waiting for cancelled tools to finish')

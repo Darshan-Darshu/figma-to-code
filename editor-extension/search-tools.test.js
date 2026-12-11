@@ -6,6 +6,35 @@ const { describe, it } = require('node:test')
 const { executeTool, globFiles, grepRepo, readFile, writeNewFile } = require('./tools')
 
 describe('agent search tools', () => {
+  for (const scenario of ['unchanged', 'changed', 'save-failed']) it(`reports actual editor save evidence: ${scenario}`, async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-save-evidence-'))
+    const relative = 'src/evidence.ts'
+    const file = path.join(folder, relative)
+    let text = 'existing content'
+    let dirty = false
+    let edits = 0
+    const document = {
+      getText: () => text, positionAt: (offset) => offset,
+      get isDirty() { return dirty },
+      async save() { if (scenario === 'save-failed') return false; fs.writeFileSync(file, text); dirty = false; return true }
+    }
+    const vscode = {
+      Uri: { file: (value) => value }, Range: class {}, ViewColumn: { One: 1 },
+      WorkspaceEdit: class { replace(_file, _range, contents) { this.contents = contents } },
+      workspace: { openTextDocument: async () => document, applyEdit: async (edit) => { edits += 1; text = edit.contents; dirty = true; return true } },
+      window: { showTextDocument: async () => {} }
+    }
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, text)
+      const result = await executeTool(vscode, folder, '/blue', { name: 'edit_file', input: { path: relative, allow: relative, contents: scenario === 'unchanged' ? text : 'corrected content' } })
+      assert.equal(result.ok, scenario !== 'save-failed')
+      assert.equal(result.changed === true, scenario === 'changed')
+      assert.equal(edits, scenario === 'unchanged' ? 0 : 1)
+      assert.equal(fs.readFileSync(file, 'utf8'), scenario === 'changed' ? 'corrected content' : 'existing content')
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
   it('reports a missing approved test script without running a terminal or claiming a pass', async () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-command-readiness-'))
     const blueprint = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-command-blueprint-'))
@@ -65,6 +94,9 @@ describe('agent search tools', () => {
       const missing = await executeTool(null, folder, '/blue', { name: 'read_file', input: { path: 'missing.md', format: 'page' } })
       assert.equal(missing.code, 'not_found')
       assert.equal(missing.ok, false)
+      const ordinaryMissing = await executeTool(null, folder, '/blue', { name: 'read_file', input: { path: 'missing.md' } })
+      assert.equal(ordinaryMissing.code, 'not_found')
+      assert.equal(ordinaryMissing.ok, false)
     } finally { fs.rmSync(folder, { recursive: true, force: true }) }
   })
 

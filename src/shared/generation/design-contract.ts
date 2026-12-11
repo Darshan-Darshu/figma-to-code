@@ -247,6 +247,34 @@ export function contractLevel(contract: DesignContract, parentId = ''): string |
   return levelText(contract, root, children)
 }
 
+export function contractLevelPage(contract: DesignContract, parentId: string, offset: number): { parentId: string; depth: number; frame: string; offset: number; total: number; next: number | null; nodes: string[] } | { error: string } {
+  const root = parentId ? contract.nodes.find((node) => node.nodeId === parentId || node.className === parentId) : undefined
+  if (!root) return { error: 'A two-level read requires an exact known component parentId; list the top sections first.' }
+  const selected: ContractNode[] = [root]
+  const seen = new Set([root.nodeId])
+  let parents = [root]
+  for (let depth = 0; depth < 2; depth += 1) {
+    const ids = new Set(parents.map((node) => node.nodeId))
+    parents = contract.nodes.filter((node) => ids.has(node.parentId ?? '') && !seen.has(node.nodeId) && shownChild(contract, node))
+    for (const node of parents) { seen.add(node.nodeId); selected.push(node) }
+  }
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > selected.length) return { error: 'Invalid component evidence offset.' }
+  const page = { parentId: root.nodeId, depth: 2, frame: `${contract.frame.width}x${contract.frame.height}`, offset, total: selected.length, next: null as number | null, nodes: [] as string[] }
+  for (const node of selected.slice(offset, offset + 40)) {
+    const line = levelLine(contract, node)
+    page.nodes.push(line)
+    const next = offset + page.nodes.length
+    page.next = next < selected.length ? next : null
+    if (JSON.stringify(page).length > 12000) {
+      page.nodes.pop()
+      if (page.nodes.length === 0) return { error: `Component evidence for ${node.nodeId} exceeds the page budget. Read a narrower node with read_region.` }
+      page.next = offset + page.nodes.length
+      break
+    }
+  }
+  return page
+}
+
 export function levelNodeIds(contract: DesignContract, parentId = ''): string[] | null {
   if (!parentId) {
     const sections = contract.sections.length > 0 ? contract.sections : contract.nodes.filter((node) => !node.parentId)

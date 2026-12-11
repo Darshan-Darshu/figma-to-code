@@ -57,6 +57,7 @@ class GenerationPanel {
       this.state.mode = saved.blocked ? 'blocked' : 'stopped'
       this.state.label = saved.blocked ? 'Blocked' : 'Saved progress'
       this.state.budgetExhausted = saved.agentBudgetExhausted === true || /time budget exhausted|(?:run|phase) deadline expired/i.test(saved.blocked?.reason || '')
+      this.state.restartRequired = !!saved.blocked && saved.agentTaskProgress?.taskId === saved.blocked.taskId && saved.agentTaskProgress?.stopReason === 'nonprogress'
       if (saved.blocked?.reason) this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: saved.blocked.reason })
       this.state.identity = `${folder}:${marker.artifactId || 'legacy'}`
     } catch (error) {
@@ -144,12 +145,13 @@ class GenerationPanel {
     if (message.type === 'tool' && this.child) {
       const child = this.child
       const runId = this.runId
+      const cleanup = message.name === 'browser' && message.input?.action === 'stop'
       const trace = (stage) => {
         if (this.runId !== runId) return
         this.state = applyGenerationEvent(this.state, { kind: 'trace', tone: 'tool', id: message.id, line: `Tool ${/^\d+$/.test(String(message.id)) ? message.id : 'unknown'}: ${stage}` })
       }
       trace('extension received request')
-      if (this.stopping || !sameFolder(this.folder, this.host.workspaceFolder())) {
+      if (!cleanup && (this.stopping || !sameFolder(this.folder, this.host.workspaceFolder()))) {
         trace('request rejected: stopped or workspace changed')
         void child.result(message.id, false, 'Tool request rejected because generation stopped or the workspace changed.', 'rejected')
         this.render()
@@ -161,15 +163,15 @@ class GenerationPanel {
       this.pendingTools.set(key, controller)
       const started = Date.now()
       trace('execution started')
-      const forward = async (ok, text, code) => {
-        if (this.child !== child || this.stopping || this.runId !== runId) { trace('late result ignored: child replaced or stopped'); return }
+      const forward = async (ok, text, code, changed) => {
+        if (this.child !== child || this.stopping && !cleanup || this.runId !== runId) { trace('late result ignored: child replaced or stopped'); return }
         trace(`result write started (${text.length} characters)`)
-        const sent = await child.result(message.id, ok, text, code)
+        const sent = await child.result(message.id, ok, text, code, changed)
         trace(sent === false ? 'result write failed: child input closed' : 'result write completed')
       }
       void executeTool(this.host.vscode, this.folder, this.blueprint, message, controller.signal).then(async (result) => {
         trace(`execution completed: ${result.code || (result.ok ? 'ok' : 'failed')} after ${Date.now() - started}ms`)
-        await forward(result.ok === true, result.text || '', result.code || '')
+        await forward(result.ok === true, result.text || '', result.code || '', result.changed)
       }).catch((error) => {
         trace('execution or result write failed')
         return forward(false, error.message, 'crash').catch(() => trace('error result write failed'))
@@ -185,6 +187,7 @@ class GenerationPanel {
       this.render()
     }
     for (const controller of this.pendingTools.values()) controller.abort()
+    resetTools()
     this.child?.cancel()
   }
 
@@ -200,6 +203,8 @@ class GenerationPanel {
   }
 
   onClose(code, stderr) {
+    for (const controller of this.pendingTools.values()) controller.abort()
+    resetTools()
     this.child = null
     const detail = String(stderr || '').trim()
     if (code !== 0 && detail && !this.state.feed.some((entry) => entry.line.includes(detail))) this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: detail })
@@ -266,9 +271,9 @@ function spawnRun(blueprint, folder, onLine, onClose, restart = false) {
   child.on('error', (error) => onClose(1, error.message))
   child.on('close', (code) => onClose(code ?? 1, stderr))
   return {
-    result(id, ok, text, code) {
+    result(id, ok, text, code, changed) {
       if (child.exitCode !== null || child.stdin.destroyed || child.stdin.writableEnded) return Promise.resolve(false)
-      return new Promise((resolve) => child.stdin.write(`${JSON.stringify({ type: 'result', id, ok, text, ...(code ? { code } : {}) })}\n`, (error) => resolve(!error)))
+      return new Promise((resolve) => child.stdin.write(`${JSON.stringify({ type: 'result', id, ok, text, ...(code ? { code } : {}), ...(typeof changed === 'boolean' ? { changed } : {}) })}\n`, (error) => resolve(!error)))
     },
     cancel() {
       if (child.exitCode !== null || child.stdin.destroyed) return

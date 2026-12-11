@@ -1,13 +1,17 @@
-import type { CheckResult, SpecField, SpecScreen } from './types.js'
+import type { CheckResult, SpecField, SpecOperation, SpecScreen } from './types.js'
 import { regionNames } from './regions.js'
 
 export interface BrowserStep {
-  action: 'open' | 'fill' | 'check' | 'checked' | 'value' | 'click' | 'url' | 'text' | 'visible' | 'screenshot'
+  action: 'open' | 'reset' | 'fill' | 'check' | 'checked' | 'value' | 'click' | 'url' | 'text' | 'visible' | 'screenshot'
   url?: string
   selector?: string
   value?: string
   path?: string
   expect?: string
+  requestMethod?: string
+  requestPath?: string
+  requestFields?: string
+  responses?: string
 }
 
 export function diagnosticGate(baseline: string, current: string): CheckResult {
@@ -17,9 +21,20 @@ export function diagnosticGate(baseline: string, current: string): CheckResult {
   return { id: 'diagnostics', passed: false, detail: added.map((entry) => entry.text).join('\n') }
 }
 
-export function browserScript(screen: SpecScreen, capture: 'default' | 'after-actions' = 'after-actions'): BrowserStep[] {
+export function browserScript(screen: SpecScreen, capture: 'default' | 'after-actions' = 'after-actions', operations?: SpecOperation[]): BrowserStep[] {
   const route = screen.route?.startsWith('/') ? screen.route : '/'
-  const steps: BrowserStep[] = [{ action: 'open', url: `http://127.0.0.1:5173${route}` }]
+  const operationIds = new Set([...screen.actions.flatMap((action) => action.call ? [action.call.operationId] : []), ...(screen.queries ?? []).map((query) => query.operationId)])
+  const fixtures = (failedOperation = '') => JSON.stringify([...operationIds].map((id) => {
+    const operation = operations?.find((item) => item.id === id)
+    if (!operation) return { available: false }
+    const failed = failedOperation === id
+    const example = operation.contract?.examples.find((item) => item.status !== undefined && (failed ? item.status >= 400 && item.status < 600 : item.status >= 200 && item.status < 300) && item.responseBody !== undefined)
+    const status = example?.status ?? Number((failed ? operation.errorStatuses : operation.successStatuses).find((item) => (failed ? /^[45]\d\d$/ : /^2\d\d$/).test(item)))
+    const response = (failed ? operation.contract?.errorResponses : operation.contract?.successResponses)?.find((item) => Number(item.status) === status)
+    return { method: operation.method, path: operation.path, status, ...(example ? { body: example.responseBody } : {}), available: Number.isInteger(status) && (example !== undefined || (response?.schema === undefined && operation.responseFields.length === 0)) }
+  }))
+  const responses = fixtures()
+  const steps: BrowserStep[] = [{ action: 'open', url: `http://127.0.0.1:5173${route}`, ...(operations ? { responses } : {}) }]
   for (const control of screen.localControls ?? []) {
     const selector = `[data-local-control="${attr(control.nodeId)}"]`
     if (control.kind === 'text-input') {
@@ -30,15 +45,31 @@ export function browserScript(screen: SpecScreen, capture: 'default' | 'after-ac
       steps.push({ action: 'check', selector, value: 'false' }, { action: 'checked', selector, expect: 'false' })
     }
   }
-  for (const field of screen.fields) {
-    steps.push({ action: 'fill', selector: `[data-field="${attr(field.path)}"]`, value: sampleValue(field) })
+  const actions = operations ? screen.actions.length > 0 ? screen.actions : [null] : [screen.actions.find((action) => action.call) ?? screen.actions[0] ?? null]
+  const scenarios = actions.flatMap((action) => [{ action, failure: false }, ...(operations && action?.call && action.onFailure.length > 0 ? [{ action, failure: true }] : [])])
+  for (const [index, scenario] of scenarios.entries()) {
+    const { action, failure } = scenario
+    if (index > 0) steps.push({ action: 'reset' }, { action: 'open', url: `http://127.0.0.1:5173${route}`, responses: fixtures(failure ? action?.call?.operationId : '') })
+    for (const field of screen.fields) {
+      steps.push({ action: 'fill', selector: `[data-field="${attr(field.path)}"]`, value: sampleValue(field) })
+    }
+    if (action) {
+      const requestFields = action.call?.requestMap.flatMap((mapping) => {
+        const field = screen.fields.find((item) => item.path === mapping.from)
+        return field ? [{ path: mapping.to, value: sampleValue(field) }] : []
+      }) ?? []
+      steps.push({ action: 'click', selector: `[data-action="${attr(action.id)}"]`, ...(operations && action.call ? { requestMethod: action.call.method, requestPath: action.call.path, requestFields: JSON.stringify(requestFields) } : {}) })
+    }
+    const outcomes = failure ? action?.onFailure : action?.onSuccess
+    const success = outcomes?.find((step) => step.startsWith('navigate '))
+    const successRoute = success ? success.slice('navigate '.length) : ''
+    if (successRoute) steps.push({ action: 'url', expect: successRoute })
+    else {
+      const feature = operations ? outcomes?.find((step) => step.startsWith('show '))?.slice('show '.length) : undefined
+      const frame = feature ? screen.frames.find((item) => item.role === feature || item.featureName === feature) : undefined
+      steps.push({ action: 'visible', selector: frame ? `[data-node="${attr(frame.nodeId)}"]` : `[data-screen="${attr(screen.id)}"]`, expect: 'true' })
+    }
   }
-  const action = screen.actions.find((item) => item.call) ?? screen.actions[0]
-  if (action) steps.push({ action: 'click', selector: `[data-action="${attr(action.id)}"]` })
-  const success = action?.onSuccess.find((step) => step.startsWith('navigate '))
-  const successRoute = success ? success.slice('navigate '.length) : ''
-  if (successRoute) steps.push({ action: 'url', expect: successRoute })
-  else steps.push({ action: 'visible', selector: `[data-screen="${attr(screen.id)}"]`, expect: 'true' })
   const screenshot: BrowserStep = { action: 'screenshot', path: screenshotPath(screen.id) }
   if (capture === 'default') steps.splice(1, 0, { action: 'visible', selector: `[data-screen="${attr(screen.id)}"]`, expect: 'true' }, screenshot)
   else steps.push(screenshot)
