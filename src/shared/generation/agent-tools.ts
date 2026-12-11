@@ -135,9 +135,11 @@ export const AGENT_TOOLS: ToolDefinition[] = [
     outcome: stringParam('Use changed (default), unchanged for independent verification, or blocked when required evidence is missing.'),
     reason: stringParam('For blocked, identify the missing file, contract or decision and the question that must be resolved.')
   }, ['summary']),
-  tool('report_goal', 'Judge the behavior goal after reading the created files and the Decisions section. Do not edit files.', {
+  tool('report_goal', 'Judge the behavior goal after reading the created files and the Decisions section. Do not edit files. When the shell path or component name changed, pass shell and export.', {
     outcome: stringParam('pass or fail.'),
-    summary: stringParam('Why the behavior goal passed or failed.')
+    summary: stringParam('Why the behavior goal passed or failed.'),
+    shell: stringParam('Shell path that renders the screen when it differs from Architecture.'),
+    export: stringParam('Exported component name the shell renders when it differs from Architecture.')
   }, ['outcome', 'summary'])
 ]
 

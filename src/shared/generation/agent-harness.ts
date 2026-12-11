@@ -6,7 +6,7 @@ import { browserExpectMiss, browserScript, browserStepIssue, lineChange, screens
 import { generationAllowed } from './config.js'
 import { errorLocations, formatExcerpt, missedPatchExcerpt, prependExcerpts, sourceWindow } from './error-context.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
-import { readCursorPlan, readPlanValidation, readPlanBehaviors, cursorPlanError, type CursorTodo, type PlanBehavior, type PlanCheck } from './planning-tools.js'
+import { readCursorPlan, readPlanValidation, readPlanBehaviors, readPlanArchitecture, cursorPlanError, type CursorTodo, type PlanArchitecture, type PlanBehavior, type PlanCheck } from './planning-tools.js'
 import { serializedTodoContextSize, todoContextMessage, TODO_CONTEXT_CHAR_LIMIT } from './task-context.js'
 import { declarationsFromContracts, invalidCustomProperties, renderTokenCss } from './token-css.js'
 import type { GenerationEvent, TodoStage, ToolResult } from './protocol.js'
@@ -468,6 +468,10 @@ export async function runAgentHarness(input: {
   const behaviorList = planText ? readPlanBehaviors(planText) : []
   if (behaviorList === null) return finish(1, cursorPlanError(planText) ?? 'The approved plan could not be read.', 'blocked', 'Blocked')
   const behaviors = behaviorList
+  const architectureResult = planText ? readPlanArchitecture(planText) : null
+  if (architectureResult && 'error' in architectureResult) return finish(1, architectureResult.error, 'blocked', 'Blocked')
+  const architecture = architectureResult
+  openFilePlans.set(state, architecture !== null)
   const validation = planText ? readPlanValidation(planText) : { checks: [] as PlanCheck[] }
   if ('error' in validation) return finish(1, validation.error, 'blocked', 'Blocked')
   for (const check of validation.checks) {
@@ -568,7 +572,7 @@ export async function runAgentHarness(input: {
     const resumedBehavior = behaviors.find((behavior) => `goal:${behavior.id}` === state.activeScreen)
     const opening = activeTodo ? todoOpening(input.config, activeTodo, input.graph, input.contexts)
       : state.phaseKind === 'goal' && resumedBehavior
-        ? goalOpening(resumedBehavior, resumedBehavior.fileIds.flatMap((id) => todos.find((todo) => todo.id === id)?.files ?? []), todos.find((todo) => todo.behaviorId === resumedBehavior.id)?.decision ?? '')
+        ? goalOpening(resumedBehavior, resumedBehavior.fileIds.flatMap((id) => todos.find((todo) => todo.id === id)?.files ?? []), todos.find((todo) => todo.behaviorId === resumedBehavior.id)?.decision ?? '', architecture)
         : state.phaseKind === 'validate' ? fixOpening(state.lastVerdict, planChecks) : openingFor(state.activeScreen)
     const key = activeTodo ? JSON.stringify([input.config.artifactId ?? '', activeTodo.id, activeTodo.content, activeTodo.section]) : ''
     if (activeTodo && state.taskContextKey !== key) {
@@ -926,7 +930,7 @@ export async function runAgentHarness(input: {
     activeTodo = null
     const files = behavior.fileIds.flatMap((id) => todos.find((todo) => todo.id === id)?.files ?? [])
     const decision = todos.find((todo) => todo.behaviorId === behavior.id)?.decision ?? ''
-    state.messages = goalOpening(behavior, files, decision)
+    state.messages = goalOpening(behavior, files, decision, architecture)
     state.todos[goalId]!.stage = 'validating'
     state.behaviors[behavior.id]!.stage = 'goal'
     io.emit({ kind: 'task', id: goalId, stage: 'validating' })
@@ -976,21 +980,40 @@ export async function runAgentHarness(input: {
       return 'retry'
     }
     const files = behavior.fileIds.flatMap((id) => todos.find((todo) => todo.id === id)?.files ?? [])
+    const reportedShell = projectPath(call.arguments.shell ?? '')
+    const reportedExport = (call.arguments.export ?? '').trim()
+    if ((reportedShell && !reportedExport) || (!reportedShell && reportedExport)) {
+      remember(state, call, { ok: false, text: 'Report both shell and export when the mount changed.', code: 'rejected' })
+      return 'retry'
+    }
     const reads = new Set(state.phaseReads.map(projectPath))
-    const missingReads = [...files, 'docs/planning/implementation-plan.md'].filter((file) => !reads.has(file))
+    const written = new Set((state.behaviors[behavior.id]?.written ?? []).map(projectPath))
+    const shells = architecture
+      ? reportedShell ? [reportedShell] : architecture.mounts.filter((mount) => todos.some((todo) => todo.behaviorId === behavior.id && todo.screenIds.includes(mount.screenId))).map((mount) => projectPath(mount.shell))
+      : []
+    const requiredReads = architecture ? [...new Set(['docs/planning/implementation-plan.md', ...shells, ...written])] : [...files, 'docs/planning/implementation-plan.md']
+    const missingReads = requiredReads.filter((file) => !reads.has(file))
     if (missingReads.length > 0) {
       remember(state, call, { ok: false, text: `Read the Decisions section and every created file before report_goal: ${missingReads.join(', ')}`, code: 'rejected' })
       return 'retry'
     }
-    const written = new Set((state.behaviors[behavior.id]?.written ?? []).map(projectPath))
     const missingWrites = files.filter((file) => !written.has(file))
     const summary = call.arguments.summary || ''
-    if (missingWrites.length > 0 || call.arguments.outcome !== 'pass') {
-      const issue = missingWrites.length > 0 ? `These files were not written for ${behavior.id}: ${missingWrites.join(', ')}` : `${behavior.goal}\n${summary || 'The behavior goal failed.'}`
+    if ((!architecture && missingWrites.length > 0) || call.arguments.outcome !== 'pass') {
+      const issue = !architecture && missingWrites.length > 0 ? `These files were not written for ${behavior.id}: ${missingWrites.join(', ')}` : `${behavior.goal}\n${summary || 'The behavior goal failed.'}`
       remember(state, call, { ok: false, text: issue, code: 'failed' })
       rememberVerdict(state, issue)
       state.behaviors[behavior.id]!.summary = summary
       return 'fail'
+    }
+    if (architecture) {
+      const issue = await verifyMountedExport(call, behavior, architecture, todos, written, io)
+      if (issue) {
+        remember(state, call, { ok: false, text: issue, code: 'failed' })
+        rememberVerdict(state, issue)
+        state.behaviors[behavior.id]!.summary = summary
+        return 'fail'
+      }
     }
     remember(state, call, { ok: true, text: 'The behavior goal passed.' })
     rememberVerdict(state, null)
@@ -1493,14 +1516,18 @@ function completeTodo(
   verifiedFiles: string[] = []
 ): 'pass' | 'fail' | 'retry' {
   if (todo.behaviorId) {
+    const openFiles = openFilePlans.get(state) === true
     const written = new Set([...state.phaseFiles, ...verifiedFiles].map(projectPath))
-    const missing = todo.files.filter((file) => !written.has(file))
-    if (missing.length > 0) {
-      remember(state, call, { ok: false, text: `Write every file for this todo before report_phase: ${missing.join(', ')}`, code: 'rejected' })
-      return 'retry'
+    if (!openFiles) {
+      const missing = todo.files.filter((file) => !written.has(file))
+      if (missing.length > 0) {
+        remember(state, call, { ok: false, text: `Write every file for this todo before report_phase: ${missing.join(', ')}`, code: 'rejected' })
+        return 'retry'
+      }
     }
     const behavior = state.behaviors[todo.behaviorId]
-    if (behavior) for (const file of todo.files) if (!behavior.written.includes(file)) behavior.written.push(file)
+    const recorded = openFiles ? [...written] : todo.files
+    if (behavior) for (const file of recorded) if (!behavior.written.includes(file)) behavior.written.push(file)
   } else if (state.phaseFiles.length === 0 && verifiedFiles.length === 0) {
     remember(state, call, { ok: false, text: NO_EDIT_TEXT, code: 'rejected' })
     return 'retry'
@@ -1514,6 +1541,45 @@ function projectPath(value: string): string {
   return value.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
 }
 
+function sourceText(text: string): string {
+  return text.split('\n').map((line) => line.replace(/^\s*\d+\|/, '')).join('\n')
+}
+
+function fileContainsName(text: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`\\b${escaped}\\b`).test(sourceText(text))
+}
+
+function fileExports(text: string, name: string): boolean {
+  const source = sourceText(text)
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`export\\s+(?:default\\s+)?(?:async\\s+)?(?:function|const|class|let|var)\\s+${escaped}\\b`).test(source)
+    || new RegExp(`export\\s*\\{[^}]*\\b${escaped}\\b`).test(source)
+    || new RegExp(`export\\s+default\\s+${escaped}\\b`).test(source)
+}
+
+async function verifyMountedExport(call: AgentToolCall, behavior: PlanBehavior, architecture: PlanArchitecture, todos: CursorTodo[], written: Set<string>, io: AgentIO): Promise<string | null> {
+  const reportedShell = projectPath(call.arguments.shell ?? '')
+  const reportedExport = (call.arguments.export ?? '').trim()
+  const screens = [...new Set(todos.filter((todo) => todo.behaviorId === behavior.id).flatMap((todo) => todo.screenIds))]
+  const targets = reportedShell
+    ? [{ shell: reportedShell, component: reportedExport }]
+    : architecture.mounts.filter((mount) => screens.includes(mount.screenId)).map((mount) => ({ shell: projectPath(mount.shell), component: mount.component }))
+  if (!reportedShell && screens.length > 0 && targets.length === 0) return `Behavior ${behavior.id} has no Architecture mount for ${screens.join(', ')}.`
+  for (const target of targets) {
+    if (!target.shell || target.shell === 'docs' || target.shell.startsWith('docs/') || target.shell.split('/').includes('..')) return `Rejected shell ${target.shell || 'path'}.`
+    const shell = await io.call('read_file', { path: target.shell })
+    if (!shell.ok || !fileContainsName(shell.text, target.component)) return `The shell ${target.shell} does not contain ${target.component}.`
+    let exported = false
+    for (const file of new Set([target.shell, ...written])) {
+      const result = file === target.shell ? shell : await io.call('read_file', { path: file })
+      if (result.ok && fileExports(result.text, target.component)) exported = true
+    }
+    if (!exported) return `${target.component} is not exported by a project file.`
+  }
+  return null
+}
+
 function checkIssue(check: PlanCheck, detail: string): string {
   if (detail.startsWith('Infrastructure verification failed:')) return detail
   const outcome = check.kind === 'read' ? check.outcome : check.outcome
@@ -1521,6 +1587,7 @@ function checkIssue(check: PlanCheck, detail: string): string {
 }
 
 const measuredScreens = new WeakMap<AgentState, Set<string>>()
+const openFilePlans = new WeakMap<AgentState, boolean>()
 const readPages = new WeakMap<AgentState, Map<string, { next: number; total: number }>>()
 const sourceReadCache = new WeakMap<AgentState, Map<string, { text: string; delivered: string; callId: string }>>()
 
@@ -1632,7 +1699,8 @@ async function executeCall(
     if (edited === 'docs' || edited.startsWith('docs/')) return { ok: false, text: `Rejected ${edited}.`, code: 'rejected' }
     const rejection = reviewAgentPath(edited)
     if (rejection) return { ok: false, text: rejection, code: 'rejected' }
-    if (todo && writable && !writable.has(edited)) return { ok: false, text: `Todo ${todo.id} may only write its declared Files: ${[...writable].join(', ') || 'none'}.`, code: 'rejected' }
+    const openFiles = openFilePlans.get(state) === true
+    if (todo && writable && !openFiles && !writable.has(edited)) return { ok: false, text: `Todo ${todo.id} may only write its declared Files: ${[...writable].join(', ') || 'none'}.`, code: 'rejected' }
     if (call.name === 'edit_file' && call.arguments.old_string === call.arguments.new_string) return { ok: false, changed: false, code: 'rejected', text: 'The replacement is identical. Make a real correction or report unchanged for independent verification.' }
     const before = todo ? await io.call('read_file', { path: edited }) : undefined
     if (call.name === 'write_file' && before?.ok && before.text === (call.arguments.contents ?? '')) return { ok: true, changed: false, text: 'The file already has this content. Report unchanged for independent verification.' }
@@ -1661,7 +1729,7 @@ async function executeCall(
           io.emit({ kind: 'task', id: goalId, stage: 'pending', line: 'Rechecking behavior after validation edits.' })
         }
       }
-      if (todo && writable?.has(edited)) {
+      if (todo && (openFiles || writable?.has(edited))) {
         if (state.taskProgress?.taskId === todo.id) {
           state.taskProgress.revision += 1
           state.taskProgress.turns = 0
@@ -1674,7 +1742,7 @@ async function executeCall(
         state.todos[todo.id]!.checks = []
         io.emit({ kind: 'task', id: todo.id, stage: state.todos[todo.id]!.stage })
       }
-      if (writable === null || writable.has(edited)) {
+      if (writable === null || openFiles || writable.has(edited)) {
         state.screenEdits += 1
         state.implementationRequired = false
         state.implementationTurns = 0
@@ -2122,7 +2190,7 @@ function readCheckTools(closure: boolean): ToolDefinition[] {
   return AGENT_TOOLS.filter((tool) => names.includes(tool.function.name))
 }
 
-function goalOpening(behavior: PlanBehavior, files: string[], decision: string): AgentMessage[] {
+function goalOpening(behavior: PlanBehavior, files: string[], decision: string, architecture: PlanArchitecture | null): AgentMessage[] {
   return [
     { role: 'system', content: 'You check one behavior goal. Read the created files and the Decisions section. Do not edit the project. Call report_goal with outcome pass or fail and a short summary.' },
     {
@@ -2133,8 +2201,10 @@ function goalOpening(behavior: PlanBehavior, files: string[], decision: string):
         `Decision ${behavior.decisionId}: ${decision}`,
         `Goal: ${behavior.goal}`,
         `Created files:\n${files.map((file) => `- ${file}`).join('\n')}`,
+        architecture ? `Shell: ${architecture.shell}` : '',
+        architecture ? 'Pass only when the shell file contains the mounted component and a project file exports it. If the shell path or component name changed, pass shell and export. A name that appears only in the summary fails.' : '',
         'Read docs/planning/implementation-plan.md and every created file, then call report_goal.'
-      ].join('\n\n')
+      ].filter(Boolean).join('\n\n')
     }
   ]
 }

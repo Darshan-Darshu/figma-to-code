@@ -246,7 +246,7 @@ Goal: Register the login screen route.
       screenIds: [], operationIds: ['op-login'], category: 'api-client', screenScope: [], componentIds: [],
       requirementIds: [], nodeIds: [], graphTaskIds: ['login-submit'], evidence: [], check: '', checks: [],
       documents: [], dependsOn: [], files: ['src/api.ts'], behaviorId: '', behaviorGoal: '', decisionId: '',
-      decision: '', use: '', goal: ''
+      decision: '', use: '', goal: '', exportsName: '', dataFlow: '', mount: '', constraints: '', architecture: ''
     }
     const message = todoContextMessage(bundle.model.config!, todo, bundle.graph, { 'login-submit': context })
     assert.match(message.content, /op-login/)

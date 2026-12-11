@@ -244,6 +244,7 @@ export function cursorPlanDiagnostics(markdown: string, facts: PlanningFacts, fr
     const decisionError = validationDecisionError(parsed.body, validation.checks)
     if (decisionError) diagnostics.push({ code: 'validation-decision', message: decisionError })
   }
+  if (requireVersion2) diagnostics.push(...architectureDiagnostics(parsed.body, analyzed.todos))
   const steps = analyzed.steps
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''
   if (!/^[-*] /m.test(tests)) diagnostics.push({ code: 'tests', message: 'The Tests section needs a check.' })
@@ -442,6 +443,8 @@ function analyzeBehaviorPlan(body: string, todos: ParsedTodo[]): { todos: Cursor
     if (!behavior.decisionId || !decisionIds.has(behavior.decisionId)) return { error: `Behavior ${behavior.id} needs a Decision from the Decisions section.` }
     if (!behavior.goal) return { error: `Behavior ${behavior.id} needs a Goal.` }
   }
+  const architecture = readPlanArchitecture(body)
+  const architectureText = architecture && !('error' in architecture) ? architecture.section : ''
   const steps: ReturnType<typeof planSections> = []
   const built: CursorTodo[] = []
   const behaviorSequence: string[] = []
@@ -494,7 +497,12 @@ function analyzeBehaviorPlan(body: string, todos: ParsedTodo[]): { todos: Cursor
       decisionId: behavior.decisionId,
       decision: decision?.statement ?? '',
       use,
-      goal
+      goal,
+      exportsName: labeled(section, 'Exports'),
+      dataFlow: labeled(section, 'Data'),
+      mount: labeled(section, 'Mount'),
+      constraints: labeled(section, 'Constraints'),
+      architecture: architectureText
     })
   }
   const ordered = behaviorSequence.map((id) => behaviors.find((behavior) => behavior.id === id)!)
@@ -650,6 +658,81 @@ export interface CursorTodo {
   decision: string
   use: string
   goal: string
+  exportsName: string
+  dataFlow: string
+  mount: string
+  constraints: string
+  architecture: string
+}
+
+export interface PlanMount {
+  screenId: string
+  component: string
+  file: string
+  route: string
+  shell: string
+}
+
+export interface PlanArchitecture {
+  shell: string
+  tree: string[]
+  mounts: PlanMount[]
+  howToWrite: string
+  section: string
+}
+
+export function readPlanArchitecture(markdown: string): PlanArchitecture | { error: string } | null {
+  const body = markdown.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]*)$/)?.[1] ?? markdown
+  const block = planSections(body).find((section) => section.depth === 2 && /^architecture$/i.test(section.title))
+  if (!block) return null
+  if (block.text.includes('```')) return { error: 'Architecture cannot contain a code fence.' }
+  const shell = labeled(block.text, 'Shell')
+  if (!shell) return { error: 'Architecture needs a Shell path.' }
+  const howParts = block.text.split(/^How to write:\s*/mi)
+  const howToWrite = (howParts[1] ?? '').trim()
+  if (!howToWrite) return { error: 'Architecture needs How to write.' }
+  const head = howParts[0] ?? ''
+  const treeParts = head.split(/^Tree:\s*/mi)
+  const afterTree = treeParts[1] ?? ''
+  const mountParts = afterTree.split(/^Mounts:\s*/mi)
+  if (treeParts.length < 2 || mountParts.length < 2) return { error: 'Architecture needs Tree and Mounts.' }
+  const tree = [...(mountParts[0] ?? '').matchAll(/^[-*]\s+(\S+)/gm)].map((match) => match[1] ?? '').filter(Boolean)
+  if (tree.length === 0) return { error: 'Architecture Tree needs a file.' }
+  const mounts: PlanMount[] = []
+  for (const raw of (mountParts[1] ?? '').split('\n')) {
+    const line = raw.trim().replace(/^[-*]\s+/, '')
+    if (!line) continue
+    const match = line.match(/^([A-Za-z0-9_.:/#-]+):\s+([A-Za-z_][A-Za-z0-9_]*)\s+from\s+(\S+)\s+at\s+(\S+)\s+in\s+(\S+)$/)
+    if (!match?.[1] || !match[2] || !match[3] || !match[4] || !match[5]) return { error: `Architecture mount could not be read: ${line}` }
+    mounts.push({ screenId: match[1], component: match[2], file: match[3], route: match[4], shell: match[5] })
+  }
+  return { shell, tree, mounts, howToWrite, section: block.text }
+}
+
+function architectureDiagnostics(body: string, todos: CursorTodo[]): PlanDiagnostic[] {
+  const diagnostics: PlanDiagnostic[] = []
+  const architecture = readPlanArchitecture(body)
+  if (!architecture) return [{ code: 'architecture', message: 'The plan needs an Architecture section with Shell, Tree, Mounts, and How to write.' }]
+  if ('error' in architecture) return [{ code: 'architecture', message: architecture.error }]
+  if (!architecture.tree.includes(architecture.shell)) diagnostics.push({ code: 'architecture-tree', message: `Architecture Tree must include the shell ${architecture.shell}.` })
+  for (const todo of todos) {
+    for (const file of todo.files) {
+      if (!architecture.tree.includes(file)) diagnostics.push({ code: 'architecture-tree', message: `Architecture Tree must include ${file}.` })
+    }
+    const writeAt = todo.section.search(/^Write:\s*/m)
+    if (writeAt < 0) diagnostics.push({ code: 'write', message: `Todo ${todo.id} needs a Write recipe.` })
+    else if (todo.section.slice(writeAt).includes('```')) diagnostics.push({ code: 'code-fence', message: `Todo ${todo.id} Write cannot contain a code fence.` })
+    if (!todo.exportsName || !todo.dataFlow || !todo.mount || !todo.constraints) diagnostics.push({ code: 'write', message: `Todo ${todo.id} needs Write with Exports, Data, Mount, and Constraints.` })
+    if (todo.category === 'screen-component' || todo.category === 'frontend-route') {
+      const screenIds = todo.screenScope.length > 0 ? todo.screenScope : todo.screenIds
+      for (const screenId of screenIds) {
+        const mount = architecture.mounts.find((item) => item.screenId === screenId)
+        if (!mount) diagnostics.push({ code: 'mount', message: `Screen ${screenId} needs a Mount.` })
+        else if (!todo.mount.includes(mount.component) || !todo.mount.includes(mount.shell)) diagnostics.push({ code: 'mount', message: `Todo ${todo.id} Write mount must name ${mount.component} in ${mount.shell}.` })
+      }
+    }
+  }
+  return diagnostics
 }
 
 export function readPlanDecisions(markdown: string): { id: string; statement: string }[] {
@@ -690,7 +773,7 @@ export function readCursorPlan(markdown: string): CursorTodo[] | null {
     const dependsOn = (section.match(/^Depends(?: on)?:\s*(.+)$/mi)?.[1] ?? '').split(/[,\s]+/).filter(Boolean).filter((id) => id !== 'none')
     const scopedScreens = [...new Set([...screenIds, ...todo.scope.screens])]
     const scopedOperations = [...new Set([...operationIds, ...todo.scope.operations])]
-    return { id: todo.id, content: todo.content, kind, section, screenId: scopedScreens[0] ?? null, screenIds: scopedScreens, operationIds: scopedOperations, category: todo.category, screenScope: todo.scope.screens, componentIds: todo.scope.components, requirementIds: todo.scope.requirements, nodeIds: todo.scope.nodes, graphTaskIds: todo.scope.graphTasks, evidence: todo.scope.evidence, check, checks, documents, dependsOn, files, behaviorId: '', behaviorGoal: '', decisionId: '', decision: '', use: '', goal: '' }
+    return { id: todo.id, content: todo.content, kind, section, screenId: scopedScreens[0] ?? null, screenIds: scopedScreens, operationIds: scopedOperations, category: todo.category, screenScope: todo.scope.screens, componentIds: todo.scope.components, requirementIds: todo.scope.requirements, nodeIds: todo.scope.nodes, graphTaskIds: todo.scope.graphTasks, evidence: todo.scope.evidence, check, checks, documents, dependsOn, files, behaviorId: '', behaviorGoal: '', decisionId: '', decision: '', use: '', goal: '', exportsName: '', dataFlow: '', mount: '', constraints: '', architecture: '' }
   })
 }
 

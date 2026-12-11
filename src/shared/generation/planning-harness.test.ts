@@ -98,6 +98,11 @@ function planFromBrief(brief: string): string {
     '',
     `Use: ${step.read || 'the attached source.'} ${step.line}`.trim(),
     'Files: src/App.tsx',
+    'Write:',
+    `Exports: ${exportName(step.id)}`,
+    `Data: ${step.line || 'Recorded behavior.'}`,
+    step.read.startsWith('screen:') ? `Mount: src/App.tsx renders ${exportName(step.id)}` : 'Mount: none',
+    'Constraints: Keep the selected framework and styling.',
     `Goal: ${step.line || 'Implement the recorded behavior.'}`,
     step.line,
     operationLine
@@ -116,6 +121,16 @@ function planFromBrief(brief: string): string {
     '',
     '# Feature',
     '',
+    '## Architecture',
+    '',
+    'Shell: src/App.tsx',
+    'Tree:',
+    '- src/App.tsx — application shell and screen files',
+    'Mounts:',
+    ...planned.filter((step) => step.read.startsWith('screen:')).map((step) => `- ${step.id}: ${exportName(step.id)} from src/App.tsx at / in src/App.tsx`),
+    'How to write:',
+    'The shell renders each mounted screen. Screen state stays in that screen. API calls go through a helper. Keep the selected framework and styling.',
+    '',
     '## Decisions',
     '',
     '- d-plan: Framework stays the selected one.',
@@ -131,6 +146,11 @@ function planFromBrief(brief: string): string {
     checks.join('\n'),
     ''
   ].join('\n')
+}
+
+function exportName(id: string): string {
+  const pascal = id.replace(/[^A-Za-z0-9]+/g, ' ').trim().split(/\s+/).map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join('')
+  return /^[A-Za-z_]/.test(pascal) ? pascal : `Screen${pascal}`
 }
 
 function quoted(value: string): string[] {

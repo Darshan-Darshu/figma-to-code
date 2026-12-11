@@ -2225,6 +2225,33 @@ ${readCheck ? '- read: The API error is visible under the form. Decision: d-auth
 `
 }
 
+function architecturePlan(): string {
+  return versionedBehaviorPlan().replace('## Decisions', `## Architecture
+Shell: src/App.tsx
+Tree:
+- src/App.tsx — shell
+- src/auth/LoginForm.tsx — login form
+- src/auth/login-api.ts — login request
+- src/auth/login-api.test.ts — login test
+Mounts:
+- screen-login: LoginForm from src/auth/LoginForm.tsx at /login in src/App.tsx
+How to write:
+The shell renders LoginForm at /login. Keep React and CSS.
+## Decisions`).replace('Files: src/auth/LoginForm.tsx\nGoal:', `Files: src/auth/LoginForm.tsx
+Write:
+Exports: LoginForm
+Data: Email and password stay in the form.
+Mount: src/App.tsx renders LoginForm at /login
+Constraints: Keep React and CSS.
+Goal:`).replace('Files: src/auth/login-api.ts, src/auth/login-api.test.ts\nGoal:', `Files: src/auth/login-api.ts, src/auth/login-api.test.ts
+Write:
+Exports: login
+Data: Returns the API error text.
+Mount: none
+Constraints: Keep React and CSS.
+Goal:`)
+}
+
 function versionedBehaviorPlan(): string {
   return behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replace(
     '    content: Render the login form\n    status: pending\n',
@@ -2812,6 +2839,89 @@ describe('behavior generation', () => {
     assert.equal(readPasses >= 2, true)
     assert.equal(goalPasses, 2)
     assert.equal(builds >= 2, true)
+  })
+
+  it('lets an architecture plan change files and passes the goal when the shell contains the mounted export', async () => {
+    const ready = setup()
+    const files = new Map<string, string>()
+    let sawRecipe = false
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (text.includes('Implement todo login-form')) {
+        sawRecipe = text.includes('Project architecture:') && text.includes('Exports: LoginForm')
+        if (!wrote('write-shell')) return turn([call('write_file', { path: 'src/App.tsx', contents: 'export function LoginForm() { return null }\n' }, 'write-shell')])
+        return turn([call('report_phase', { summary: 'shell renders LoginForm' }, 'report-form')])
+      }
+      if (text.includes('Implement todo login-api')) return turn([call('report_phase', { summary: 'api helper is not needed for this goal' }, 'report-api')])
+      if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+      if (!wrote('read-shell')) return turn([call('read_file', { path: 'src/App.tsx' }, 'read-shell')])
+      return turn([call('report_goal', { outcome: 'pass', summary: 'LoginForm is mounted.' }, 'goal-pass')])
+    }, (name, input) => {
+      if (name === 'write_file') {
+        files.set(input.path ?? '', input.contents ?? '')
+        return { ok: true, text: `Wrote ${input.path}.` }
+      }
+      if (name === 'read_file') return { ok: true, text: files.get(input.path ?? '') ?? 'export {}\n' }
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: architecturePlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(sawRecipe, true)
+    assert.equal(files.has('src/auth/LoginForm.tsx'), false)
+    assert.equal(result.state.behaviors['login-submit']?.stage, 'completed')
+  })
+
+  it('fails an architecture goal when the shell does not contain the mounted name', async () => {
+    const ready = setup()
+    const files = new Map<string, string>([['src/App.tsx', 'export function Other() { return null }\n']])
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (text.includes('Implement todo login-form') || text.includes('Implement todo login-api')) return turn([call('report_phase', { summary: 'files changed' }, 'report-files')])
+      if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+      if (!wrote('read-shell')) return turn([call('read_file', { path: 'src/App.tsx' }, 'read-shell')])
+      return turn([call('report_goal', { outcome: 'pass', summary: 'LoginForm is mounted.' }, 'goal-pass')])
+    }, (name, input) => {
+      if (name === 'write_file') {
+        files.set(input.path ?? '', input.contents ?? '')
+        return { ok: true, text: `Wrote ${input.path}.` }
+      }
+      if (name === 'read_file') return { ok: true, text: files.get(input.path ?? '') ?? 'export {}\n' }
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: architecturePlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /does not contain LoginForm/)
+  })
+
+  it('accepts a renamed export when the reported shell contains it and a project file exports it', async () => {
+    const ready = setup()
+    const files = new Map<string, string>()
+    const box = harness(async (messages) => {
+      const text = messages.map((message) => message.content).join('\n')
+      const wrote = (id: string) => messages.some((message) => message.toolCallId === id)
+      if (text.includes('Implement todo login-form')) {
+        if (!wrote('write-home')) return turn([call('write_file', { path: 'src/screens/Home.tsx', contents: 'export function HomeScreen() { return null }\n' }, 'write-home')])
+        if (!wrote('write-shell')) return turn([call('write_file', { path: 'src/App.tsx', contents: 'export function App() { return HomeScreen() }\n' }, 'write-shell')])
+        return turn([call('report_phase', { summary: 'renamed the screen' }, 'report-form')])
+      }
+      if (text.includes('Implement todo login-api')) return turn([call('report_phase', { summary: 'unchanged api' }, 'report-api')])
+      if (!wrote('read-plan')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'read-plan')])
+      if (!wrote('read-shell')) return turn([call('read_file', { path: 'src/App.tsx' }, 'read-shell')])
+      if (!wrote('read-home')) return turn([call('read_file', { path: 'src/screens/Home.tsx' }, 'read-home')])
+      return turn([call('report_goal', { outcome: 'pass', summary: 'HomeScreen is mounted.', shell: 'src/App.tsx', export: 'HomeScreen' }, 'goal-pass')])
+    }, (name, input) => {
+      if (name === 'write_file') {
+        files.set(input.path ?? '', input.contents ?? '')
+        return { ok: true, text: `Wrote ${input.path}.` }
+      }
+      if (name === 'read_file') return { ok: true, text: files.get(input.path ?? '') ?? 'export {}\n' }
+      return null
+    }, emptyAgentState(), { autoLead: false })
+    const result = await runAgentHarness({ ...ready, cursorPlan: architecturePlan(), state: { ...emptyAgentState(), emptyBuild: true }, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.behaviors['login-submit']?.stage, 'completed')
   })
 })
 

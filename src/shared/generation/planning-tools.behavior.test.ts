@@ -3,6 +3,15 @@ import { describe, it } from 'node:test'
 import { acceptCursorPlan, cursorPlanDiagnostics, cursorPlanError, emptyFacts, executePlanningTool, planningToolState, readCursorPlan, readPlanValidation } from './planning-tools.ts'
 import { loginGenerationInput } from './login-fixture.ts'
 
+function ensureArchitecture(plan: string): string {
+  if (/^## Architecture$/m.test(plan)) return plan
+  const files = [...plan.matchAll(/^Files:\s*(.+)$/gm)].flatMap((match) => (match[1] ?? '').split(',').map((file) => file.trim()).filter(Boolean))
+  const screens = [...new Set([...plan.matchAll(/screens:\s*\[([^\]]*)\]/g)].flatMap((match) => (match[1] ?? '').split(',').map((id) => id.trim().replace(/["']/g, '')).filter(Boolean)))]
+  const tree = [...new Set(['src/App.tsx', ...files])]
+  const mounts = screens.map((id) => `- ${id}: LoginForm from src/App.tsx at /login in src/App.tsx`)
+  return plan.replace('## Decisions', `## Architecture\nShell: src/App.tsx\nTree:\n${tree.map((file) => `- ${file} — planned file`).join('\n')}\nMounts:\n${mounts.join('\n')}\nHow to write:\nThe shell renders each mounted screen. Keep the selected framework and styling.\n## Decisions`)
+}
+
 function behaviorPlan(): string {
   return `---
 name: Login
@@ -25,11 +34,21 @@ Goal: The form posts email and password and shows the API error.
 ### login-form
 Use: TextField and Button
 Files: src/auth/LoginForm.tsx
+Write:
+Exports: LoginForm
+Data: Email and password stay in the form.
+Mount: src/App.tsx renders LoginForm
+Constraints: Keep the selected framework and styling.
 Goal: Renders Email, Password, and Sign in.
 ### login-api
 Depends on: login-form
 Use: POST /api/auth/login with email and password
 Files: src/auth/login-api.ts
+Write:
+Exports: login
+Data: The helper returns the API error text.
+Mount: src/App.tsx renders LoginForm
+Constraints: Keep the selected framework and styling.
 Goal: Returns the API error text.
 ## Validation
 - build: The auth files compile. Files: src/auth/LoginForm.tsx
@@ -62,18 +81,18 @@ describe('behavior plan parser', () => {
       .replace('Goal: Returns the API error text.', 'Goal: Renders Email, Password, and Sign in.')
       .replaceAll('login-api', 'login-component')
       .replace('---\n## Decisions', '  - id: login-api\n    behavior: login-submit\n    content: Submit login credentials\n    status: pending\n    category: api-client\n    scope:\n      operations: [login-operation]\n      graphTasks: [login-submit]\n---\n## Decisions')
-      .replace('## Validation', '### login-api\nDepends on: login-component\nUse: operation:login-operation canonical request and response contract\nFiles: src/auth/client.ts\nGoal: Submit credentials and return the documented response or error.\n## Validation')
+      .replace('## Validation', '### login-api\nDepends on: login-component\nUse: operation:login-operation canonical request and response contract\nFiles: src/auth/client.ts\nWrite:\nExports: login\nData: Submit the documented credentials.\nMount: none\nConstraints: Keep the selected framework and styling.\nGoal: Submit credentials and return the documented response or error.\n## Validation')
     const facts = emptyFacts()
     facts.returned.add('screen:login')
     facts.returned.add('operation:login-operation')
     facts.screens.set('login', { route: '/login', frame: '', text: ['Email', 'Password', 'Sign in'] })
     facts.operations.set('login-operation', { method: 'POST', path: '/api/auth/login', fields: ['email', 'password'] })
-    assert.equal(acceptCursorPlan(plan, facts, 'react', true), null)
+    assert.equal(acceptCursorPlan(ensureArchitecture(plan), facts, 'react', true), null)
     assert.equal(readCursorPlan(plan)?.[0]?.goal.includes('Email'), false)
     assert.deepEqual(readCursorPlan(plan)?.map((todo) => todo.category), ['frontend-route', 'screen-component', 'api-client'])
     assert.equal(readCursorPlan(plan)?.[2]?.section.includes('/api/auth/login'), false)
     const unread = emptyFacts()
-    assert.match(acceptCursorPlan(plan, unread, 'react', true) ?? '', /Refused source screen:login/)
+    assert.match(acceptCursorPlan(ensureArchitecture(plan), unread, 'react', true) ?? '', /Refused source screen:login/)
   })
 
   it('bounds validation feedback even when an invalid candidate contains a very long identifier', () => {
@@ -206,13 +225,13 @@ Goal: E
   })
 
   it('reads versioned component and route scopes and requires evidence for backend handlers', () => {
-    const scoped = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replace(
+    const scoped = ensureArchitecture(behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replace(
       '    content: Render the login form\n    status: pending\n',
       '    content: Render the login form\n    status: pending\n    category: screen-component\n    scope:\n      screens: [login]\n      components: [login-form]\n      nodes: ["2:2"]\n      graphTasks: [login-form]\n'
     ).replace(
       '    content: Call the login API\n    status: pending\n',
       '    content: Call the login API\n    status: pending\n    category: api-client\n    scope:\n      operations: [login-operation]\n      graphTasks: [login-submit]\n'
-    )
+    ))
     const todos = readCursorPlan(scoped)
     assert.equal(todos?.[0]?.category, 'screen-component')
     assert.deepEqual(todos?.[0]?.screenScope, ['login'])
@@ -240,5 +259,24 @@ Goal: E
     const feedback = executePlanningTool(state, 'write_plan', { body: invalid })
     assert.equal(feedback.diagnostics?.length, 8)
     assert.match(feedback.text, /4 additional issues omitted/)
+  })
+
+  it('requires architecture and write recipes on version 2 plans and still parses plans without them', () => {
+    const bare = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n')
+      .replace('    content: Render the login form\n    status: pending', '    content: Render the login form\n    status: pending\n    category: screen-component\n    scope:\n      screens: [login]\n      nodes: ["2:2"]\n      graphTasks: [login-form]')
+      .replace('    content: Call the login API\n    status: pending', '    content: Call the login API\n    status: pending\n    category: api-client\n    scope:\n      operations: [login-operation]\n      graphTasks: [login-submit]')
+    const facts = emptyFacts()
+    facts.returned.add('screen:login')
+    facts.returned.add('operation:login-operation')
+    assert.match(acceptCursorPlan(bare, facts, 'react', true) ?? '', /Architecture/)
+    assert.equal(cursorPlanError(bare), null)
+    assert.equal(readCursorPlan(behaviorPlan())?.[0]?.exportsName, 'LoginForm')
+    const ready = ensureArchitecture(bare)
+    assert.equal(acceptCursorPlan(ready, facts, 'react', true), null)
+    assert.match(acceptCursorPlan(ready.replace('Shell: src/App.tsx\n', ''), facts, 'react', true) ?? '', /Shell/)
+    assert.match(acceptCursorPlan(ready.replace('- src/auth/LoginForm.tsx — planned file\n', ''), facts, 'react', true) ?? '', /LoginForm\.tsx/)
+    assert.match(acceptCursorPlan(ready.replace('Mount: src/App.tsx renders LoginForm', 'Mount: src/Other.tsx renders OtherForm'), facts, 'react', true) ?? '', /Write mount must name LoginForm/)
+    assert.match(acceptCursorPlan(ready.replace('How to write:\nThe shell renders each mounted screen. Keep the selected framework and styling.', 'How to write:\n```\nconst x = 1\n```'), facts, 'react', true) ?? '', /code fence/)
+    assert.match(acceptCursorPlan(ready.replace('Exports: LoginForm\n', ''), facts, 'react', true) ?? '', /Exports, Data, Mount, and Constraints/)
   })
 })
