@@ -235,6 +235,10 @@ export function cursorPlanDiagnostics(markdown: string, facts: PlanningFacts, fr
   const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
   if ('error' in analyzed) return blocked('behavior-structure', analyzed.error)
   const diagnostics: PlanDiagnostic[] = []
+  if (parsed.testingPolicy) {
+    const issue = testOwnershipError(analyzed.todos)
+    if (issue) diagnostics.push({ code: 'test-ownership', message: issue })
+  }
   for (const todo of analyzed.todos) {
     for (const source of todo.evidence) if (!sourceSeen(facts.returned, source)) diagnostics.push({ code: 'unread-backend-evidence', message: `Refused backend-handler evidence ${source}. Read it before planning local handler work.` })
   }
@@ -245,6 +249,7 @@ export function cursorPlanDiagnostics(markdown: string, facts: PlanningFacts, fr
     if (decisionError) diagnostics.push({ code: 'validation-decision', message: decisionError })
   }
   if (requireVersion2) diagnostics.push(...architectureDiagnostics(parsed.body, analyzed.todos))
+  if (requireVersion2 && parsed.testingPolicy !== 'integrated-final') diagnostics.push({ code: 'testing-policy', message: 'New plans need testingPolicy: integrated-final. Write test cases and test files within their owning implementation TODO; run validation only for the whole application after every TODO is generated.' })
   const steps = analyzed.steps
   const tests = blocks.find((block) => block.title === 'Tests')?.text ?? ''
   if (!/^[-*] /m.test(tests)) diagnostics.push({ code: 'tests', message: 'The Tests section needs a check.' })
@@ -282,6 +287,11 @@ export function readTaskSchemaVersion(markdown: string): number | null {
   return 'error' in parsed ? null : parsed.taskSchemaVersion
 }
 
+export function readPlanTestingPolicy(markdown: string): 'integrated-final' | null {
+  const parsed = parseFrontmatter(markdown)
+  return 'error' in parsed ? null : parsed.testingPolicy
+}
+
 function namesOtherFramework(markdown: string, framework: string): boolean {
   const selected = framework.trim().toLowerCase()
   for (const name of ['vue', 'angular', 'svelte']) {
@@ -296,7 +306,7 @@ type TodoCategory = typeof TODO_CATEGORIES[number]
 type TodoScope = { screens: string[]; components: string[]; operations: string[]; requirements: string[]; nodes: string[]; graphTasks: string[]; evidence: string[] }
 type ParsedTodo = { id: string; content: string; status: string; behavior: string; category: TodoCategory | null; scope: TodoScope }
 
-function parseFrontmatter(markdown: string): { name: string; overview: string; taskSchemaVersion: number; todos: ParsedTodo[]; body: string } | { error: string } {
+function parseFrontmatter(markdown: string): { name: string; overview: string; taskSchemaVersion: number; testingPolicy: 'integrated-final' | null; todos: ParsedTodo[]; body: string } | { error: string } {
   const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
   if (!match) return { error: 'The plan needs frontmatter.' }
   const body = match[2] ?? ''
@@ -309,6 +319,8 @@ function parseFrontmatter(markdown: string): { name: string; overview: string; t
   if (!name || !overview) return { error: 'The plan needs a name and an overview.' }
   const taskSchemaVersion = data.taskSchemaVersion === undefined ? 1 : data.taskSchemaVersion
   if (taskSchemaVersion !== 1 && taskSchemaVersion !== 2) return { error: 'taskSchemaVersion must be 1 or 2.' }
+  if (data.testingPolicy !== undefined && (data.testingPolicy !== 'integrated-final' || taskSchemaVersion !== 2)) return { error: 'testingPolicy must be integrated-final with taskSchemaVersion: 2.' }
+  const testingPolicy = data.testingPolicy === 'integrated-final' ? 'integrated-final' : null
   const todos: ParsedTodo[] = []
   for (const item of Array.isArray(data.todos) ? data.todos : []) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return { error: 'Each todo must be an object.' }
@@ -343,7 +355,7 @@ function parseFrontmatter(markdown: string): { name: string; overview: string; t
   if (todos.some((todo) => !todo.id || !todo.content || todo.status !== 'pending')) return { error: 'Each todo needs content and status pending.' }
   if (todos.some((todo) => ['__proto__', 'constructor', 'prototype'].includes(todo.id))) return { error: 'The plan contains a reserved todo ID.' }
   if (new Set(todos.map((todo) => todo.id)).size !== todos.length) return { error: 'The plan contains duplicate todo IDs.' }
-  return { name, overview, taskSchemaVersion, todos, body }
+  return { name, overview, taskSchemaVersion, testingPolicy, todos, body }
 }
 
 function planSections(body: string): { title: string; text: string; depth: number; start: number; end: number }[] {
@@ -361,6 +373,31 @@ function planSections(body: string): { title: string; text: string; depth: numbe
 
 const TEST_FILE = /\.(?:test|spec)\.tsx?$/
 const SOURCE_FILE = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?:[\w.@()[\]-]+\/)*[\w.@()[\]-]+\.[A-Za-z0-9]+$/
+
+function testOwnershipError(todos: CursorTodo[]): string | null {
+  const owners = new Map<string, string>()
+  for (const todo of todos) {
+    if (todo.category === 'verification') return `Todo ${todo.id} cannot be verification-only. Write tests within the owning implementation TODO and move all execution to final application Validation.`
+    const cases = todo.section.match(/^Test cases:[ \t]*([^\r\n]+)$/mi)?.[1]?.trim()
+    if (!cases) return `Todo ${todo.id} needs Test cases: with concrete expected success, failure, and boundary outcomes as applicable.`
+    const test = todo.files.find((file) => TEST_FILE.test(file))
+    if (test) {
+      if (owners.has(test)) return `Test file ${test} has multiple owners: ${owners.get(test)} and ${todo.id}. Assign it to one implementation TODO.`
+      owners.set(test, todo.id)
+      continue
+    }
+    const tests = todo.section.match(/^Tests:[ \t]*([^\r\n]+)$/mi)?.[1]?.trim() ?? ''
+    const shared = tests.match(/^covered by ([\w-]+) - (\S.*)$/i)
+    if (shared) {
+      const owner = todos.find((item) => item.id === shared[1])
+      if (owner?.id !== todo.id && owner?.files.some((file) => TEST_FILE.test(file))) continue
+      return `Todo ${todo.id} must name an implementation TODO that owns a declared test file in Tests: covered by <todo-id> - <coverage rationale>.`
+    }
+    if (/^none - \S.+$/i.test(tests) && (todo.category === 'shared-foundation' || /\.(?:css|scss|less|json)$/.test(todo.files[0] ?? ''))) continue
+    return `Todo ${todo.id} needs a paired test file in Files, Tests: covered by <todo-id> - <coverage rationale>, or Tests: none - <applicability rationale> for foundation/configuration/style-only work.`
+  }
+  return null
+}
 
 function isBehaviorPlan(body: string): boolean {
   return planSections(body).some((block) => block.depth === 2 && /^behavior\s+\S+/i.test(block.title))
@@ -608,15 +645,29 @@ export function readPlanValidation(markdown: string): { checks: PlanCheck[] } | 
     checks.push(parsedLine)
   }
   if (checks.length === 0) return { error: 'The Validation section needs a check.' }
+  if (parsed.testingPolicy) {
+    for (const kind of ['build', 'test', 'read'] as const) {
+      if (!checks.some((check) => check.kind === kind)) return { error: `Whole-application Validation needs a ${kind} check after all implementation and test-file TODOs are generated.` }
+    }
+    const screenIds = [...new Set(parsed.todos.flatMap((todo) => todo.scope.screens))]
+    for (const screenId of screenIds) {
+      if (!checks.some((check) => check.kind === 'measure' && check.screenId === screenId)) return { error: `Whole-application Validation needs measure screen:${screenId} for approved navigation, interactions, API integration, visual and responsive states.` }
+    }
+  }
   return { checks }
 }
 
 export function cursorPlanError(markdown: string): string | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return parsed.error
+  if (parsed.testingPolicy && !isBehaviorPlan(parsed.body)) return 'Integrated-final plans need implementation TODOs grouped under Behavior sections.'
   if (isBehaviorPlan(parsed.body)) {
     const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
     if ('error' in analyzed) return analyzed.error
+    if (parsed.testingPolicy) {
+      const issue = testOwnershipError(analyzed.todos)
+      if (issue) return issue
+    }
   } else {
     const mapped = taskSections(parsed.body, parsed.todos)
     if ('error' in mapped) return mapped.error

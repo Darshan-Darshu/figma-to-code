@@ -4,6 +4,13 @@ import { acceptCursorPlan, cursorPlanDiagnostics, cursorPlanError, emptyFacts, e
 import { loginGenerationInput } from './login-fixture.ts'
 
 function ensureArchitecture(plan: string): string {
+  if (plan.includes('taskSchemaVersion: 2') && !plan.includes('testingPolicy:')) {
+    plan = plan.replace('taskSchemaVersion: 2', 'taskSchemaVersion: 2\ntestingPolicy: integrated-final')
+      .replace(/^Files: ([^\r\n]+)$/gm, (_, files: string) => `Files: ${files}, ${files.replace(/\.[^.]+$/, '.test.ts')}\nTest cases: Success, approved error, and boundary inputs preserve the specified outcome.`)
+      .replace('- build: The auth files compile.', '- test: The application tests pass.\n- build: The auth files compile.')
+    const screens = [...new Set([...plan.matchAll(/screens:\s*\[([^\]]*)\]/g)].flatMap((match) => (match[1] ?? '').split(',').map((id) => id.trim()).filter(Boolean)))]
+    plan = plan.replace('## Validation\n', `## Validation\n${screens.map((id) => `- measure screen:${id}: Approved routes, interactions, API integration, visual and responsive states work.`).join('\n')}\n`)
+  }
   if (/^## Architecture$/m.test(plan)) return plan
   const files = [...plan.matchAll(/^Files:\s*(.+)$/gm)].flatMap((match) => (match[1] ?? '').split(',').map((file) => file.trim()).filter(Boolean))
   const screens = [...new Set([...plan.matchAll(/screens:\s*\[([^\]]*)\]/g)].flatMap((match) => (match[1] ?? '').split(',').map((id) => id.trim().replace(/["']/g, '')).filter(Boolean)))]
@@ -96,6 +103,33 @@ Goal: Returns the API error text.
 }
 
 describe('behavior plan parser', () => {
+  it('requires inline cases and test ownership only for integrated-final plans', () => {
+    const legacy = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replaceAll('    status: pending', '    status: pending\n    category: shared-foundation\n    scope: {}')
+    const plan = ensureArchitecture(legacy)
+    assert.equal(cursorPlanError(plan), null)
+    assert.equal(cursorPlanError(legacy), null)
+    assert.match(cursorPlanError(plan.replace('Test cases: Success, approved error, and boundary inputs preserve the specified outcome.\n', '')) ?? '', /needs Test cases/)
+    assert.match(cursorPlanError(plan.replace(', src/auth/LoginForm.test.ts', '')) ?? '', /paired test file/)
+    assert.match(cursorPlanError(plan.replace('Files: src/auth/login-api.ts, src/auth/login-api.test.ts', 'Files: src/auth/login-api.ts, src/auth/LoginForm.test.ts')) ?? '', /multiple owners/)
+    assert.match(cursorPlanError(plan.replace('category: shared-foundation', 'category: verification')) ?? '', /verification-only/)
+    assert.match(cursorPlanError(plan.replace('testingPolicy: integrated-final', 'testingPolicy: invented')) ?? '', /testingPolicy/)
+    const shared = plan.replace(', src/auth/LoginForm.test.ts', '').replace('Test cases:', 'Tests: covered by login-api - The shared suite covers form and API integration.\nTest cases:')
+    assert.equal(cursorPlanError(shared), null)
+    assert.match(cursorPlanError(shared.replace('covered by login-api', 'covered by unknown')) ?? '', /owns a declared test file/)
+    const exempt = plan.replace(', src/auth/LoginForm.test.ts', '').replace('Test cases:', 'Tests: none - This task only configures the runner used by application tests.\nTest cases:')
+    assert.equal(cursorPlanError(exempt), null)
+    assert.match(cursorPlanError(exempt.replace('none - This task only configures the runner used by application tests.', 'none')) ?? '', /applicability rationale/)
+  })
+
+  it('requires final whole-application build, tests, review and every scoped screen', () => {
+    const legacy = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replaceAll('    status: pending', '    status: pending\n    category: shared-foundation\n    scope: { screens: [login], graphTasks: [login-route] }')
+    const plan = ensureArchitecture(legacy)
+    assert.equal(cursorPlanError(plan), null)
+    for (const kind of ['build', 'test', 'read']) assert.match(cursorPlanError(plan.replace(new RegExp(`^- ${kind}:.*\\n`, 'm'), '')) ?? '', new RegExp(`needs a ${kind} check`))
+    assert.match(cursorPlanError(plan.replace(/^- measure.*\n/m, '')) ?? '', /measure screen:login/)
+    assert.match(cursorPlanError(plan.replace('### login-form\n', '### login-form\nCheck: npm test\n')) ?? '', /Move checks to Validation/)
+  })
+
   it('preserves root config and dynamic route paths and rejects invalid mixed file lists', () => {
     for (const path of ['app/users/[id]/page.tsx', 'app/[...slug]/page.tsx', 'app/(account)/page.tsx', 'package.json']) {
       const plan = behaviorPlan().replace('src/auth/LoginForm.tsx', path)
@@ -285,6 +319,7 @@ Goal: E
     const facts = emptyFacts()
     assert.match(acceptCursorPlan(evidencedBackend, facts, 'react', true) ?? '', /Refused backend-handler evidence/)
     facts.returned.add('file:src/server/routes.ts')
+    facts.returned.add('screen:login')
     assert.equal(acceptCursorPlan(evidencedBackend, facts, 'react', true), null)
     assert.match(cursorPlanError(scoped.replace('      graphTasks: [login-form]', '      graphTasks: []')) ?? '', /explicit graphTasks/)
     assert.match(cursorPlanError(scoped.replace('category: screen-component', 'category: invented')) ?? '', /supported category/)

@@ -120,13 +120,13 @@ export function todoContextMessage(
       todo.requirementIds.length > 0 ? `Requirement scope: ${todo.requirementIds.join(', ')}` : '',
       todo.nodeIds.length > 0 ? `Figma node scope: ${todo.nodeIds.join(', ')}` : '',
       todo.behaviorId ? `Behavior ${todo.behaviorId}. Decision ${todo.decisionId}: ${todo.decision}` : '',
-      todo.behaviorGoal ? `Behavior goal, ${todo.architecture ? 'checked against the app after the file todos' : 'checked after this behavior\'s files exist'}: ${todo.behaviorGoal}` : '',
+      todo.behaviorGoal ? `Behavior goal, ${sequential ? 'covered by whole-application validation after ALL implementation and test-file TODOs' : todo.architecture ? 'checked against the app after the file todos' : 'checked after this behavior\'s files exist'}: ${todo.behaviorGoal}` : '',
       todo.use ? `Use: ${todo.use}` : '',
       todo.goal ? `File goal: ${todo.goal}` : '',
       todo.exportsName ? `Write:\nExports: ${todo.exportsName}\nData: ${todo.dataFlow}\nMount: ${todo.mount}\nConstraints: ${todo.constraints}` : '',
       todo.architecture ? `Project architecture:\n${todo.architecture}` : '',
       todo.architecture ? sequential ? 'Only the declared Files are writable. Prerequisite source contracts are read-only inputs, not complete source or semantic verification. Later TODOs own remaining files and shell integration. Do not skip the declared path, install dependencies or edit docs/.' : 'Files is the intended path. You may edit the shell and other project files, and you may change, replace, or skip that path, when that is what makes the behavior goal true. You may install one package when the recipe cannot be met with the current stack. Do not change the framework or the styling system. Do not edit docs/.' : '',
-      todo.behaviorId ? (todo.architecture ? 'Follow Use and Write. Leave the behavior decision for the goal check after this behavior\'s file todos.' : 'Follow Use. Leave the behavior decision for the goal check after the files in this behavior are written.') : '',
+      todo.behaviorId ? (sequential ? 'Implement the declared source AND test files and inline Test cases in this TODO. Do not execute tests, builds, diagnostics, browser checks or behavior reviews. All validation happens for the whole application after the entire TODO sequence is generated.' : todo.architecture ? 'Follow Use and Write. Leave the behavior decision for the goal check after this behavior\'s file todos.' : 'Follow Use. Leave the behavior decision for the goal check after the files in this behavior are written.') : '',
       `Approved implementation section:\n${todo.section}`,
       `Framework: ${config.framework}. Do not substitute another framework or component library.`,
       'The active section below is the implementation flow. Read docs/planning/implementation-plan.md when you need the rest of that file.',
@@ -145,6 +145,43 @@ export function todoContextMessage(
 
 export function serializedTodoContextSize(messages: AgentMessage[]): number {
   return JSON.stringify(messages.filter((message) => message.name === 'design_context')).length
+}
+
+export interface TaskContextPackets {
+  version: string
+  pages: string[]
+  active: number
+}
+
+export function taskContextPages(entries: { label: string; content: string }[], limit: number): string[] {
+  const pages: string[] = []
+  let page = ''
+  for (const entry of entries) {
+    let offset = 0
+    while (offset < entry.content.length) {
+      let length = Math.min(entry.content.length - offset, Math.max(1, limit - 1024))
+      let chunk = ''
+      while (length > 0) {
+        chunk = `${entry.label} [${offset}:${offset + length}/${entry.content.length}]\n${entry.content.slice(offset, offset + length)}`
+        if (JSON.stringify(chunk).length <= limit) break
+        length = Math.floor(length / 2)
+      }
+      if (length === 0) throw new Error('Context packet metadata exceeds the available prompt budget.')
+      if (page && JSON.stringify(`${page}\n\n${chunk}`).length > limit) { pages.push(page); page = '' }
+      page = page ? `${page}\n\n${chunk}` : chunk
+      offset += length
+    }
+  }
+  if (page) pages.push(page)
+  return pages
+}
+
+export function sourceModuleReferences(path: string, content: string): string[] {
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true, /[jt]sx$/.test(path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  return source.statements.flatMap((statement) => {
+    const module = ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) ? statement.moduleSpecifier : undefined
+    return module && ts.isStringLiteral(module) ? [module.text] : []
+  })
 }
 
 export function prerequisiteSourceContract(path: string, content: string): string {

@@ -29,6 +29,51 @@ const LOGIN_IDS = [
 ]
 
 describe('compiled plan', () => {
+  it('publishes inline tests with their implementation TODO and only one final validation section', () => {
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    const bundle = compileBlueprint(input, 'approved')
+    const plan = `---
+name: Application
+overview: Implement the approved application.
+taskSchemaVersion: 2
+testingPolicy: integrated-final
+todos:
+  - id: application
+    behavior: application
+    content: Implement application and integration tests.
+    status: pending
+    category: shared-foundation
+    scope: {}
+---
+## Decisions
+- d-app: Preserve approved behavior and integration.
+## Behavior application
+Decision: d-app
+Goal: The whole application satisfies approved requirements.
+### application
+Use: Approved application requirements
+Files: src/App.tsx, src/App.test.tsx
+Goal: Compose and test the application.
+Test cases: Navigation and API errors preserve cross-feature state.
+## Validation
+- build: The application compiles.
+- test: The application tests pass.
+- read: The whole application satisfies approved requirements. Decision: d-app. Files: src/App.tsx, src/App.test.tsx
+## Tests
+- Application-owned navigation and API integration coverage.
+`
+    const documents = renderPlanDocuments({ ...bundle.model, cursorPlan: plan })
+    const published = documents['planning/implementation-plan.md']!
+    const breakdown = documents['planning/task-breakdown.md']!
+    assert.ok(published.startsWith(plan))
+    assert.equal(published.match(/^## Validation$/gm)?.length, 1)
+    assert.match(breakdown, /Test cases: Navigation and API errors preserve cross-feature state/)
+    assert.match(breakdown, /Files: src\/App.tsx, src\/App.test.tsx/)
+    assert.match(breakdown, /one whole-application Validation phase/)
+    assert.doesNotMatch(breakdown, /^## Verification$/m)
+  })
+
   it('rejects a v2 TODO whose exact serialized context exceeds the shared limit', () => {
     const input = loginGenerationInput()
     input.project.plan.framework = 'react'

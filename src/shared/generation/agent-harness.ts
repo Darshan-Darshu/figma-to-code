@@ -7,7 +7,7 @@ import { generationAllowed } from './config.js'
 import { errorLocations, formatExcerpt, missedPatchExcerpt, prependExcerpts, sourceWindow } from './error-context.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
 import { readCursorPlan, readTaskSchemaVersion, readPlanValidation, readPlanBehaviors, readPlanArchitecture, cursorPlanError, type CursorTodo, type PlanArchitecture, type PlanBehavior, type PlanCheck } from './planning-tools.js'
-import { prerequisiteSourceContract, serializedTodoContextSize, todoContextMessage, TODO_CONTEXT_CHAR_LIMIT } from './task-context.js'
+import { prerequisiteSourceContract, serializedTodoContextSize, sourceModuleReferences, taskContextPages, todoContextMessage, TODO_CONTEXT_CHAR_LIMIT, type TaskContextPackets } from './task-context.js'
 import { declarationsFromContracts, invalidCustomProperties, renderTokenCss } from './token-css.js'
 import type { GenerationEvent, TodoStage, ToolResult } from './protocol.js'
 import {
@@ -83,6 +83,7 @@ interface DocumentReceipt {
   next: number | null
   total: number
   content: string
+  version?: string
   error?: string
 }
 
@@ -98,13 +99,14 @@ export interface TaskProgress {
   evidence: string[]
   recentActions: string[]
   toolViolations?: string[]
+  lastSaveFailure?: string
   stopReason?: string
 }
 
 export interface AgentState {
   generationPolicy?: 'sequential-final'
   taskProgress?: TaskProgress
-  todos: Record<string, { title?: string; stage: TodoStage; edits: number; checks: { check: string; ok: boolean; detail: string }[]; behaviorId?: string; role?: 'file' | 'goal'; context?: { index: string[]; documents: string[]; text: string; summary: string; ready: boolean; receipts?: Record<string, DocumentReceipt>; sources?: Record<string, { version: string; contract: string }>; required?: string[]; preparationTurns?: number; approachTurns?: number } }>
+  todos: Record<string, { title?: string; stage: TodoStage; edits: number; checks: { check: string; ok: boolean; detail: string }[]; behaviorId?: string; role?: 'file' | 'goal'; context?: { index: string[]; documents: string[]; text: string; summary: string; ready: boolean; receipts?: Record<string, DocumentReceipt>; sources?: Record<string, { version: string; contract: string }>; sourceIndex?: string[]; requestedSources?: string[]; packets?: TaskContextPackets; required?: string[]; preparationTurns?: number; approachTurns?: number } }>
   behaviors: Record<string, { stage: 'files' | 'goal' | 'completed' | 'blocked'; written: string[]; summary: string }>
   elapsedMs?: number
   phaseElapsedMs?: number
@@ -159,6 +161,7 @@ function readTaskProgress(value: unknown): TaskProgress | undefined {
   progress.recentActions = strings(record.recentActions).slice(-8).map((action) => action.slice(0, 240))
   const violations = strings(record.toolViolations).filter((name) => /^[a-z_]{1,64}$/.test(name)).slice(-4)
   if (violations.length > 0) progress.toolViolations = violations
+  if (typeof record.lastSaveFailure === 'string') progress.lastSaveFailure = record.lastSaveFailure.slice(0, 600)
   if (typeof record.stopReason === 'string') progress.stopReason = record.stopReason.slice(0, 240)
   return progress
 }
@@ -445,7 +448,7 @@ export async function runAgentHarness(input: {
       io.emit({ kind: 'task', id: blockedTask, stage: 'blocked', line: message })
       if (state.taskProgress?.taskId === blockedTask) {
         state.taskProgress.stage = 'blocked'
-        state.taskProgress.stopReason ??= /preparation did not complete/i.test(message) ? 'preparation' : /token/i.test(message) ? 'tokens' : /time budget|deadline/i.test(message) ? 'time' : /prepar/i.test(message) ? 'preparation' : /iteration/i.test(message) ? 'iterations' : fatalToolFailure ? 'tool' : 'quality_or_provider'
+        state.taskProgress.stopReason ??= /context.*(?:budget|limit)|contracts exceed/i.test(message) ? 'context_overflow' : /preparation did not complete/i.test(message) ? 'preparation' : /token/i.test(message) ? 'tokens' : /time budget|deadline/i.test(message) ? 'time' : /prepar/i.test(message) ? 'preparation' : /iteration/i.test(message) ? 'iterations' : fatalToolFailure ? 'tool' : 'quality_or_provider'
       }
     }
     await io.call('browser', { action: 'stop' }).catch(() => undefined)
@@ -489,8 +492,12 @@ export async function runAgentHarness(input: {
     }
   }
   const planChecks = validation.checks
+  const applicationContract = JSON.stringify({ specification: input.spec, requirements: input.planning?.requirements ?? [] })
+  const applicationDocuments = sequential && applicationContract.length > TODO_CONTEXT_CHAR_LIMIT / 4 ? ['docs/contracts/project-spec.json', 'docs/contracts/requirements.json'] : []
+  const applicationBrief = applicationDocuments.length > 0 ? `Read these approved application contracts completely using lossless pages: ${applicationDocuments.join(', ')}. These are required evidence, not optional excerpts.` : applicationContract
+  const applicationPlan = planText.length > TODO_CONTEXT_CHAR_LIMIT / 4 ? 'Read the entire approved plan at docs/planning/implementation-plan.md using lossless pages; no plan content is omitted from required review.' : planText
   if (todos.length > 0) {
-    const taskEvents = behaviors.length > 0
+    const taskEvents = behaviors.length > 0 && !sequential
       ? behaviors.flatMap((behavior) => [
           ...todos.filter((todo) => todo.behaviorId === behavior.id).map((todo) => ({ id: todo.id, title: todo.content, behaviorId: behavior.id, role: 'file' as const })),
           { id: `goal:${behavior.id}`, title: behavior.goal, behaviorId: behavior.id, role: 'goal' as const }
@@ -499,6 +506,7 @@ export async function runAgentHarness(input: {
     io.emit({ kind: 'tasks', artifactId: input.config.artifactId, tasks: taskEvents, ...(sequential ? { generationPolicy: 'sequential-final' } : {}) })
     for (const behavior of behaviors) {
       state.behaviors[behavior.id] ??= { stage: 'files', written: [], summary: '' }
+      if (sequential) continue
       const goalId = `goal:${behavior.id}`
       const goalPassed = state.screenNotes.some((note) => note.screenId === goalId && note.status === 'pass')
       state.todos[goalId] ??= { stage: goalPassed ? 'completed' : 'pending', edits: 0, checks: [], behaviorId: behavior.id, role: 'goal', title: behavior.goal }
@@ -515,7 +523,7 @@ export async function runAgentHarness(input: {
       }
       io.emit({ kind: 'task', id: todo.id, stage: state.todos[todo.id]!.stage })
     }
-    for (const behavior of behaviors) io.emit({ kind: 'task', id: `goal:${behavior.id}`, stage: state.todos[`goal:${behavior.id}`]!.stage })
+    if (!sequential) for (const behavior of behaviors) io.emit({ kind: 'task', id: `goal:${behavior.id}`, stage: state.todos[`goal:${behavior.id}`]!.stage })
     const oversized = todos.find((todo) => serializedTodoContextSize([todoContextMessage(input.config, todo, input.graph, input.contexts)]) > TODO_CONTEXT_CHAR_LIMIT)
     if (oversized) return finish(1, `Todo ${oversized.id} exceeds the ${TODO_CONTEXT_CHAR_LIMIT}-character approved task-context budget before implementation. Split this TODO in Plan.`, 'blocked', 'Blocked')
     if (sequential && state.generationPolicy !== 'sequential-final') {
@@ -549,13 +557,22 @@ export async function runAgentHarness(input: {
           io.emit({ kind: 'feed', line: `Recovered ${behavior.id}: premature shell validation is deferred until all TODOs are generated. Saved files and consumed budgets are preserved.` })
         } else if (!failure) state.screenNotes = state.screenNotes.filter((note) => note.screenId !== goalId)
         if (!state.screenNotes.some((note) => note.screenId === goalId)) {
-          state.todos[goalId]!.stage = 'pending'
           state.behaviors[behavior.id]!.stage = 'files'
-          io.emit({ kind: 'task', id: goalId, stage: 'pending' })
         }
       }
       state.generationPolicy = 'sequential-final'
       state.matched = false
+    }
+    if (sequential) {
+      for (const id of Object.keys(state.todos).filter((id) => id.startsWith('goal:'))) delete state.todos[id]
+      state.screenNotes = state.screenNotes.filter((note) => !note.screenId.startsWith('goal:'))
+      if (state.phaseKind === 'goal') {
+        state.phaseKind = ''
+        state.activeScreen = ''
+        state.messages = []
+        state.phaseReads = []
+        state.matched = false
+      }
     }
     if (input.state.blocked?.taskId && state.todos[input.state.blocked.taskId]?.stage === 'blocked') {
       state.screenNotes = state.screenNotes.map((note) => note.screenId === input.state.blocked!.taskId && note.status === 'fail' ? { ...note, attempts: 0 } : note)
@@ -669,7 +686,8 @@ export async function runAgentHarness(input: {
   }
   const stopForNonprogress = async (todo: CursorTodo, progress: TaskProgress) => {
     const violation = progress.toolViolations?.length ? ` Provider tool violation: ${progress.toolViolations.join(', ')} was not offered on the final task turn.` : ''
-    const reason = `${todo.id}: no implementation progress after ${progress.turns} turns and ${progress.reads} exploratory calls without an owned file change.${violation} This pass has no implementation allowance remaining. Restart generation explicitly to begin a new allowance, or review the plan if evidence is missing; existing files and completed work are preserved.`
+    const saveFailure = progress.lastSaveFailure ? ` Last save failed: ${progress.lastSaveFailure}` : ''
+    const reason = `${todo.id}: no implementation progress after ${progress.turns} turns and ${progress.reads} exploratory calls without an owned file change.${saveFailure}${violation} This pass has no implementation allowance remaining. Restart generation explicitly to begin a new allowance, or review the plan if evidence is missing; existing files and completed work are preserved.`
     progress.stage = 'blocked'
     progress.stopReason = 'nonprogress'
     state.blocked = { taskId: todo.id, reason }
@@ -751,13 +769,15 @@ export async function runAgentHarness(input: {
     const planWork = Boolean(activeTodo) || state.phaseKind === 'validate' || state.phaseKind === 'goal'
     const closure = !understanding && (planWork ? closureOnly(iteration, stepLimit) : closureOnly(iteration) && state.builtEdits === state.edits && state.screenEdits > 0)
     const completionTurn = !!activeTodo && todoCompletionTurn(state, activeTodo)
+    const approachTurn = sequential && understanding && preparation?.approachTurns === 1 && preparationDelivered(preparation)
     let tools = state.phaseKind === 'goal'
       ? goalTools(closure)
       : state.activeScreen === 'validation-read'
         ? readCheckTools(closure)
         : state.phaseKind === 'validate'
           ? validationTools(planChecks, closure)
-          : toolsForTodo(state.phaseKind === 'repair' ? repairTools() : agentTools(closure, false), activeTodo, closure, understanding ? undefined : progress, completionTurn)
+              : toolsForTodo(state.phaseKind === 'repair' ? repairTools() : agentTools(closure, false), activeTodo, closure, understanding ? undefined : progress, completionTurn)
+            if (approachTurn) tools = tools.filter((tool) => TODO_APPROACH_TOOLS.has(tool.function.name))
         if (sequential && activeTodo) tools = tools.filter((tool) => !['run_command', 'measure_screen', 'diagnostics'].includes(tool.function.name))
     if (progress) {
       const content = [
@@ -765,6 +785,14 @@ export async function runAgentHarness(input: {
         `Owned files: ${activeTodo!.files.join(', ')}. Changed this pass: ${state.phaseFiles.join(', ') || 'none'}.`,
         `Implementation allowance: ${Math.max(0, IMPLEMENTATION_TURN_LIMIT - progress.turns)} turns, ${Math.max(0, 16 - progress.reads)} exploratory calls before ${sequential ? 'an owned content change, unchanged report with a reason, or concrete blocker' : 'an owned content change or explicit blocker'} is required.`,
         completionTurn ? 'Final task turn: no further discovery or preparation tools are available. Edit the declared Files, or call report_phase with unchanged and a reason for existing saved files, or blocked for missing information. The harness reads saved files internally; application validation remains deferred. No additional allowance is granted.' : '',
+        approachTurn ? TODO_APPROACH_TEXT : '',
+        preparation?.packets && preparation.packets.active < preparation.packets.pages.length - 1 ? `Required context packet ${preparation.packets.active + 1}/${preparation.packets.pages.length} is delivered. Read it, then call prepare_task with packet:"next". Approach acknowledgement is locked until all packets are delivered.` : '',
+        sequential ? activeTodo!.files.map((file) => state.createdFiles.includes(file)
+          ? `Run-created owned file: ${file}. write_file may replace it; edit_file may change an exact snippet.`
+          : progress.evidence.some((reference) => reference.startsWith(`${file}:`))
+            ? `Existing owned file: ${file}. Use edit_file with an exact unique snippet from the delivered source; write_file will be rejected.`
+            : `Unconfirmed owned file: ${file}. write_file creates missing files only; if it already exists, read it and use edit_file.`).join('\n') : '',
+        progress.lastSaveFailure ? `Last save failed: ${progress.lastSaveFailure}` : '',
         `Current evidence references: ${progress.evidence.slice(-6).join('; ') || 'No source evidence recorded yet.'}`,
         preparation?.summary ? `Accepted approach: ${preparation.summary.slice(0, 600)}` : preparation?.required?.every((file) => preparation.documents.includes(file)) ? 'Next required action: read the delivered documents, then call prepare_task with summary containing the implementation approach and validation strategy.' : 'Next required action: call prepare_task with documents (use documents:"" for baseline guidance, plus any relevant indexed Markdown paths). Ordinary source and plan reads do not deliver required preparation documents. After delivery, read that context and call prepare_task again with summary.'
       ].filter(Boolean).join('\n')
@@ -775,7 +803,7 @@ export async function runAgentHarness(input: {
     if (serializedTodoContextSize(state.messages) > TODO_CONTEXT_CHAR_LIMIT) return { kind: 'exit', result: await finish(1, 'Required task context exceeds the safe prompt budget. Split this TODO into smaller steps in Plan.', 'blocked', 'Blocked') }
     if (preparation && understanding) {
       preparation.preparationTurns = (preparation.preparationTurns ?? 0) + 1
-      if (preparation.required && preparation.required.every((file) => preparation.documents.includes(file))) preparation.approachTurns = (preparation.approachTurns ?? 0) + 1
+      if (preparationDelivered(preparation)) preparation.approachTurns = (preparation.approachTurns ?? 0) + 1
     }
     state.pendingModelAt = now()
     state.pendingModelLimitMs = Math.max(1, Math.min(limits.deadlineMs, remaining()))
@@ -785,7 +813,7 @@ export async function runAgentHarness(input: {
     const modelLabel = state.phaseKind === 'goal' || state.phaseKind === 'validate' || activeTodo?.behaviorId
       ? behaviorLabel(understanding ? 'Understanding' : state.phaseKind === 'goal' ? 'Checking goal' : state.activeScreen === 'validation-read' ? 'Checking application' : 'Implementing')
       : state.activeScreen
-    let turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: state.pendingModelLimitMs, taskId: state.activeScreen, waitKind: waitKind(), label: modelLabel, progress, constrained: completionTurn })
+    let turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: state.pendingModelLimitMs, taskId: state.activeScreen, waitKind: waitKind(), label: modelLabel, progress, constrained: completionTurn || approachTurn })
     state.pendingModelAt = undefined
     state.pendingModelLimitMs = undefined
     rememberPhaseUsage(turn)
@@ -796,7 +824,7 @@ export async function runAgentHarness(input: {
       state.pendingModelAt = now()
       state.pendingModelLimitMs = Math.max(1, Math.min(limits.deadlineMs, remaining()))
       await save()
-      turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: state.pendingModelLimitMs, taskId: state.activeScreen, waitKind: waitKind(), label: modelLabel, progress, constrained: completionTurn })
+      turn = await completeAgentWithProgress(io, state.messages, tools, { deadlineMs: state.pendingModelLimitMs, taskId: state.activeScreen, waitKind: waitKind(), label: modelLabel, progress, constrained: completionTurn || approachTurn })
       state.pendingModelAt = undefined
       state.pendingModelLimitMs = undefined
       rememberPhaseUsage(turn)
@@ -823,7 +851,7 @@ export async function runAgentHarness(input: {
         ? 'Call report_goal after reading the created files and the Decisions section.'
         : state.activeScreen === 'validation-read'
           ? 'Call report_phase with summary pass or fail after reading the named files.'
-          : activeTodo ? completionHint : 'Call a tool, or call attempt_completion when the screens are implemented.'
+          : approachTurn ? TODO_APPROACH_TEXT : activeTodo ? completionHint : 'Call a tool, or call attempt_completion when the screens are implemented.'
       state.messages.push({ role: 'user', content: ask })
       state.iteration = iteration
       if (state.implementationRequired) state.implementationTurns += 1
@@ -831,12 +859,12 @@ export async function runAgentHarness(input: {
       await save()
       continue
     }
-    if (progress && completionTurn) {
+    if (progress && (completionTurn || approachTurn)) {
       const offered = new Set(tools.map((tool) => tool.function.name))
       const rejected = turn.toolCalls.filter((call) => !offered.has(call.name)).map((call) => /^[a-z_]{1,64}$/.test(call.name) ? call.name : 'invalid-tool-name')
       if (rejected.length > 0) progress.toolViolations = [...new Set([...(progress.toolViolations ?? []), ...rejected])].slice(-4)
     }
-    const outcome = await applyCalls(turn, closure, input, state, io, streak, names, screenFiles, activeTodo, state.phaseKind === 'goal' ? completeGoal : state.activeScreen === 'validation-read' ? completeReadReport : state.phaseKind === 'validate' ? completeValidation : activeTodo ? (call) => completeTaskReport(call, activeTodo!) : undefined)
+    const outcome = await applyCalls(turn, closure, input, state, io, streak, names, screenFiles, activeTodo, state.phaseKind === 'goal' ? completeGoal : state.activeScreen === 'validation-read' ? completeReadReport : state.phaseKind === 'validate' ? completeValidation : activeTodo ? (call) => completeTaskReport(call, activeTodo!) : undefined, approachTurn)
     if (implementing && progress!.revision === progressRevision) progress!.turns += 1
     if (activeTodo && progress?.stage === 'blocked' && state.blocked?.taskId === activeTodo.id) {
       state.iteration = iteration
@@ -995,9 +1023,7 @@ export async function runAgentHarness(input: {
     const passed = (id: string) => state.screenNotes.some((note) => note.screenId === id && note.status === 'pass')
     if (sequential) {
       const todo = todos.find((item) => !passed(item.id))
-      if (todo) return { id: todo.id, kind: 'file', todo }
-      const behavior = behaviors.find((item) => !passed(`goal:${item.id}`))
-      return behavior ? { id: `goal:${behavior.id}`, kind: 'goal', behavior } : null
+      return todo ? { id: todo.id, kind: 'file', todo } : null
     }
     if (behaviors.length === 0) {
       const todo = nextTodo(todos, state.screenNotes)
@@ -1135,11 +1161,11 @@ export async function runAgentHarness(input: {
 
   async function completeReadReport(call: AgentToolCall): Promise<'pass' | 'fail' | 'retry'> {
     const reads = planChecks.filter((check): check is Extract<PlanCheck, { kind: 'read' }> => check.kind === 'read')
-    const required = [...new Set(reads.flatMap((check) => check.files).concat('docs/planning/implementation-plan.md'))]
+    const required = [...new Set(reads.flatMap((check) => check.files).concat('docs/planning/implementation-plan.md', sequential ? todos.flatMap((todo) => todo.files).concat(architecture?.shell ?? [], state.phaseFiles, applicationDocuments) : []))]
     const seen = new Set(state.phaseReads.map(projectPath))
     const missing = required.filter((file) => !seen.has(file))
     if (missing.length > 0) {
-      remember(state, call, { ok: false, text: `Read the Decisions section and every validation file before report_phase: ${missing.join(', ')}`, code: 'rejected' })
+      remember(state, call, { ok: false, text: `Read the Decisions section and every validation file before report_phase. Complete-read evidence is missing for: ${missing.join(', ')}. Use read_file with format: page from offset 0 and follow next until null. Line windows and truncated reads do not count as complete.`, code: 'rejected' })
       return 'retry'
     }
     const summary = call.arguments.summary || ''
@@ -1147,10 +1173,16 @@ export async function runAgentHarness(input: {
       const issue = [...reads.map((check) => check.outcome), summary || 'A read check failed.'].join('\n')
       remember(state, call, { ok: false, text: issue, code: 'failed' })
       rememberVerdict(state, issue)
+      if (sequential) {
+        const prior = state.screenNotes.find((note) => note.screenId === 'application')
+        const attempts = (prior?.status === 'fail' ? prior.attempts : 0) + 1
+        state.screenNotes = [...state.screenNotes.filter((note) => note.screenId !== 'application'), { screenId: 'application', status: 'fail', note: issue, attempts }]
+      }
       return 'fail'
     }
     remember(state, call, { ok: true, text: validationPassedMessage() })
     rememberVerdict(state, null)
+    if (sequential) state.screenNotes = [...state.screenNotes.filter((note) => note.screenId !== 'application'), { screenId: 'application', status: 'pass', note: summary, attempts: 1 }]
     return 'pass'
   }
 
@@ -1226,6 +1258,7 @@ export async function runAgentHarness(input: {
   }
 
   function validationPassedMessage(): string {
+    if (sequential) return 'The whole application passed validation.'
     return planChecks.some((check) => check.kind === 'measure') ? 'The screens match the design.' : 'The plan checks passed.'
   }
 
@@ -1257,7 +1290,7 @@ export async function runAgentHarness(input: {
   async function finishReadOrMatch(resume = false): Promise<{ code: number; message: string; state: AgentState }> {
     if (nextWork()) return runTodoLead()
     const reads = planChecks.filter((check) => check.kind === 'read')
-    if (reads.length === 0) {
+    if (reads.length === 0 && !sequential) {
       state.matched = true
       state.blocked = null
       return finish(0, validationPassedMessage(), 'verified', 'Matched')
@@ -1266,7 +1299,7 @@ export async function runAgentHarness(input: {
     state.activeScreen = 'validation-read'
     if (!resume) {
       state.phaseReads = []
-      state.phaseFiles = []
+      if (!sequential) state.phaseFiles = []
       state.iteration = 0
       state.implementationTurns = 0
       state.implementationRequired = false
@@ -1276,8 +1309,8 @@ export async function runAgentHarness(input: {
     activeTodo = null
     const lines = reads.map((check) => `- ${check.outcome} Decision: ${check.decisionId}. Files: ${check.files.join(', ')}`)
     state.messages = [
-      { role: 'system', content: 'You check validation reads. Do not edit the project. Read every named file and docs/planning/implementation-plan.md, then call report_phase. Use summary pass when every read check holds, or summary fail and the outcome that is missing.' },
-      { role: 'user', name: 'design_context', content: ['Read these validation checks before report_phase.', ...lines].join('\n') }
+      { role: 'system', content: sequential ? 'Review the whole approved application as one integrated system, not one behavior at a time. Do not edit. Check every approved requirement, behavior goal, route, interaction, API contract, test case, and architecture integration for missing or inconsistent work. Read the implementation plan, every declared source/test file and shell completely using read_file format: page from offset 0, following next until null; batch independent reads. Individual checks are coverage criteria, not separate validation tasks. Call report_phase with summary pass only when the entire application satisfies its approved scope; otherwise summary fail with concrete missing or broken functionality and affected files. Do not claim runtime or visual checks that were not executed.' : 'You check validation reads. Do not edit the project. Read every named file and docs/planning/implementation-plan.md, then call report_phase. Use summary pass when every read check holds, or summary fail and the outcome that is missing.' },
+      { role: 'user', name: 'design_context', content: sequential ? ['Whole-application review. Read these validation checks as part of the complete application coverage contract.', ...lines, `Required source/test files: ${[...new Set(todos.flatMap((todo) => todo.files).concat(architecture?.shell ?? [], state.phaseFiles))].join(', ')}`, `Approved implementation plan:\n${applicationPlan}`, `Approved application contract:\n${applicationBrief}`].join('\n') : ['Read these validation checks before report_phase.', ...lines].join('\n') }
     ]
     io.emit({ kind: 'status', mode: 'running', label: 'Checking validation' })
     const stopped = await runWorker(MAX_ITERATIONS)
@@ -1287,6 +1320,10 @@ export async function runAgentHarness(input: {
       state.blocked = null
       return finish(0, validationPassedMessage(), 'verified', 'Matched')
     }
+    if (sequential && (state.screenNotes.find((note) => note.screenId === 'application')?.attempts ?? 0) >= 2) {
+      state.blocked = { taskId: 'application', reason: `The whole application failed validation after repair. ${state.lastVerdict}` }
+      return finish(1, state.blocked.reason, 'blocked', 'Blocked')
+    }
     return runFixWorker(false, state.lastVerdict || reads.map((check) => check.outcome).join('\n'))
   }
 
@@ -1294,7 +1331,7 @@ export async function runAgentHarness(input: {
     state.phaseKind = 'validate'
     state.activeScreen = 'validation'
     if (!resume) {
-      state.phaseFiles = []
+      if (!sequential) state.phaseFiles = []
       state.iteration = 0
       state.implementationTurns = 0
       state.implementationRequired = false
@@ -1303,7 +1340,7 @@ export async function runAgentHarness(input: {
       resetPhaseTime()
       activeTodo = null
       state.messages = fixOpening(issue, planChecks)
-      if (sequential) state.messages.push({ role: 'user', content: `All file TODOs are generated. Repair the final application failure without replaying them. Approved Architecture:\n${architecture?.section ?? 'none'}\nApproved file goals:\n${todos.map((todo) => `${todo.id}: ${todo.goal}\n${todo.section}`).join('\n')}` })
+      if (sequential) state.messages.push({ role: 'user', content: `All implementation and test-file TODOs are generated. Repair the whole application's missing or broken approved functionality without replaying TODOs. All final checks and the application-wide review must pass again after edits. Approved plan:\n${applicationPlan}\nApproved application contract:\n${applicationBrief}` })
       io.emit({ kind: 'feed', tone: 'note', line: 'Validation fix' })
     }
     state.validationBaseline ??= state.edits
@@ -1539,10 +1576,11 @@ async function applyCalls(
   names: string[],
   screenFiles: ReadonlySet<string>,
   todo: CursorTodo | null = null,
-  onReport?: (call: AgentToolCall) => Promise<'pass' | 'fail' | 'retry'>
+  onReport?: (call: AgentToolCall) => Promise<'pass' | 'fail' | 'retry'>,
+  approachTurn = false
 ): Promise<{ done: true; result: { code: number; message: string; state: AgentState } } | { done: true; phase: 'pass' | 'fail' } | { done: false }> {
   const calls = turn.toolCalls
-  const deliveredBeforeTurn = todo ? state.todos[todo.id]?.context?.text : undefined
+  const deliveredBeforeTurn = todo ? preparationDeliveryKey(state.todos[todo.id]?.context) : undefined
   const progress = todo ? state.taskProgress : undefined
   const prepared = !!todo && state.todos[todo.id]?.context?.ready === true
   const completionTurn = !!todo && todoCompletionTurn(state, todo)
@@ -1563,7 +1601,7 @@ async function applyCalls(
       readResults.set(index, { ok: false, code: 'rejected', text: completionTurn ? 'The final task turn is reserved for owned edits or report_phase with unchanged and a reason, or blocked with missing information. Further discovery is closed; no additional allowance is granted.' : 'Exploration allowance exhausted. Use the delivered evidence to edit the owned files or report a concrete blocker.' })
       return
     }
-    readResults.set(index, await executeCall(call, closure, input, state, io, streak, names, screenFiles, todo, completionTurn))
+    readResults.set(index, await executeCall(call, closure, input, state, io, streak, names, screenFiles, todo, completionTurn, approachTurn))
   }))
   const settleTail = (index: number) => {
     for (let tail = index + 1; tail < calls.length; tail += 1) {
@@ -1573,7 +1611,11 @@ async function applyCalls(
   }
   for (const [index, call] of calls.entries()) {
     if (progress) progress.recentActions = [...progress.recentActions, `${call.name}${call.arguments.path ? ` ${projectPath(call.arguments.path).slice(0, 180)}` : ''}`].slice(-8)
-    if (todo && call.name === 'prepare_task' && state.todos[todo.id]?.context?.text !== deliveredBeforeTurn) {
+    if (approachTurn && (!TODO_APPROACH_TOOLS.has(call.name) || (call.name === 'report_phase' && call.arguments.outcome !== 'blocked'))) {
+      remember(state, call, { ok: false, code: 'rejected', text: TODO_APPROACH_TEXT })
+      continue
+    }
+    if (todo && call.name === 'prepare_task' && preparationDeliveryKey(state.todos[todo.id]?.context) !== deliveredBeforeTurn) {
       remember(state, call, { ok: false, code: 'rejected', text: 'Read the newly delivered documents in the next model turn before acknowledging the implementation approach.' })
       continue
     }
@@ -1584,6 +1626,10 @@ async function applyCalls(
     if (call.name === 'attempt_completion' || call.name === 'report_phase' || call.name === 'report_goal') {
       streak.push(call.name)
       names.push(call.name)
+      if (state.generationPolicy === 'sequential-final' && state.phaseKind === 'validate' && call.name !== 'report_phase') {
+        remember(state, call, { ok: false, code: 'rejected', text: 'Call report_phase for the whole application. Separate behavior reports cannot complete application validation.' })
+        continue
+      }
       if (todo && call.name !== 'report_phase') {
         remember(state, call, { ok: false, code: 'rejected', text: 'Call report_phase to report this TODO.' })
         continue
@@ -1622,7 +1668,7 @@ async function applyCalls(
       continue
     }
     if (call.name === 'measure_screen') {
-      const result = await executeCall(call, closure, input, state, io, streak, names, screenFiles, todo, completionTurn)
+      const result = await executeCall(call, closure, input, state, io, streak, names, screenFiles, todo, completionTurn, approachTurn)
       remember(state, call, result)
       rememberVerdict(state, result.ok ? null : result.text)
       if (todo && call.arguments.screenId) {
@@ -1636,7 +1682,7 @@ async function applyCalls(
       }
       continue
     }
-    remember(state, call, await executeCall(call, closure, input, state, io, streak, names, screenFiles, todo, completionTurn))
+    remember(state, call, await executeCall(call, closure, input, state, io, streak, names, screenFiles, todo, completionTurn, approachTurn))
   }
   return { done: false }
 }
@@ -1786,8 +1832,10 @@ async function executeCall(
   names: string[],
   screenFiles: ReadonlySet<string>,
   todo: CursorTodo | null = null,
-  completionTurn = !!todo && todoCompletionTurn(state, todo)
+  completionTurn = !!todo && todoCompletionTurn(state, todo),
+  approachTurn = false
 ): Promise<ToolResult> {
+  if (approachTurn && !TODO_APPROACH_TOOLS.has(call.name)) return { ok: false, code: 'rejected', text: TODO_APPROACH_TEXT }
   if (todo && state.generationPolicy === 'sequential-final' && ['run_command', 'diagnostics', 'measure_screen'].includes(call.name)) return { ok: false, code: 'rejected', text: 'Application validation is deferred until all TODOs are generated.' }
   if (completionTurn && !TODO_COMPLETION_TOOLS.has(call.name)) return { ok: false, code: 'rejected', text: 'The final task turn is reserved for owned edits or report_phase with unchanged and a reason, or blocked with missing information. Further discovery is closed; no additional allowance is granted.' }
   if (todo && state.todos[todo.id]?.context?.ready && state.taskProgress?.warned && ['glob_files', 'grep_repo', 'list_dir'].includes(call.name)) return { ok: false, code: 'rejected', text: 'Broad discovery is closed after the progress warning. Read a specific prerequisite file, edit the owned file, or report a concrete blocker.' }
@@ -1846,6 +1894,7 @@ async function executeCall(
       : lineChange(call.arguments.old_string ?? '', call.arguments.new_string ?? '')
     const normalizedCall = { ...call, arguments: { ...call.arguments, path: edited } }
     let result = await dispatch(normalizedCall, state, io)
+    if (!result.ok && todo && state.taskProgress?.taskId === todo.id) state.taskProgress.lastSaveFailure = `${call.name} ${edited}: ${result.text}`.slice(0, 600)
     if (result.ok && todo && result.changed === undefined) {
       const after = await io.call('read_file', { path: edited })
       if (!after.ok || !before?.ok && before?.code !== 'not_found') return { ok: false, code: 'failed', text: 'The tool did not provide change evidence and the saved file change could not be verified. Read the file before retrying.' }
@@ -1856,7 +1905,7 @@ async function executeCall(
       clearMeasured(state)
       if (call.name === 'write_file') rememberCreated(state, edited)
       state.edits += 1
-      if (state.phaseKind === 'validate') {
+      if (state.phaseKind === 'validate' && state.generationPolicy !== 'sequential-final') {
         for (const [behaviorId, behavior] of Object.entries(state.behaviors)) {
           if (behavior.stage !== 'completed') continue
           const goalId = `goal:${behaviorId}`
@@ -1872,6 +1921,7 @@ async function executeCall(
           state.taskProgress.turns = 0
           state.taskProgress.reads = 0
           state.taskProgress.warned = false
+          delete state.taskProgress.lastSaveFailure
           state.taskProgress.evidence = state.taskProgress.evidence.filter((reference) => !reference.startsWith(`${edited}:`))
         }
         state.todos[todo.id]!.edits += 1
@@ -2308,7 +2358,7 @@ function systemPrompt(mode: 'screen' | 'todo' | 'fix' = 'screen'): string {
 }
 
 function sequentialTodoPrompt(): string {
-  return 'You generate one approved plan TODO. Prepare its required context and implementation approach, then read and implement its declared Files only. Batch independent design and token reads; use get_nodes depth 2 with an exact component parentId and follow next offsets. Call report_phase after successful saves. If the existing saved files already implement this TODO, report unchanged with a reason; the harness obtains bounded complete snapshots and stable readback of every declared file. Do not make meaningless edits or reread the entire source merely to record saved-file completion. Source line windows may be partial; use read_file format page with offset 0 and follow next offsets when complete source delivery is needed. Use blocked for concrete missing information. Do not run builds, tests, diagnostics, measurements, or application reviews: all application validation runs after every TODO is generated. Later TODOs own the remaining components and shell integration. Do not copy read_file line-number prefixes into edits. Keep the approved framework and dependencies. Do not start the dev server.'
+  return 'You generate one approved plan TODO. Prepare its required context and implementation approach, then read and implement its declared Files only. Use edit_file for existing files, including scaffold files, with an exact unique old_string and its new_string replacement. Use write_file only for missing files or files this run already created; it cannot replace an existing scaffold file. Save both the implementation and its owned tests before reporting completion. Batch independent design and token reads; use get_nodes depth 2 with an exact component parentId and follow next offsets. Call report_phase after successful saves. If the existing saved files already implement this TODO, report unchanged with a reason; the harness obtains bounded complete snapshots and stable readback of every declared file. Do not make meaningless edits or reread the entire source merely to record saved-file completion. Source line windows may be partial; use read_file format page with offset 0 and follow next offsets when complete source delivery is needed. Use blocked for concrete missing information. Do not run builds, tests, diagnostics, measurements, or application reviews: all application validation runs after every TODO is generated. Later TODOs own the remaining components and shell integration. Do not copy read_file line-number prefixes into edits. Keep the approved framework and dependencies. Do not start the dev server.'
 }
 
 function fixOpening(issue: string, checks: PlanCheck[]): AgentMessage[] {
@@ -2468,7 +2518,7 @@ function readDocumentReceipts(value: unknown): Record<string, DocumentReceipt> |
     if (!['failed', 'received-excerpt', 'received-complete'].includes(receipt.status) || typeof receipt.content !== 'string' || !Number.isSafeInteger(receipt.offset) || receipt.offset < 0 || !Number.isSafeInteger(receipt.total) || receipt.total < receipt.content.length || (receipt.next !== null && (!Number.isSafeInteger(receipt.next) || receipt.next < 0 || receipt.next > receipt.total))) continue
     if (receipt.status === 'received-complete' && (receipt.next !== null || receipt.content.length !== receipt.total)) continue
     if (receipt.status === 'received-excerpt' && (receipt.next === null || receipt.next !== receipt.content.length || receipt.next >= receipt.total)) continue
-    Object.defineProperty(receipts, file, { value: { status: receipt.status, offset: receipt.offset, next: receipt.next, total: receipt.total, content: receipt.content, ...(typeof receipt.error === 'string' ? { error: receipt.error } : {}) }, enumerable: true, writable: true, configurable: true })
+    Object.defineProperty(receipts, file, { value: { status: receipt.status, offset: receipt.offset, next: receipt.next, total: receipt.total, content: receipt.content, ...(typeof receipt.version === 'string' ? { version: receipt.version } : {}), ...(typeof receipt.error === 'string' ? { error: receipt.error } : {}) }, enumerable: true, writable: true, configurable: true })
   }
   return receipts
 }
@@ -2487,15 +2537,20 @@ function readTodoProgress(value: unknown): AgentState['todos'] {
     const receipts = readDocumentReceipts(context?.receipts)
     const documents = strings(context?.documents).filter((file) => receipts?.[file]?.status === 'received-complete' || receipts?.[file]?.status === 'received-excerpt')
     const required = strings(context?.required)
+    const savedPackets = context?.packets as Partial<TaskContextPackets> | undefined
+    const packets = savedPackets && typeof savedPackets.version === 'string' && Array.isArray(savedPackets.pages) && savedPackets.pages.length > 0 && savedPackets.pages.length <= 5 && savedPackets.pages.every((page) => typeof page === 'string' && JSON.stringify(page).length <= 24_000) && Number.isSafeInteger(savedPackets.active) && savedPackets.active! >= 0 && savedPackets.active! < savedPackets.pages.length ? { version: savedPackets.version, pages: [...savedPackets.pages], active: savedPackets.active! } : undefined
     const sources = context?.sources && typeof context.sources === 'object' && !Array.isArray(context.sources) ? Object.fromEntries(Object.entries(context.sources).flatMap(([path, entry]) => {
       const source = entry as { version?: unknown; contract?: unknown } | null
       return !reviewAgentPath(path) && source && typeof source.version === 'string' && typeof source.contract === 'string' ? [[path, { version: source.version, contract: source.contract }]] : []
     })) : undefined
     const restored = context && typeof context.text === 'string' && typeof context.summary === 'string' ? {
       index: strings(context.index), documents, text: receipts ? context.text : '', summary: receipts ? context.summary : '',
-      ready: !!receipts && context.ready === true && !!context.summary.trim() && required.every((file) => documents.includes(file)),
+      ready: !!receipts && context.ready === true && !!context.summary.trim() && required.every((file) => documents.includes(file)) && (!savedPackets || !!packets && packets.active === packets.pages.length - 1),
       ...(receipts ? { receipts: { ...receipts }, required, preparationTurns: finiteDuration(context.preparationTurns), approachTurns: finiteDuration(context.approachTurns) } : {}),
-      ...(sources ? { sources } : {})
+      ...(sources ? { sources } : {}),
+      ...(Array.isArray(context.sourceIndex) ? { sourceIndex: strings(context.sourceIndex).filter((path) => !reviewAgentPath(path)) } : {}),
+      ...(Array.isArray(context.requestedSources) ? { requestedSources: strings(context.requestedSources).filter((path) => !reviewAgentPath(path)) } : {}),
+      ...(packets ? { packets } : {})
     } : undefined
     Object.defineProperty(result, id, { value: { title: typeof item.title === 'string' ? item.title : undefined, stage, edits: finiteDuration(item.edits), checks, ...(typeof item.behaviorId === 'string' ? { behaviorId: item.behaviorId } : {}), ...(item.role === 'file' || item.role === 'goal' ? { role: item.role } : {}), context: restored }, enumerable: true, writable: true, configurable: true })
   }
@@ -2545,6 +2600,8 @@ function nextUnfinishedScreen(screens: ProjectSpec['screens'], notes: ScreenNote
 }
 
 const TODO_COMPLETION_TOOLS = new Set(['edit_file', 'write_file', 'report_phase'])
+const TODO_APPROACH_TOOLS = new Set(['prepare_task', 'report_phase'])
+const TODO_APPROACH_TEXT = 'Final approach turn: call prepare_task with summary containing the implementation approach and final application validation strategy, or documents naming genuinely missing guidance. Use report_phase with outcome blocked for concrete missing information. Further exploration and edits are closed for this turn; no additional allowance is granted.'
 
 function todoCompletionTurn(state: AgentState, todo: CursorTodo): boolean {
   const progress = state.taskProgress
@@ -2618,15 +2675,44 @@ async function indexTaskDocuments(todo: CursorTodo, state: AgentState, io: Agent
   pinTaskContext(todo, state)
 }
 
+function preparationDelivered(context: NonNullable<AgentState['todos'][string]['context']>): boolean {
+  return !!context.required && context.required.every((file) => context.documents.includes(file)) && (!context.packets || context.packets.active === context.packets.pages.length - 1)
+}
+
+function preparationDeliveryKey(context: AgentState['todos'][string]['context']): string {
+  return `${evidenceVersion(JSON.stringify([context?.text, context?.sources]))}\n${context?.packets?.version ?? ''}:${context?.packets?.active ?? ''}`
+}
+
 function pinTaskContext(todo: CursorTodo, state: AgentState): void {
   const context = state.todos[todo.id]!.context!
   const opening = state.messages.find((message) => message.name === 'design_context')
   if (!opening) throw new Error('The approved task context is missing.')
   const sources = Object.entries(context.sources ?? {}).map(([path, source]) => `Source: ${path}@${source.version}\n${source.contract}`).join('\n\n')
-  const documents = `${context.text}${sources ? `\n\nPrerequisite source contracts (read-only declarations and exact implementation excerpts where types are implicit; not complete-source or semantic evidence):\n${sources}` : ''}`
-  const content = pinnedTaskContextContent(opening.content, documents, context.summary)
+  const catalog = context.sourceIndex?.length ? `\n\nAvailable earlier completed source paths (read-only; request needed paths with prepare_task sources):\n${context.sourceIndex.join('\n')}` : ''
+  let documents = `${context.text}${sources ? `\n\nPrerequisite source contracts (read-only declarations and exact implementation excerpts where types are implicit; not complete-source or semantic evidence):\n${sources}` : ''}${catalog}`
+  let content = pinnedTaskContextContent(opening.content, documents, context.summary)
+  const size = (text: string) => serializedTodoContextSize([{ ...opening, content: text }])
+  if (state.generationPolicy === 'sequential-final' && (context.packets || size(content) > TODO_CONTEXT_CHAR_LIMIT)) {
+    const core = context.text + catalog + '\n\nSelected prerequisite versions:\n' + Object.entries(context.sources ?? {}).map(([path, source]) => `${path}@${source.version}`).join('\n')
+    const entries = Object.entries(context.sources ?? {}).map(([path, source]) => ({ label: `Source: ${path}@${source.version}`, content: source.contract }))
+    const coreSize = size(pinnedTaskContextContent(opening.content, core, context.summary))
+    const limit = Math.min(24_000, TODO_CONTEXT_CHAR_LIMIT - coreSize - 4096)
+    if (limit < 2048) throw new Error(`Context budget exceeded: core=${coreSize}, documents=${JSON.stringify(context.text).length}, sources=${JSON.stringify(sources).length}, limit=${TODO_CONTEXT_CHAR_LIMIT}. Mandatory core cannot fit; narrow the required scope in Plan.`)
+    const version = evidenceVersion(JSON.stringify([core, entries]))
+    if (context.packets?.version !== version) {
+      const pages = taskContextPages(entries, limit)
+      const available = Math.min(5, 6 - (context.preparationTurns ?? 0))
+      if (pages.length > available) throw new Error(`Context budget exceeded: required evidence needs ${pages.length} packets plus approach acknowledgement, beyond the remaining ${available} of six preparation turns. Core=${coreSize}, documents=${JSON.stringify(context.text).length}, sources=${JSON.stringify(sources).length}, limit=${TODO_CONTEXT_CHAR_LIMIT}. Narrow the required dependencies or split the TODO in Plan.`)
+      context.packets = { version, pages, active: 0 }
+      context.ready = false
+      context.summary = ''
+    }
+    const packets = context.packets
+    documents = `${core}\n\nRequired context packet ${packets.active + 1}/${packets.pages.length} (${packets.version}). Earlier packets were delivered, not semantically verified. Mandatory rules and approved requirements remain above. Use prepare_task packet:"next" after reading this packet; acknowledge the approach only after the last packet. Request needed source paths from the catalog rather than loading unrelated siblings.\n\n${packets.pages[packets.active] ?? ''}`
+    content = pinnedTaskContextContent(opening.content, documents, context.summary)
+  }
   const candidate = state.messages.map((message) => message === opening ? { ...message, content } : message)
-  if (serializedTodoContextSize(candidate) > TODO_CONTEXT_CHAR_LIMIT) throw new Error('Required task context exceeds the safe prompt budget. Split this TODO into smaller steps in Plan.')
+  if (serializedTodoContextSize(candidate) > TODO_CONTEXT_CHAR_LIMIT) throw new Error(`Required task context exceeds the safe prompt budget: total=${serializedTodoContextSize(candidate)}, documents=${JSON.stringify(context.text).length}, sources=${JSON.stringify(sources).length}, limit=${TODO_CONTEXT_CHAR_LIMIT}. Narrow required evidence or split an irreducible TODO in Plan.`)
   opening.content = content
 }
 
@@ -2634,11 +2720,27 @@ async function refreshPrerequisiteSources(todo: CursorTodo, state: AgentState, i
   if (state.generationPolicy !== 'sequential-final') return false
   const context = state.todos[todo.id]?.context
   if (!context) return false
+  if (context.ready) await verifyContextDocuments(context, io)
   const todos = prerequisitePlans.get(state) ?? []
   const earlier = todos.slice(0, todos.findIndex((candidate) => candidate.id === todo.id))
-  const selected = todo.dependsOn.length > 0 ? earlier.filter((candidate) => todo.dependsOn.includes(candidate.id)) : earlier.filter((candidate) => state.todos[candidate.id]?.stage === 'completed' && (candidate.screenIds.some((screen) => todo.screenIds.includes(screen)) || todo.screenIds.length > 0 && ['api-client', 'shared-foundation'].includes(candidate.category ?? '')))
+  const completed = earlier.filter((candidate) => state.todos[candidate.id]?.stage === 'completed')
+  context.sourceIndex = [...new Set(completed.flatMap((candidate) => candidate.files))].filter((path) => !todo.files.includes(path) && !reviewAgentPath(path))
+  const imports: string[] = []
+  for (const path of completed.length > 0 ? todo.files.filter((file) => /\.[cm]?[jt]sx?$/.test(file)) : []) {
+    const read = await io.call('read_file', { path })
+    if (!read.ok) { if (read.code === 'not_found') continue; throw new Error(`Cannot inspect owned imports for ${path}: ${read.text}`) }
+    for (const reference of sourceModuleReferences(path, read.text)) {
+      if (!reference.startsWith('.')) continue
+      const segments = path.split('/').slice(0, -1)
+      for (const part of reference.split('/')) { if (part === '..') segments.pop(); else if (part !== '.') segments.push(part) }
+      imports.push(segments.join('/').replace(/\.[cm]?[jt]sx?$/, ''))
+    }
+  }
+  const mentioned = new Set(todo.section.match(/[A-Za-z_$][A-Za-z0-9_$]*/g) ?? [])
+  const selected = completed.filter((candidate) => todo.dependsOn.includes(candidate.id) || candidate.files.some((path) => imports.some((reference) => [reference, `${reference}/index`].includes(path.replace(/\.[cm]?[jt]sx?$/, ''))) || todo.section.includes(path) || mentioned.has(path.split('/').pop()!.replace(/\.[cm]?[jt]sx?$/, ''))) || !!candidate.exportsName && candidate.exportsName.split(/[^A-Za-z0-9_$]+/).filter((name) => name.length > 2).some((name) => mentioned.has(name)))
   for (const id of todo.dependsOn) if (!selected.some((candidate) => candidate.id === id && state.todos[id]?.stage === 'completed')) throw new Error(`Required prerequisite ${id} is not an earlier completed approved TODO.`)
-  const paths = [...new Set(selected.flatMap((candidate) => candidate.files))].filter((path) => !todo.files.includes(path))
+  const paths = [...new Set([...selected.flatMap((candidate) => candidate.files.filter((path) => todo.dependsOn.includes(candidate.id) || !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(path))), ...(context.requestedSources ?? [])])].filter((path) => !todo.files.includes(path))
+  for (const path of paths) if (!context.sourceIndex.includes(path)) throw new Error(`Required prerequisite ${path} is not an earlier completed approved source.`)
   const sources: Record<string, { version: string; contract: string }> = {}
   let changed = JSON.stringify(Object.keys(context.sources ?? {}).sort()) !== JSON.stringify([...paths].sort())
   for (const path of paths) {
@@ -2649,7 +2751,7 @@ async function refreshPrerequisiteSources(todo: CursorTodo, state: AgentState, i
     const contract = prerequisiteSourceContract(path, read.text)
     sources[path] = { version, contract }
     changed ||= context.sources?.[path]?.version !== version
-    if (JSON.stringify(sources).length > TODO_CONTEXT_CHAR_LIMIT) throw new Error('Prerequisite source contracts exceed the bounded task context limit. Narrow or split the TODO in Plan.')
+    if (JSON.stringify(sources).length > TODO_CONTEXT_CHAR_LIMIT * 5) throw new Error('Prerequisite source contracts exceed the bounded packet limit. Narrow or split the TODO in Plan.')
   }
   if (changed) {
     context.ready = false
@@ -2672,6 +2774,30 @@ async function readContextPage(io: AgentIO, file: string, offset: number): Promi
 async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentState, io: AgentIO): Promise<ToolResult> {
   const context = state.todos[todo.id]?.context
   if (!context) return { ok: false, code: 'rejected', text: 'Task document discovery has not completed.' }
+  if (call.arguments.packet) {
+    if (call.arguments.packet !== 'next' || !context.packets || context.packets.active >= context.packets.pages.length - 1) return { ok: false, code: 'rejected', text: 'No next required context packet is available.' }
+    const { active, version } = context.packets
+    try {
+      await verifyContextDocuments(context, io)
+      await refreshPrerequisiteSources(todo, state, io)
+      if (context.packets.version !== version || context.packets.active !== active) return { ok: false, code: 'rejected', text: 'Required evidence changed; read the refreshed first context packet before continuing.' }
+      context.packets.active += 1
+      context.approachTurns = 0
+      context.ready = false
+      pinTaskContext(todo, state)
+      return { ok: true, text: `Required context packet ${context.packets.active + 1}/${context.packets.pages.length} delivered in design_context. Read it before the next prepare_task call. Edits remain locked.` }
+    } catch (error) {
+      context.ready = false
+      const message = error instanceof Error ? error.message : String(error)
+      state.blocked = { taskId: todo.id, reason: message }
+      return { ok: false, code: 'failed', text: message }
+    }
+  }
+  if (call.arguments.sources !== undefined) {
+    const requested = call.arguments.sources.split('\n').map((path) => path.trim()).filter(Boolean)
+    if (requested.some((path) => !context.sourceIndex?.includes(path))) return { ok: false, code: 'rejected', text: 'Request prerequisite sources only from the earlier completed source catalog after baseline preparation.' }
+    context.requestedSources = [...new Set([...(context.requestedSources ?? []), ...requested])]
+  }
   const requested = (call.arguments.documents ?? '').split('\n').map((file) => file.trim()).filter(Boolean)
   const explicit = todo.documents
   const baseline = context.index.filter((file) => /^(?:AGENTS|CLAUDE|README|PROJECT_SPEC)\.md$/i.test(file) || /^docs\/(?:PROJECT_SPEC\.md|generation\/.*\.md)$/i.test(file) || /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/i.test(file) && todo.files.some((source) => source.startsWith(file.slice(0, file.lastIndexOf('/') + 1))))
@@ -2694,6 +2820,7 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
       let offset = 0
       let content = ''
       let total: number | undefined
+      let version: string | undefined
       let stopped = ''
       do {
         if (io.cancelled()) throw new Error('Context preparation stopped.')
@@ -2703,11 +2830,14 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
           throw new Error(`Cannot read required context ${file}: ${result.text} Required context was not delivered; edits remain locked.`)
         }
         const page = JSON.parse(result.text)
+        if (offset > 0 && page.version !== version) throw new Error(`Changed context version for ${file}. Retry the task with fresh preparation.`)
+        if (page.version !== undefined && typeof page.version !== 'string') throw new Error(`Invalid context version for ${file}.`)
+        version = page.version
         if (page.path !== file || page.offset !== offset || typeof page.content !== 'string' || !Number.isSafeInteger(page.total) || page.total < 0 || (total !== undefined && total !== page.total)) throw new Error(`Invalid or changed context page for ${file}. Retry the task.`)
         total = page.total
         content += page.content
         if (content.length > page.total || (page.next !== null && (page.next !== offset + page.content.length || page.next <= offset || page.next >= page.total))) throw new Error(`Invalid context continuation for ${file}.`)
-        receipts[file] = { status: 'failed', offset, next: page.next, total: page.total, content }
+        receipts[file] = { status: 'failed', offset, next: page.next, total: page.total, content, ...(version === undefined ? {} : { version }) }
         const status = page.next === null ? 'received-complete' : firstPageOnly ? 'received-excerpt' : 'failed'
         const continuation = status === 'received-excerpt' ? `\n${file}: the first page is included. The remainder is still on disk. Continue at offset ${page.next} of ${page.total}.` : ''
         const candidateText = [
@@ -2722,7 +2852,8 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
         if (!opening) throw new Error('The approved task context is missing.')
         const candidateContent = pinnedTaskContextContent(opening.content, candidateText, context.summary)
         const candidateMessages = state.messages.map((message) => message === opening ? { ...message, content: candidateContent } : message)
-        if (serializedTodoContextSize(candidateMessages) > TODO_CONTEXT_CHAR_LIMIT) throw new Error(`Required context ${file} would exceed the ${TODO_CONTEXT_CHAR_LIMIT}-character safe prompt budget. Split this TODO in Plan or select smaller required context.`)
+        if (serializedTodoContextSize(candidateMessages) > TODO_CONTEXT_CHAR_LIMIT && state.generationPolicy !== 'sequential-final') throw new Error(`Required context ${file} would exceed the ${TODO_CONTEXT_CHAR_LIMIT}-character safe prompt budget. Split this TODO in Plan or select smaller required context.`)
+        if (JSON.stringify(candidateText).length > TODO_CONTEXT_CHAR_LIMIT * 5) throw new Error(`Required context ${file} exceeds the bounded packet storage limit. Narrow the required evidence in Plan.`)
         if (page.next === null) {
           if (content.length !== total) throw new Error(`Incomplete context delivery for ${file}.`)
           receipts[file]!.status = 'received-complete'
@@ -2752,10 +2883,12 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
       context.approachTurns = 0
       pinTaskContext(todo, state)
       const note = notes.length ? `\n${notes.join('\n')}` : ''
-      return { ok: true, text: `Required documents were delivered in design_context. Read them, follow relevant cross-references, then call prepare_task with your implementation approach. Edits remain locked.${note}` }
+      return { ok: true, text: `Required context was delivered in design_context. Read it and follow relevant cross-references. ${context.packets && !preparationDelivered(context) ? 'Call prepare_task with packet:"next" in later turns until every required packet is delivered, then acknowledge your implementation approach.' : 'Call prepare_task with your implementation approach in a later turn.'} Edits remain locked.${note}` }
     }
     const summary = String(call.arguments.summary ?? '').trim()
+    if (!preparationDelivered(context)) return { ok: false, code: 'rejected', text: 'Read every required context packet first. Call prepare_task with packet:"next" before providing the implementation approach.' }
     if (!summary) return { ok: false, code: 'rejected', text: 'Review the Markdown index and delivered documents, then provide an implementation approach and validation strategy in summary.' }
+    await verifyContextDocuments(context, io)
     context.summary = summary
     pinTaskContext(todo, state)
     context.ready = true
@@ -2769,6 +2902,18 @@ async function prepareTodo(call: AgentToolCall, todo: CursorTodo, state: AgentSt
     const message = error instanceof Error ? error.message : String(error)
     state.blocked = { taskId: todo.id, reason: message }
     return { ok: false, code: 'failed', text: message }
+  }
+}
+
+async function verifyContextDocuments(context: NonNullable<AgentState['todos'][string]['context']>, io: AgentIO): Promise<void> {
+  for (const file of context.documents) {
+    const receipt = context.receipts?.[file]
+    if (!receipt?.version) continue
+    const result = await readContextPage(io, file, 0)
+    if (!result.ok || JSON.parse(result.text).version !== receipt.version) {
+      context.ready = false
+      throw new Error(`Required context ${file} changed after delivery. Retry the task with fresh preparation; edits remain locked.`)
+    }
   }
 }
 

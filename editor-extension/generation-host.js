@@ -48,8 +48,9 @@ class GenerationPanel {
         this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: 'Saved generation belongs to another approved artifact. Restart generation to use this plan; existing files are preserved.' })
         return
       }
-      this.state = applyGenerationEvent(this.state, { kind: 'tasks', artifactId: marker.artifactId, generationPolicy: saved.agentGenerationPolicy, tasks: Object.entries(saved.agentTodos).map(([id, todo]) => ({ id, title: typeof todo?.title === 'string' ? todo.title : id, ...(typeof todo?.behaviorId === 'string' ? { behaviorId: todo.behaviorId } : {}), ...(todo?.role === 'goal' || todo?.role === 'file' ? { role: todo.role } : {}) })) })
-      for (const [id, todo] of Object.entries(saved.agentTodos)) {
+      const tasks = Object.entries(saved.agentTodos).filter(([id, todo]) => saved.agentGenerationPolicy !== 'sequential-final' || !id.startsWith('goal:') && todo?.role !== 'goal')
+      this.state = applyGenerationEvent(this.state, { kind: 'tasks', artifactId: marker.artifactId, generationPolicy: saved.agentGenerationPolicy, tasks: tasks.map(([id, todo]) => ({ id, title: typeof todo?.title === 'string' ? todo.title : id, ...(typeof todo?.behaviorId === 'string' ? { behaviorId: todo.behaviorId } : {}), ...(todo?.role === 'goal' || todo?.role === 'file' ? { role: todo.role } : {}) })) })
+      for (const [id, todo] of tasks) {
         if (!todo || typeof todo !== 'object') continue
         this.state = applyGenerationEvent(this.state, { kind: 'task', id, stage: todo.stage, line: saved.blocked?.taskId === id ? saved.blocked.reason : '' })
         for (const check of Array.isArray(todo.checks) ? todo.checks : []) this.state = applyGenerationEvent(this.state, { kind: 'feed', taskId: id, tone: 'check', line: `${check.check}: ${check.detail}` })

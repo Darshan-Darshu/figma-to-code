@@ -1,5 +1,5 @@
 import { commandText, frameworkAdapter, type FrameworkAdapter } from './adapter.js'
-import { readCursorPlan } from './planning-tools.js'
+import { readCursorPlan, readPlanTestingPolicy } from './planning-tools.js'
 import type { PlanModel, SpecScreen } from './types.js'
 
 const NONE = 'Nothing is recorded.'
@@ -453,6 +453,7 @@ export function compilerPlanning(model: PlanModel): { implementation: string; ta
 function taskBreakdown(model: PlanModel): string {
   const cursorTodos = model.cursorPlan?.trim() ? readCursorPlan(model.cursorPlan) : null
   if (cursorTodos?.some((todo) => todo.category)) {
+    const integrated = readPlanTestingPolicy(model.cursorPlan ?? '') === 'integrated-final'
     const groups: [NonNullable<(typeof cursorTodos)[number]['category']>, string][] = [
       ['shared-foundation', 'Shared foundation'],
       ['screen-component', 'Screen components and behavior'],
@@ -463,8 +464,10 @@ function taskBreakdown(model: PlanModel): string {
       ['verification', 'Verification']
     ]
     const lines = ['# Task breakdown', '', 'These category lists are derived from the canonical executable TODO sequence in implementation-plan.md.', '']
+    if (integrated) lines.push('Implementation and test files are written together in each owning TODO. After all TODOs are generated, one whole-application Validation phase checks the approved scope, repairs gaps, and revalidates. There are no separate behavior-validation TODOs.', '')
     for (const [category, title] of groups) {
       const todos = cursorTodos.filter((todo) => todo.category === category)
+      if (integrated && category === 'verification') continue
       lines.push(`## ${title}`, '')
       if (todos.length === 0) lines.push(NONE, '')
       for (const todo of todos) {
@@ -477,6 +480,7 @@ function taskBreakdown(model: PlanModel): string {
         ]
         const anchor = todo.id.toLowerCase().replace(/[^a-z0-9 -]/g, '').trim().replace(/\s+/g, '-')
         lines.push(`### ${todo.id}`, '', `[Canonical TODO](implementation-plan.md#${anchor})`, '', todo.content, '', `Scope: ${scope.join(', ') || 'shared project scope'}`, `Depends on: ${todo.dependsOn.join(', ') || 'none'}`, `Files: ${todo.files.join(', ') || 'none'}`, `Required Markdown: ${todo.documents.join(', ') || 'none'}`, `Use: ${todo.use || 'see the canonical TODO'}`, `Goal: ${todo.goal || 'see the canonical TODO'}`, '')
+        if (integrated) lines.push(...(todo.section.match(/^(?:Test cases|Tests):[^\r\n]*/gmi) ?? []), '')
       }
     }
     return lines.join('\n')

@@ -97,7 +97,8 @@ function planFromBrief(brief: string): string {
     `### ${step.id} ${step.title}`,
     '',
     `Use: ${step.read || 'the attached source.'} ${step.line}`.trim(),
-    'Files: src/App.tsx',
+    `Files: src/App.tsx, src/${step.id}.test.ts`,
+    `Test cases: ${step.line || 'Recorded behavior'} succeeds; approved error and boundary states are handled without breaking application integration.`,
     'Write:',
     `Exports: ${exportName(step.id)}`,
     `Data: ${step.line || 'Recorded behavior.'}`,
@@ -107,13 +108,14 @@ function planFromBrief(brief: string): string {
     step.line,
     operationLine
   ].filter(Boolean).join('\n')).join('\n\n')
-  const validation = ['- build: The project builds.', ...planned.filter((step) => step.read.startsWith('screen:')).map((step) => `- measure ${step.read}: The recorded screen matches.`)]
+  const validation = ['- build: The project builds.', '- test: The application tests pass.', '- read: The whole application satisfies every approved requirement and integration. Decision: d-plan. Files: src/App.tsx', ...planned.filter((step) => step.read.startsWith('screen:')).map((step) => `- measure ${step.read}: The recorded screen matches.`)]
   const checks = planned.map((step) => step.read.startsWith('screen:') ? `- measure ${step.read}` : '- npm run build')
   return [
     '---',
     'name: Feature',
     'overview: Implement the attached feature from the recorded sources.',
     'taskSchemaVersion: 2',
+    'testingPolicy: integrated-final',
     'todos:',
     todos,
     'isProject: false',
@@ -126,6 +128,7 @@ function planFromBrief(brief: string): string {
     'Shell: src/App.tsx',
     'Tree:',
     '- src/App.tsx — application shell and screen files',
+    ...planned.map((step) => `- src/${step.id}.test.ts - tests owned by ${step.id}`),
     'Mounts:',
     ...planned.filter((step) => step.read.startsWith('screen:')).map((step) => `- ${step.id}: ${exportName(step.id)} from src/App.tsx at / in src/App.tsx`),
     'How to write:',
@@ -200,6 +203,9 @@ describe('planning harness', () => {
         const system = messages.find((message) => message.role === 'system')?.content ?? ''
         assert.match(system, /Shell means the project UI file/)
         assert.match(system, /## Architecture\nShell: <shell-file>\nTree:/)
+        assert.match(system, /testingPolicy: integrated-final/)
+        assert.match(system, /implementation AND test file within that same TODO/)
+        assert.match(system, /Behavior goals are coverage criteria, not separate reviewers/)
         const plan = planFromBrief(briefOf(messages))
         if (writes === 1) return turn([call('write_plan', { body: plan.replace('Shell: src/App.tsx\n', '') })])
         const feedback = messages.filter((message) => message.role === 'tool').map((message) => message.content).join('\n')
@@ -307,7 +313,7 @@ describe('planning harness', () => {
     assert.equal(writes, 2)
     assert.equal(result.publish, false)
     assert.match(result.message, /same plan and validation issues repeated/)
-    assert.ok(diagnostics.some((detail) => detail.includes('codes: unread-source')))
+    assert.ok(diagnostics.some((detail) => /codes:.*unread-source/.test(detail)))
     assert.ok(diagnostics.every((detail) => !detail.includes('screen:missing')))
   })
 

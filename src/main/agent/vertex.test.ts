@@ -15,18 +15,19 @@ interface FakeModels {
 }
 
 describe('Vertex AI provider', () => {
-  for (const constrained of [false, true]) it(`constrains only the generation completion tool set: ${constrained}`, async (context) => {
+  for (const phase of ['generation', 'planning']) for (const names of [['read_file', 'report_phase'], ['edit_file', 'write_file', 'report_phase'], ['prepare_task', 'report_phase']]) it(`constrains deadline tools only during generation: ${phase} ${names.join(',')}`, async (context) => {
     let request: Record<string, unknown> = {}
     useCloud(context, { generateContentStream: async function* (input) {
       request = input
       yield { candidates: [{ content: { parts: [{ functionCall: { name: 'report_phase', args: { summary: 'Saved.' } } }] } }] }
     } })
-    const names = constrained ? ['edit_file', 'write_file', 'report_phase'] : ['read_file', 'report_phase']
     const tools: ToolDefinition[] = names.map((name) => ({ type: 'function', function: { name, description: name, parameters: { type: 'object', properties: { summary: { type: 'string', description: 'Result.' } }, required: [] } } }))
-    const result = await completeBoundedGenerationAgent([{ role: 'user', content: 'Finish the active task.' }], tools)
+    const complete = phase === 'generation' ? completeBoundedGenerationAgent : completePlanningAgentTurn
+    const result = await complete([{ role: 'user', content: 'Finish the active task.' }], tools)
     assert.equal(result.failed, undefined)
     const config = request.config as { toolConfig?: unknown; tools: { functionDeclarations: { name: string }[] }[] }
     assert.deepEqual(config.tools[0]!.functionDeclarations.map((tool) => tool.name), names)
+    const constrained = phase === 'generation' && !names.includes('read_file')
     assert.deepEqual(config.toolConfig, constrained ? { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: names } } : undefined)
   })
 

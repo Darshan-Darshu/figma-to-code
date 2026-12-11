@@ -51,6 +51,22 @@ function bugsPanel(context) {
 }
 
 describe('bugs panel', () => {
+  it('restores sequential generation without retired per-behavior validation rows', () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-application-restore-'))
+    try {
+      fs.writeFileSync(path.join(folder, '.figma-plan.json'), JSON.stringify({ artifactId: 'approved' }))
+      fs.writeFileSync(path.join(folder, 'generation-state.json'), JSON.stringify({ agentBudgetArtifactId: 'approved', agentGenerationPolicy: 'sequential-final', agentTodos: { api: { title: 'Implement API and tests', stage: 'completed', role: 'file' }, 'goal:api': { title: 'Retired behavior review', stage: 'validating', role: 'goal' } } }))
+      const panel = createGenerationPanel({ vscode: { window: { showErrorMessage() {} } }, workspaceFolder: () => folder })
+      const page = webview()
+      panel.resolveWebviewView({ webview: page })
+      assert.match(page.htmlText, /Implement API and tests/)
+      assert.doesNotMatch(page.htmlText, /Retired behavior review/)
+      assert.equal(panel.state.generationPolicy, 'sequential-final')
+      assert.deepEqual(panel.state.tasks.map((task) => task.id), ['api'])
+      assert.doesNotMatch(page.htmlText, /data-action="open-app"/)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
   it('restores folder-owned task progress without claiming it is freshly verified', () => {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'generation-restore-'))
     try {

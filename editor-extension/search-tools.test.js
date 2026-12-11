@@ -81,16 +81,24 @@ describe('agent search tools', () => {
       assert.equal(files.length, 206)
       assert.ok(files.includes('README.MD'))
       let content = ''
+      let version
       offset = 0
       do {
         const result = await executeTool(null, folder, '/blue', { name: 'read_file', input: { path: 'README.MD', format: 'page', offset: String(offset) } })
         assert.equal(result.ok, true)
         const page = JSON.parse(result.text)
         assert.equal(page.offset, content.length)
+        assert.match(page.version, /^[a-f0-9]{64}$/)
+        if (version) assert.equal(page.version, version)
+        version = page.version
         content += page.content
         offset = page.next
       } while (offset !== null)
       assert.equal(content, source)
+      fs.writeFileSync(path.join(folder, 'README.MD'), source.replace('last line', 'next line'))
+      const changed = await executeTool(null, folder, '/blue', { name: 'read_file', input: { path: 'README.MD', format: 'page', offset: '0' } })
+      assert.equal(JSON.parse(changed.text).total, source.length)
+      assert.notEqual(JSON.parse(changed.text).version, version)
       const missing = await executeTool(null, folder, '/blue', { name: 'read_file', input: { path: 'missing.md', format: 'page' } })
       assert.equal(missing.code, 'not_found')
       assert.equal(missing.ok, false)

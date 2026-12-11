@@ -1,6 +1,7 @@
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { createHash } = require('node:crypto')
 const { inside, reviewAgentList, reviewAgentPath, reviewEdit, reviewGit, reviewShell } = require('./allow')
 const browser = require('./browser')
 const { createCommandArgs, placeScaffold, scaffoldSource } = require('./scaffold-copy')
@@ -81,7 +82,7 @@ function readFilePage(folder, relative, offsetValue) {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length) return { ok: false, text: 'Rejected read offset.' }
   const content = text.slice(offset, offset + 6000)
   const next = offset + content.length < text.length ? offset + content.length : null
-  return { ok: true, text: JSON.stringify({ path: relative, offset, content, next, total: text.length }) }
+  return { ok: true, text: JSON.stringify({ path: relative, offset, content, next, total: text.length, version: createHash('sha256').update(text).digest('hex') }) }
 }
 
 function listTree(folder, relative) {
