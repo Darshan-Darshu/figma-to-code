@@ -2,6 +2,20 @@
 
 Date: 2026-12-11
 
+## Framework Contract Update: 2026-12-12
+
+This update supersedes the root-only mount and per-behavior review descriptions below for newly compiled frontend plans. React remains supported alongside Vue 3 + Vite, Next.js App Router, and standalone Angular. The selected adapter supplies authoritative syntax, file conventions, styling, API flow and runner guidance to both architecture writers and generation task context. Supported aliases normalize to canonical IDs; unknown frameworks and AngularJS do not fall back to React. React terminology is valid inside Next.js, but not a substitute for Vue or Angular.
+
+New architecture drafts use `Contract: 2` under `## Architecture`. Root `Mounts` still contains one unique entry per screen. Each UI source TODO instead declares its immediate consumer as `Mount: <Export> from <owned-source-path> in <consumer-path>`. All paths must appear in Tree, the source must belong to that TODO, and the mount graph must connect to Shell without cycles. Angular HTML/CSS are ancillary files and may use `Mount: none`; helpers and API files also use `none`. Existing approved root-only plans remain readable.
+
+Final native verification uses the TypeScript parser and the Vue/Angular template compilers rather than accepting a component name in a comment or unused import. Supported structural patterns include React import plus JSX render, Vue SFC setup or component registration plus template render, Next default-exported App Router pages with matching routes and layouts rendering children, and Angular standalone selector imports or connected router configuration with RouterOutlet and bootstrapApplication. Source reads are bounded to 2,000,000 characters; unsupported dynamic patterns fail explicitly. This is structural verification, not execution of arbitrary framework semantics; build, browser measurement and whole-application review remain mandatory. Legacy report_goal behavior is unchanged.
+
+Read validation checks use literal labels and comma-separated paths: `read: <outcome>. Decision: <one-existing-id>. Files: <path>, <path>`. Split checks that cite different decisions. Malformed checks receive this grammar in correction feedback; the writer still has only its initial attempt and two corrections.
+
+Planning checkpoints carry canonical framework and architecture-contract metadata. Retry strictly revalidates candidate plans; compatible metadata-free candidates are stamped, while incompatible candidate/write evidence is removed even if the next writer fails. Completed research, usage, elapsed time and retry consumption are preserved. Approved artifacts and existing command profiles are not silently rewritten.
+
+The planning harness independently bounds each provider request by the smaller of `PLANNING_REQUEST_TIMEOUT_MS` (default 180 seconds) and the remaining `PLANNING_RUN_TIMEOUT_MS` (default 600 seconds). The provider adapter may apply shorter first-response or idle limits. Request deadlines, observed waits and aggregate exhaustion are reported separately. Persisted elapsed time includes wall-clock delays; JavaScript timers cannot preempt a suspended host or blocked event loop. Retry does not refund consumed time. Exhausted failed sessions disable Retry and explicitly offer fresh Replan, which clears generated plan documents and research but retains application source files. No automatic reset, budget increase or saved-project rewrite is performed.
+
 Behavior groups stay. The YAML `todos` list is still only file todos, grouped by `behavior`. Under each `## Behavior <id>`, `Decision`, `Goal`, and optional `Depends on` stay, then the same 1 to 4 file todos. Generation runs those file todos first and checks the behavior goal after them.
 
 `implementation-plan.md` also carries an `## Architecture` section and a prose `Write` recipe on each file todo. The generation agent receives both in the task message. It may change file paths, edit the shell, and add one package when that is what makes the behavior goal true. A goal passes only when the shell file contains the mounted component name.

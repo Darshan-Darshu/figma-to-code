@@ -1,4 +1,4 @@
-import { commandText, frameworkAdapter, type FrameworkId } from './adapter.js'
+import { commandText, frameworkAdapter, namesIncompatibleFramework } from './adapter.js'
 import { compilerPlanning, compilerSections } from './documents.js'
 import type { CompileInput, PlanModel } from './types.js'
 import { compileDesignContract } from './design-contract.js'
@@ -332,16 +332,9 @@ function screenContext(input: CompileInput, screenId: string | undefined): Pick<
   }
 }
 
-const FRAMEWORK_NAMES: { id: FrameworkId; pattern: RegExp }[] = [
-  { id: 'vue', pattern: /\bvue\b/i },
-  { id: 'angular', pattern: /\bangular\b/i },
-  { id: 'next', pattern: /\bnext\.js\b|\bnextjs\b/i },
-  { id: 'react', pattern: /\breact\b/i }
-]
-
 export function namesUnrecordedStructure(text: string, model: PlanModel): boolean {
   const adapter = frameworkAdapter(model.decisions.framework)
-  if (FRAMEWORK_NAMES.some((item) => item.id !== adapter?.id && item.pattern.test(text))) return true
+  if (namesIncompatibleFramework(text, model.decisions.framework)) return true
   const directories = adapter?.directories ?? []
   const tokenFile = adapter?.tokenFile ?? ''
   const extraPaths = adapter?.extraPaths ?? []

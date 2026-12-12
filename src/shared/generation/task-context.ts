@@ -1,4 +1,6 @@
 import ts from 'typescript-api'
+import { frameworkArchitecture } from './adapter.js'
+import { frontendTestGuidance } from './config.js'
 import type { AgentMessage } from './agent-tools.js'
 import type { CursorTodo } from './planning-tools.js'
 import type { GenerationConfig, TaskContext, TaskGraph } from './types.js'
@@ -129,6 +131,8 @@ export function todoContextMessage(
       todo.behaviorId ? (sequential ? 'Implement the declared source AND test files and inline Test cases in this TODO. Do not execute tests, builds, diagnostics, browser checks or behavior reviews. All validation happens for the whole application after the entire TODO sequence is generated.' : todo.architecture ? 'Follow Use and Write. Leave the behavior decision for the goal check after this behavior\'s file todos.' : 'Follow Use. Leave the behavior decision for the goal check after the files in this behavior are written.') : '',
       `Approved implementation section:\n${todo.section}`,
       `Framework: ${config.framework}. Do not substitute another framework or component library.`,
+      frameworkArchitecture(config.framework),
+      frontendTestGuidance(config),
       'The active section below is the implementation flow. Read docs/planning/implementation-plan.md when you need the rest of that file.',
       ...design,
       'Read these when the step needs a rule, an API, or a component:',

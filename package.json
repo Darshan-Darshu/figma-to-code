@@ -21,7 +21,9 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "@angular/compiler": "21.2.27",
     "@google/genai": "^2.32.0",
+    "@vue/compiler-sfc": "3.5.47",
     "marked": "^18.4.1",
     "pixelmatch": "^8.0.0",
     "pngjs": "^7.0.0",

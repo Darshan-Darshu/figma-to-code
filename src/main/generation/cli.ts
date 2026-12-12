@@ -282,6 +282,7 @@ async function runPlanCommand(blueprint: string, target: string, flags: Record<s
       complete,
       completeAgent,
       runBudgetMs: planningWaitSettings().runMs,
+      requestBudgetMs: planningWaitSettings().deadlineMs,
       async onCheckpoint(next) {
         session = next
         try {
@@ -397,6 +398,13 @@ async function panelStatus(blueprint: string, input: CompileInput, approved: boo
   const knowledge = await readKnowledgeFile(blueprint)
   const docFiles = Object.keys(compiled.files).filter((file) => file.endsWith('.md'))
   const statusResult = buildPlanStatus(input, compiled.bundle.model, compiled.bundle.validation, session, knowledge.entries, docFiles, approved && compiled.bundle.validation.ok && !session?.stale)
+  const exhausted = (session?.planningElapsedMs ?? 0) >= planningWaitSettings().runMs
+  if (exhausted && session?.status === 'failed') {
+    const remedy = 'The saved planning time budget is exhausted. Retry cannot renew it. Replan starts fresh and clears generated plan documents; existing application source files are retained.'
+    statusResult.message = `${statusResult.message}\n${remedy}`
+    statusResult.stages = statusResult.stages.map((stage) => stage.state === 'failed' ? { ...stage, detail: `${stage.detail}\n${remedy}` } : stage)
+    statusResult.canRetry = false
+  }
   const origin = await readFile(path.join(blueprint, 'source/workspace.json'), 'utf8').then(JSON.parse).catch(() => null)
   const target: string | null = origin?.target ?? null
   if (!target) return statusResult
@@ -428,7 +436,7 @@ async function panelStatus(blueprint: string, input: CompileInput, approved: boo
     canPlan: empty && !hasMarker && !operation,
     canReplan: Boolean(session || hasMarker) && !operation,
     canContinue: mode === 'questions' && !operation,
-    canRetry: (mode === 'failed' || session?.status === 'needs_revision') && !operation,
+    canRetry: (mode === 'failed' || session?.status === 'needs_revision') && !operation && !exhausted,
     generating
   }
 }
@@ -749,7 +757,7 @@ async function runSessionCommand(
     config: stored.config,
     graph: stored.graph,
     contexts: artifact ? Object.fromEntries(stored.graph.tasks.map((task) => [task.id, taskContext(artifact.model, task.id) ?? undefined])) : Object.fromEntries(await Promise.all(stored.graph.tasks.map(async (task) => [task.id, await readContext(blueprint, task.id)]))),
-    planning: artifact ? { artifactId: artifact.id, enrichment: artifact.model.enrichment, knowledge: artifact.model.knowledge, requirements: artifact.model.requirements } : undefined,
+    planning: artifact ? { framework: artifact.model.decisions.framework, artifactId: artifact.id, enrichment: artifact.model.enrichment, knowledge: artifact.model.knowledge, requirements: artifact.model.requirements } : undefined,
     cursorPlan: artifact?.model.cursorPlan || undefined,
     state,
     io,

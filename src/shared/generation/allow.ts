@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { commandText } from './adapter.js'
+import { dependencyInstallCommands } from './config.js'
 import type { GenerationConfig, ShellCommand } from './types.js'
 
 export const DEV_SERVER: ShellCommand = {
@@ -69,6 +70,7 @@ export function reviewShell(role: 'model' | 'session', command: string, args: re
 }
 
 function modelCommand(line: string, command: string, args: readonly string[], config: GenerationConfig): string | null {
+  if (config.test && line === commandText(config.test)) return null
   if (line === commandText(config.verify) || line === 'npm test' || line === 'npm run test') return null
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
   return 'Only the project check command can run.'
@@ -83,6 +85,8 @@ function destructiveCommand(command: string, args: readonly string[]): boolean {
 
 export function sessionCommands(config: GenerationConfig): string[] {
   const commands = [commandText(config.create), commandText(config.install), commandText(config.verify), commandText(DEV_SERVER)]
+  commands.push(...dependencyInstallCommands(config).map(commandText))
+  if (config.test) commands.push(commandText(config.test))
   if (config.packages.length > 0) commands.push(['npm', 'install', ...config.packages].join(' '))
   return commands
 }

@@ -1,11 +1,29 @@
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
 import { describe, it } from 'node:test'
 import { missingPackages, reviewAgentPath, reviewBrowser, reviewEdit, reviewGit, reviewRead, reviewShell } from './allow.ts'
-import { reactConfig } from './config.ts'
+import { dependencyInstallCommands, frameworkConfig, reactConfig } from './config.ts'
 
 const config = reactConfig(1, 'approved')
 
 describe('generation allowlist', () => {
+  it('keeps exact four-framework runner approvals identical in the host and extension', () => {
+    const extension = createRequire(import.meta.url)('../../../editor-extension/allow.js')
+    for (const framework of ['react', 'vue', 'next', 'angular']) {
+      const profile = frameworkConfig(framework, 1, 'approved', true)!
+      const install = dependencyInstallCommands(profile).at(-1)!
+      for (const gate of [reviewShell, extension.reviewShell as typeof reviewShell]) {
+        assert.equal(gate('session', install.command, install.args, profile), null)
+        assert.notEqual(gate('model', install.command, install.args, profile), null)
+        for (const role of ['model', 'session'] as const) {
+          assert.equal(gate(role, profile.test!.command, profile.test!.args, profile), null)
+          assert.notEqual(gate(role, profile.test!.command, [...profile.test!.args, '--unexpected'], profile), null)
+        }
+        assert.notEqual(gate('session', install.command, [...install.args, 'unapproved@1.0.0'], profile), null)
+      }
+    }
+  })
+
   it('refuses paths and commands outside the session and model lists', () => {
     assert.equal(reviewEdit('../secrets', ['src/App.tsx']), 'Rejected ../secrets.')
     assert.equal(reviewEdit('src/App.tsx', ['src/components/screens/LoginForm.tsx']), 'Rejected src/App.tsx.')

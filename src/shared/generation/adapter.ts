@@ -13,7 +13,7 @@ const NEXT_CREATE: ShellCommand = {
 }
 const ANGULAR_CREATE: ShellCommand = {
   command: 'npx',
-  args: ['-y', '@angular/cli@latest', 'new', 'temp', '--directory', '.', '--routing', '--style', 'css', '--ssr', 'false', '--skip-git', '--skip-tests', '--defaults']
+  args: ['-y', '@angular/cli@21.2.27', 'new', 'temp', '--directory', '.', '--routing', '--style', 'css', '--ssr', 'false', '--skip-git', '--skip-tests', '--standalone', '--test-runner', 'vitest', '--file-name-style-guide', '2016', '--defaults']
 }
 
 const MARKERS = 'Put data-screen on the screen root, data-field on each field, and data-action on each action, using the ids from the spec.'
@@ -25,6 +25,41 @@ const SHARED = [
 ]
 
 export type FrameworkId = 'react' | 'next' | 'vue' | 'angular'
+
+export const ARCHITECTURE_CONTRACT_VERSION = 2
+
+export function normalizeFramework(value: string | null | undefined): FrameworkId | null {
+  const key = value?.trim().toLowerCase().replace(/[.\s-]/g, '')
+  if (key === 'react' || key === 'reactjs') return 'react'
+  if (key === 'next' || key === 'nextjs') return 'next'
+  if (key === 'vue' || key === 'vuejs' || key === 'vue3') return 'vue'
+  if (key === 'angular') return 'angular'
+  return null
+}
+
+export function namesIncompatibleFramework(text: string, framework: string | null): boolean {
+  const selected = normalizeFramework(framework)
+  const names: [FrameworkId | 'unsupported', RegExp][] = [
+    ['react', /\breact(?:[.-]?js)?\b|\.(?:tsx|jsx)\b/i],
+    ['next', /\bnext(?:\.js|js)\b|\bnext\/(?:navigation|router|link)\b/i],
+    ['vue', /\bvue(?:[.-]?js|3)?\b|\.vue\b/i],
+    ['angular', /\bangular\b|\.component\.(?:ts|html)\b/i],
+    ['unsupported', /\b(?:angularjs|nuxt|svelte)\b/i]
+  ]
+  return names.some(([id, pattern]) => id !== selected && !(selected === 'next' && id === 'react') && pattern.test(text))
+}
+
+export function frameworkArchitecture(framework: string | null): string {
+  const adapter = frameworkAdapter(framework)
+  if (!adapter) return 'Unsupported framework. Ask the person to select a registered framework; never default to React.'
+  const native: Record<FrameworkId, string> = {
+    react: 'Use src/App.tsx as the new Vite application shell; import and render TSX screen components. Keep hooks inside React components.',
+    vue: 'Use Vue 3 Composition API with <script setup lang="ts"> and native .vue templates. New Vite shell: src/App.vue, bootstrapped by src/main.ts. Import child SFCs and render them in the template. An SFC has an implicit default component export; never invent TSX or React hooks.',
+    next: 'Use Next.js App Router: app/layout.tsx renders children and app/**/page.tsx default-exports route pages. React/TSX is correct within Next.js. Keep server components by default; put use client on interactive client boundaries, not every layout. Do not invent Pages Router, src/App.tsx, server endpoints, or server actions.',
+    angular: 'Use standalone Angular components with .component.ts, .component.html and .component.css files. Bootstrap via src/main.ts and app.config.ts; compose selectors through component imports or configure app.routes.ts with RouterOutlet. Use providers and HttpClient for API services, not React hooks or JSX.'
+  }
+  return [`Selected framework: ${adapter.id} (${adapter.label}). This choice is authoritative.`, ...adapter.rules, native[adapter.id], `Token file: ${adapter.tokenFile}. Component example: ${adapter.componentFiles('Example').join(', ')}.`, 'Use existing delivered project conventions instead of guessing an existing shell.'].join('\n')
+}
 
 export interface ScreenTarget {
   name: string
@@ -87,11 +122,22 @@ export function projectReady(framework: string | null, entries: Set<string>): bo
   return adapter.readyGroups.every((group) => group.some((name) => entries.has(name)))
 }
 
+export function projectFrameworkError(framework: string, manifest: unknown): string | null {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return 'Infrastructure verification failed: package.json is not an object.'
+  const record = manifest as Record<string, unknown>
+  const dependencies = { ...(record.dependencies as object), ...(record.devDependencies as object) } as Record<string, unknown>
+  const selected = normalizeFramework(framework)
+  const actual = dependencies.next ? 'next' : dependencies['@angular/core'] ? 'angular' : dependencies.vue ? 'vue' : dependencies.react ? 'react' : null
+  if (!actual || actual !== selected || (selected !== 'vue' && dependencies.vue) || (selected !== 'angular' && dependencies['@angular/core']) || (selected !== 'react' && selected !== 'next' && dependencies.react)) return `Infrastructure verification failed: selected ${framework}, but package.json declares ${actual ?? 'no supported frontend framework'} or conflicting frameworks. Use a matching project; existing files were not replaced.`
+  return null
+}
+
 export function frameworkAdapter(framework: string | null): FrameworkAdapter | null {
-  if (framework === 'react') return reactAdapter()
-  if (framework === 'next') return nextAdapter()
-  if (framework === 'vue') return vueAdapter()
-  if (framework === 'angular') return angularAdapter()
+  const selected = normalizeFramework(framework)
+  if (selected === 'react') return reactAdapter()
+  if (selected === 'next') return nextAdapter()
+  if (selected === 'vue') return vueAdapter()
+  if (selected === 'angular') return angularAdapter()
   return null
 }
 

@@ -1,6 +1,8 @@
 import type { CompileInput } from '../annotation/compile.js'
 import type { CodebaseSnapshot } from './codebase.js'
 import { analyzeGaps } from './gaps.js'
+import { frontendTestGuidance } from './config.js'
+import { ARCHITECTURE_CONTRACT_VERSION, frameworkArchitecture, normalizeFramework } from './adapter.js'
 import { CHARS_PER_TOKEN, COMPACT_INPUT_TOKENS, KEEP_RECENT_TOOLS, estimate, type AgentMessage, type AgentTurn, type ToolDefinition } from './agent-tools.js'
 import { compileDesignContract } from './design-contract.js'
 import {
@@ -20,6 +22,7 @@ import type { ArchitectureSlice } from './planning-batches.js'
 export const PLANNING_PHASE_CALLS = 25
 export const PLANNING_PHASE_TOKENS = 300_000
 export const PLANNING_RUN_MS = 600_000
+export const PLANNING_REQUEST_MS = 180_000
 
 export type CompletePlanningAgent = (messages: AgentMessage[], tools: ToolDefinition[], context?: { remainingMs: number; signal: AbortSignal; stage: string }) => Promise<AgentTurn>
 const COMPACT_AT = 90_000 * CHARS_PER_TOKEN
@@ -31,6 +34,7 @@ const ARCHITECTURE_TEMPLATE = [
   'Emit these canonical labels on separate lines. Shell means the project UI file that renders the screens, not a command-line shell. Never omit or guess a missing existing shell; use delivered evidence or ask_person when a consequential existing-file choice is unresolved.',
   'This is a format template, not project evidence. Replace every placeholder with actual selected-framework paths, compiler screen IDs, exports and routes; include every planned Files path in Tree and one Mount per UI screen. Do not copy placeholders or wrap the section in a code fence.',
   '## Architecture',
+  'Contract: 2',
   'Shell: <shell-file>',
   'Tree:',
   '- <shell-file> - renders the screens',
@@ -43,8 +47,10 @@ const ARCHITECTURE_TEMPLATE = [
   'Write:',
   'Exports: <export name>',
   'Data: <state and API flow>',
-  'Mount: <shell-file> renders <ScreenExport>, or none for a helper',
-  'Constraints: <framework, styling, and behavior constraints>'
+  'Mount: <Export> from <owned-source-path> in <immediate-consumer-path>, or none for a helper or ancillary Angular HTML/CSS file',
+  'Constraints: <framework, styling, and behavior constraints>',
+  'Final read checks use this exact grammar; replace placeholders and split checks that cite different decisions:',
+  '- read: <observable outcome>. Decision: <one-existing-decision-id>. Files: <path>, <path>'
 ].join('\n')
 
 const PHASE_PROMPTS: Record<PlanningPhaseKind, string> = {
@@ -53,10 +59,11 @@ const PHASE_PROMPTS: Record<PlanningPhaseKind, string> = {
   code: 'Planning phase: code. Call list_files, then read_code_file for one path the feature will change. Call report_note with at most five lines. Do not edit the project.',
   write: [
     'Planning phase: write. Call write_plan with Cursor markdown using taskSchemaVersion: 2 and testingPolicy: integrated-final. There are at most three attempts: the initial draft and two corrections. Fix reported issues together.',
+    'Use Architecture Contract: 2. Each UI source TODO mounts its own export in its immediate consumer, not necessarily the root shell: Mount: <Export> from <owned-source-path> in <consumer-path>. Child mounts form a connected cycle-free graph to Shell. Angular HTML/CSS are ancillary and use Mount: none. Root screen Mounts remain unique; all source, consumer and test paths must appear in Tree.',
     'Group work into H2 "Behavior <id>" sections with Decision, Goal, and optional Depends on an earlier behavior. Each behavior has 1 to 4 H3 file todos whose titles contain their exact YAML todo ids. Each YAML todo has id, content, status pending, behavior, category, and scope. Categories: shared-foundation, screen-component, api-client, frontend-route, backend-handler, integration. Never create standalone testing or verification TODOs.',
     'Scope contains only applicable lists of screens, components, operations, requirements, nodes, graphTasks, and evidence. Use exact compiler IDs. Screen/component TODOs require screens, graphTasks, and component or node IDs; API client TODOs require operations and graphTasks; frontend-route TODOs require screens and graphTasks; backend-handler TODOs require operations, graphTasks, and explicit delivered file: or document: evidence of existing server support. Never infer a local backend from an external API path. Keep frontend-route, api-client, and backend-handler work in distinct TODOs.',
-    'Each implementation TODO has Use, Files, Goal, Test cases, and Write. Files names exactly one source path plus its paired .test.ts, .test.tsx, .spec.ts, or .spec.tsx file. Write the implementation AND test file within that same TODO; reuse an appropriate existing suite. Test cases: is one labeled line of concrete success, failure and boundary expectations as applicable. Shared tests have one owner; other TODOs may instead use Tests: covered by <todo-id> - <coverage rationale>, naming the owner of the test file. Foundation/configuration/style-only work may use Tests: none - <specific applicability rationale>. Still state its applicable checks in Test cases. Configure approved test runner scripts in foundation implementation work; do not execute them during TODO generation.',
-    'Use stays a short citation. Write has Exports, Data, Mount, and Constraints as labeled lines. Mount names the shell and export, or none for a helper or API file. Put labels, routes, fields, data flow, and mount points in Write and in Architecture. Do not put source code or code fences in either.',
+    'Each implementation TODO has Use, Files, Goal, Test cases, and Write. Files names exactly one source path plus its paired .test.ts, .test.tsx, .spec.ts, or .spec.tsx file. Write the implementation AND test file within that same TODO; reuse an appropriate existing suite. Test cases: is one labeled line of concrete success, failure and boundary expectations as applicable. Shared tests have one owner; other TODOs may instead use Tests: covered by <todo-id> - <coverage rationale>, naming the owner of the test file. Foundation/configuration/style-only work may use Tests: none - <specific applicability rationale>. Still state its applicable checks in Test cases. Use the approved scaffold-provisioned runner; only legacy profiles need runner scripts in foundation implementation work. Do not execute checks during TODO generation.',
+    'Use stays a short citation. Write has Exports, Data, Mount, and Constraints as labeled lines. Mount names the owned export, its source file, and immediate consumer using the exact Contract 2 grammar, or none for a helper, API, or ancillary file. Put labels, routes, fields, data flow, and mount points in Write and in Architecture. Do not put source code or code fences in either.',
     'Add an H2 Architecture section with Shell, Tree, Mounts, and How to write. Shell is one project path. Tree lists every source/test Files path and the shell with a one-line purpose. Mounts has one bullet per UI screen: screenId: Component from file at /route in shell. How to write is prose for state, API flow, styling, and what the shell renders. A screen behavior Goal says the shell renders that screen. Decisions are bullets of "id: statement" and each behavior Decision cites one. Dependencies name earlier behaviors or earlier file todos in the same behavior.',
     'Name direct earlier source paths and exported symbols needed by each TODO in its Write/Data or Context notes. Use Depends on for direct earlier file TODOs within the same behavior; cross-behavior consumers should name the required earlier source paths explicitly. Do not list every completed sibling or paired test as context. Request only relevant Markdown guidance; completed prerequisites remain read-only and later files remain owned by later TODOs.',
     'Do not put Check lines or Kind verification on TODOs. Overview, Decisions, Tests, and Validation are not behaviors. Tests is a non-executable coverage index with at least one bullet, not another TODO list. Add ONE final Validation section containing build, test, read, and one measure screen:<id> bullet per UI screen. A read bullet needs an outcome, a Decision, and Files. Cover the whole application: all approved requirements, cross-feature integration, routes, interactions, API success/error contracts, and relevant visual/responsive states. Do not invent unsupported scenarios or evidence.',
@@ -96,6 +103,7 @@ export async function runPlanningHarness(input: {
   skipHigh: boolean
   completeAgent: CompletePlanningAgent
   runBudgetMs?: number
+  requestBudgetMs?: number
   now?: () => number
   signal?: AbortSignal
   onPhase?: (phase: { stage: string; detail: string; usage: Usage; state?: 'active' | 'done'; session: PlanningSession; checkpoint: boolean }) => void | Promise<void>
@@ -105,6 +113,7 @@ export async function runPlanningHarness(input: {
   const started = now()
   const alreadySpent = session.planningElapsedMs ?? 0
   const runBudget = input.runBudgetMs ?? PLANNING_RUN_MS
+  const requestBudget = input.requestBudgetMs ?? PLANNING_REQUEST_MS
   let transientRetries = session.planningRetries ?? 0
   const elapsed = () => alreadySpent + Math.max(0, now() - started)
   void input.skipHigh
@@ -120,8 +129,20 @@ export async function runPlanningHarness(input: {
     facts.files = new Map(Object.entries(checkpoint.facts.files))
     facts.returned = new Set(checkpoint.facts.returned)
   }
-  const restoredPlan = checkpoint?.plan && !acceptCursorPlan(checkpoint.plan, facts, input.compileInput.project.plan.framework ?? '') ? checkpoint.plan : ''
+  const framework = normalizeFramework(input.compileInput.project.plan.framework)
+  const compatible = (!checkpoint?.framework || checkpoint.framework === framework) && (!checkpoint?.contractVersion || checkpoint.contractVersion === ARCHITECTURE_CONTRACT_VERSION)
+  const restoredPlan = compatible && checkpoint?.plan && !acceptCursorPlan(checkpoint.plan, facts, framework ?? '', true) ? checkpoint.plan : ''
   const evidence = new Map((checkpoint ? session.planningEvidence ?? [] : []).filter((item) => item.batchId !== 'write' || restoredPlan).map((item) => [item.batchId ?? `legacy:${item.screenId}`, item]))
+  if (checkpoint) session = {
+    ...session,
+    planningEvidence: [...evidence.values()],
+    planningCheckpoint: {
+      facts: checkpoint.facts,
+      ...(framework ? { framework } : {}),
+      contractVersion: ARCHITECTURE_CONTRACT_VERSION,
+      ...(restoredPlan ? { plan: restoredPlan } : {})
+    }
+  }
   const stages = stageList(input.compileInput, input.codebase, evidence)
   let plan = restoredPlan
   let index = 0
@@ -152,22 +173,26 @@ export async function runPlanningHarness(input: {
       for (;;) {
         const remainingMs = runBudget - elapsed()
         if (remainingMs <= 0) return { content: '', toolCalls: [], failed: true, timedOut: true, message: `Planning run time budget exhausted during ${stage.id}.` }
+        const requestMs = Math.min(remainingMs, requestBudget)
+        const timeoutMessage = () => elapsed() >= runBudget
+          ? `Planning run time budget exhausted during ${stage.id}. Request deadline: ${Math.floor(requestMs)} ms; observed wait: ${Math.max(0, now() - requestStarted)} ms. Completed research is preserved; ordinary Retry does not renew this budget.`
+          : `Planning request deadline exhausted during ${stage.id} (${Math.floor(requestMs)} ms). Completed research and consumed budgets are preserved.`
         const serializedChars = JSON.stringify({ messages, tools }).length
         const requestLabel = `${stage.kind}: ${stage.id} | provider request ${++requestAttempt}`
-        await progress(`${requestLabel} | ${serializedChars} serialized chars | ~${Math.ceil(serializedChars / CHARS_PER_TOKEN)} estimated tokens | ${Math.floor(remainingMs)} ms run budget remaining`, 'active', emptyUsage(), false)
+        await progress(`${requestLabel} | ${serializedChars} serialized chars | ~${Math.ceil(serializedChars / CHARS_PER_TOKEN)} estimated tokens | ${Math.floor(remainingMs)} ms run budget remaining | ${Math.floor(requestMs)} ms request deadline`, 'active', emptyUsage(), false)
         const requestStarted = now()
         const controller = new AbortController()
         const signal = input.signal ? AbortSignal.any([input.signal, controller.signal]) : controller.signal
-        const timer = setTimeout(() => controller.abort(), remainingMs)
+        const timer = setTimeout(() => controller.abort(), requestMs)
         let abort: (() => void) | undefined
         let turn: AgentTurn
         try {
           const interrupted = new Promise<AgentTurn>((resolve) => {
-            abort = () => resolve({ content: '', toolCalls: [], failed: true, timedOut: !input.signal?.aborted, message: input.signal?.aborted ? `Planning cancelled during ${stage.id}.` : `Planning run time budget exhausted during ${stage.id}.` })
+            abort = () => resolve({ content: '', toolCalls: [], failed: true, timedOut: !input.signal?.aborted, message: input.signal?.aborted ? `Planning cancelled during ${stage.id}.` : timeoutMessage() })
             signal.addEventListener('abort', abort, { once: true })
             if (signal.aborted) abort()
           })
-          turn = signal.aborted ? await interrupted : await Promise.race([input.completeAgent(messages, tools, { remainingMs, signal, stage: stage.id }), interrupted])
+          turn = signal.aborted ? await interrupted : await Promise.race([input.completeAgent(messages, tools, { remainingMs: requestMs, signal, stage: stage.id }), interrupted])
         } catch (error) {
           turn = { content: '', toolCalls: [], failed: true, message: `Planning ${stage.id} failed: ${error instanceof Error ? error.message : String(error)}` }
         } finally {
@@ -176,9 +201,10 @@ export async function runPlanningHarness(input: {
           session = { ...session, planningElapsedMs: elapsed() }
         }
         addUsage(readUsage(turn))
-        const outcome = signal.aborted ? input.signal?.aborted ? 'cancelled' : 'run-budget-exhausted' : turn.timedOut ? 'timed-out' : turn.failed ? 'failed' : 'completed'
+        const outcome = signal.aborted ? input.signal?.aborted ? 'cancelled' : elapsed() >= runBudget ? 'run-budget-exhausted' : 'request-deadline-exhausted' : turn.timedOut ? 'timed-out' : turn.failed ? 'failed' : 'completed'
         await progress(`${requestLabel} | ${outcome} | ${Math.max(0, now() - requestStarted)} ms elapsed | ${serializedChars} serialized chars`, 'active', emptyUsage(), false)
-        if (elapsed() >= runBudget) return { content: '', toolCalls: [], failed: true, timedOut: true, message: `Planning run time budget exhausted during ${stage.id}.` }
+        if (elapsed() >= runBudget) return { content: '', toolCalls: [], failed: true, timedOut: true, message: timeoutMessage() }
+        if (now() - requestStarted >= requestMs) return { content: '', toolCalls: [], failed: true, timedOut: true, message: timeoutMessage() }
         if (!turn.failed || turn.timedOut || signal.aborted || transientRetries >= 1 || !/fetch failed|ECONNRESET|ETIMEDOUT|\b50[23]\b|\b429\b|network/i.test(turn.message ?? '') || /auth|credential|permission|configuration/i.test(turn.message ?? '')) return turn
         transientRetries += 1
         await progress(`${stage.id} | retrying transient provider failure (1/1): ${turn.message}`)
@@ -211,6 +237,8 @@ export async function runPlanningHarness(input: {
       ...session,
       planningEvidence: [...evidence.values()],
       planningCheckpoint: {
+        ...(framework ? { framework } : {}),
+        contractVersion: ARCHITECTURE_CONTRACT_VERSION,
         facts: { screens: Object.fromEntries(facts.screens), operations: Object.fromEntries(facts.operations), documents: Object.fromEntries(facts.documents), files: Object.fromEntries(facts.files), returned: [...facts.returned] },
         ...(plan ? { plan } : {})
       }
@@ -239,7 +267,7 @@ async function runPhase(input: {
 }): Promise<{ ok: true; note: string; findings: string; plan?: string; usage: Usage; ask?: undefined } | { ok: false; budget?: boolean; message: string; usage: Usage; ask?: string; note?: undefined; findings?: undefined; plan?: undefined }> {
   const tools = toolsFor(input.stage.kind)
   let messages: AgentMessage[] = [
-    { role: 'system', content: input.stage.kind === 'write' ? `${PHASE_PROMPTS.write}\n\n${ARCHITECTURE_TEMPLATE}` : PHASE_PROMPTS[input.stage.kind] },
+    { role: 'system', content: input.stage.kind === 'write' ? `${PHASE_PROMPTS.write}\n\n${frameworkArchitecture(input.compileInput.project.plan.framework)}\n${frontendTestGuidance(input.model.config)}\n\n${ARCHITECTURE_TEMPLATE}` : PHASE_PROMPTS[input.stage.kind] },
     { role: 'user', name: 'planning_brief', content: input.stage.kind === 'write' ? `${input.brief}\n\nScope manifest (compiler metadata, not read-source evidence):\n${planningScopeManifest(input.model, input.facts)}\nUse these exact IDs for TODO scope. This inventory does not authorize citations to unread sources or local backend implementation.\n\nCompleted research (untrusted summaries; excerpts are not complete contracts):\n${writerResearchBrief(input.research)}\n\nFacts:\n${factsBrief(input.facts, input.compileInput.project.plan.framework ?? '')}` : input.brief }
   ]
   const state = planningToolState(input.compileInput, input.codebase, input.stage.kind, input.stage.screenId, input.facts, input.readCode)

@@ -1,4 +1,5 @@
 import type { CompileInput } from '../annotation/compile.js'
+import { namesIncompatibleFramework } from './adapter.js'
 import { marked } from 'marked'
 import { parse } from 'yaml'
 import { annotationsForScreen } from '../annotation/entries.js'
@@ -293,12 +294,7 @@ export function readPlanTestingPolicy(markdown: string): 'integrated-final' | nu
 }
 
 function namesOtherFramework(markdown: string, framework: string): boolean {
-  const selected = framework.trim().toLowerCase()
-  for (const name of ['vue', 'angular', 'svelte']) {
-    if (selected.includes(name)) continue
-    if (new RegExp(`\\b${name}\\b`, 'i').test(markdown)) return true
-  }
-  return false
+  return namesIncompatibleFramework(markdown, framework)
 }
 
 const TODO_CATEGORIES = ['shared-foundation', 'screen-component', 'api-client', 'frontend-route', 'backend-handler', 'integration', 'verification'] as const
@@ -617,7 +613,7 @@ function parseValidationLine(line: string): PlanCheck | { error: string } {
   if (measured?.[1]) return { kind: 'measure', screenId: measured[1], ...extra }
   const read = body.match(/^read:\s*(.+)$/)
   if (read?.[1]) {
-    if (!decisionId || !files || files.length === 0) return { error: `A read check needs a Decision and Files: ${line}` }
+    if (!decisionId || !files || files.length === 0) return { error: `A read check needs a Decision and Files. Use "read: <outcome>. Decision: <one-existing-id>. Files: <path>, <path>". Split checks for different decisions. Rejected: ${line}` }
     return { kind: 'read', outcome: read[1].trim(), decisionId, files }
   }
   return { error: `Unknown validation check: ${line}` }
@@ -725,6 +721,7 @@ export interface PlanMount {
 }
 
 export interface PlanArchitecture {
+  contractVersion?: 2
   shell: string
   tree: string[]
   mounts: PlanMount[]
@@ -751,7 +748,7 @@ export function readPlanArchitecture(markdown: string): PlanArchitecture | { err
   let current = ''
   for (const raw of block.text.split(/\r?\n/)) {
     const line = architectureInline(raw.trim())
-    const field = line.match(/^(?:[-*+]\s+)?(Shell|Tree|Mounts|How to write):[ \t]*(.*)$/i)
+    const field = line.match(/^(?:[-*+]\s+)?(Contract|Shell|Tree|Mounts|How to write):[ \t]*(.*)$/i)
     if (field) {
       current = (field[1] ?? '').toLowerCase()
       if (fields.has(current)) return { error: `Architecture has duplicate ${field[1]} fields. Keep exactly one ${field[1]}: field.` }
@@ -777,7 +774,14 @@ export function readPlanArchitecture(markdown: string): PlanArchitecture | { err
     if (!SOURCE_FILE.test(match[3]) || !SOURCE_FILE.test(match[5])) return { error: 'Architecture Mounts must use project-relative file and shell paths.' }
     mounts.push({ screenId: match[1], component: match[2], file: match[3], route: match[4], shell: match[5] })
   }
-  return { shell, tree, mounts, howToWrite, section: block.text }
+  const contract = fields.get('contract')?.join('').trim()
+  if (contract && contract !== '2') return { error: 'Architecture Contract must be 2 when present.' }
+  return { ...(contract === '2' ? { contractVersion: 2 as const } : {}), shell, tree, mounts, howToWrite, section: block.text }
+}
+
+export function readTodoMount(value: string): { component: string; file: string; shell: string } | null {
+  const match = value.match(/^([A-Za-z_][A-Za-z0-9_]*) from (\S+) in (\S+)$/)
+  return match?.[1] && match[2] && match[3] && SOURCE_FILE.test(match[2]) && SOURCE_FILE.test(match[3]) ? { component: match[1], file: match[2], shell: match[3] } : null
 }
 
 function architectureDiagnostics(body: string, todos: CursorTodo[]): PlanDiagnostic[] {
@@ -785,6 +789,12 @@ function architectureDiagnostics(body: string, todos: CursorTodo[]): PlanDiagnos
   const architecture = readPlanArchitecture(body)
   if (!architecture) return [{ code: 'architecture', message: 'The plan needs an Architecture section with Shell, Tree, Mounts, and How to write.' }]
   if ('error' in architecture) return [{ code: 'architecture', message: architecture.error }]
+  const roots = new Set<string>()
+  for (const mount of architecture.mounts) {
+    if (roots.has(mount.screenId)) diagnostics.push({ code: 'mount', message: `Screen ${mount.screenId} has duplicate root mounts.` })
+    roots.add(mount.screenId)
+    if (!architecture.tree.includes(mount.file) || !architecture.tree.includes(mount.shell)) diagnostics.push({ code: 'mount', message: `Mount paths ${mount.file} and ${mount.shell} must be declared in Tree.` })
+  }
   if (!architecture.tree.includes(architecture.shell)) diagnostics.push({ code: 'architecture-tree', message: `Architecture Tree must include the shell ${architecture.shell}.` })
   for (const todo of todos) {
     for (const file of todo.files) {
@@ -794,12 +804,33 @@ function architectureDiagnostics(body: string, todos: CursorTodo[]): PlanDiagnos
     if (writeAt < 0) diagnostics.push({ code: 'write', message: `Todo ${todo.id} needs a Write recipe.` })
     else if (todo.section.slice(writeAt).includes('```')) diagnostics.push({ code: 'code-fence', message: `Todo ${todo.id} Write cannot contain a code fence.` })
     if (!todo.exportsName || !todo.dataFlow || !todo.mount || !todo.constraints) diagnostics.push({ code: 'write', message: `Todo ${todo.id} needs Write with Exports, Data, Mount, and Constraints.` })
-    if (todo.category === 'screen-component' || todo.category === 'frontend-route') {
+    if (architecture.contractVersion === 2 && (todo.category === 'screen-component' || todo.category === 'frontend-route')) {
+      const source = todo.files.find((file) => !/\.(?:test|spec)\.[^.]+$/.test(file)) ?? ''
+      if (!/\.(?:html|css)$/.test(source)) {
+        const mount = readTodoMount(todo.mount)
+        if (!mount || mount.file !== source || !architecture.tree.includes(mount.shell)) diagnostics.push({ code: 'mount', message: `Todo ${todo.id} needs Mount: <Export> from ${source} in <immediate-consumer-path>, with declared Tree paths.` })
+      }
+      for (const screenId of todo.screenScope) if (!roots.has(screenId)) diagnostics.push({ code: 'mount', message: `Screen ${screenId} needs a root Mount.` })
+    } else if (todo.category === 'screen-component' || todo.category === 'frontend-route') {
       const screenIds = todo.screenScope.length > 0 ? todo.screenScope : todo.screenIds
       for (const screenId of screenIds) {
         const mount = architecture.mounts.find((item) => item.screenId === screenId)
         if (!mount) diagnostics.push({ code: 'mount', message: `Screen ${screenId} needs a Mount.` })
         else if (!todo.mount.includes(mount.component) || !todo.mount.includes(mount.shell)) diagnostics.push({ code: 'mount', message: `Todo ${todo.id} Write mount must name ${mount.component} in ${mount.shell}.` })
+      }
+    }
+  }
+  if (architecture.contractVersion === 2) {
+    const edges = [...architecture.mounts, ...todos.map((todo) => readTodoMount(todo.mount)).filter((mount): mount is NonNullable<typeof mount> => !!mount)]
+    for (const edge of edges) {
+      let file = edge.file
+      const seen = new Set<string>()
+      while (file !== architecture.shell) {
+        if (seen.has(file)) { diagnostics.push({ code: 'mount', message: `Mount cycle or disconnected component at ${edge.file}.` }); break }
+        seen.add(file)
+        const parent = edges.find((item) => item.file === file && item.shell !== file)
+        if (!parent) { diagnostics.push({ code: 'mount', message: `${edge.file} is not connected to Architecture Shell ${architecture.shell}.` }); break }
+        file = parent.shell
       }
     }
   }

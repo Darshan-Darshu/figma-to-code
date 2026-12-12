@@ -20,6 +20,29 @@ function ensureArchitecture(plan: string): string {
 }
 
 describe('Architecture Markdown contract', () => {
+  it('accepts immediate child consumers and rejects detached or cyclic versioned mounts', () => {
+    const base = ensureArchitecture(behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replaceAll('    status: pending', '    status: pending\n    category: shared-foundation\n    scope: {}'))
+      .replace('## Architecture\n', '## Architecture\nContract: 2\n')
+      .replace('Mount: src/App.tsx renders LoginForm', 'Mount: LoginForm from src/auth/LoginForm.tsx in src/App.tsx')
+      .replace('Mount: src/App.tsx renders LoginForm', 'Mount: none')
+    assert.equal(acceptCursorPlan(base, emptyFacts(), 'react', true), null)
+    const detached = base.replace('in src/App.tsx', 'in src/Detached.tsx').replace('Tree:\n', 'Tree:\n- src/Detached.tsx - detached consumer\n')
+    assert.match(acceptCursorPlan(detached, emptyFacts(), 'react', true) ?? '', /not connected/)
+    const cyclic = base.replace('in src/App.tsx', 'in src/auth/LoginForm.tsx')
+    assert.match(acceptCursorPlan(cyclic, emptyFacts(), 'react', true) ?? '', /cycle|not connected/)
+  })
+
+  it('explains the screenshot read-check rejection and accepts explicit Vue checks', () => {
+    const invalid = 'read: Responsive styling, layout structure, and API contract compliance are verified according to decision-tokens and decision-api against Files src/lib/tokens/tokens.css src/services/portfolioApi.ts src/components/screens/PortfolioScreen.vue.'
+    const header = behaviorPlan().split('## Validation')[0]!
+    const result = readPlanValidation(`${header}## Validation\n- ${invalid}`)
+    assert.ok('error' in result)
+    assert.match(result.error, /Decision: <one-existing-id>.*Files: <path>, <path>/)
+    const valid = readPlanValidation(`${header}## Validation\n- read: Responsive layout follows tokens. Decision: d-auth. Files: src/lib/tokens/tokens.css, src/components/screens/PortfolioScreen.vue\n- read: API contracts are respected. Decision: d-auth. Files: src/services/portfolioApi.ts`)
+    assert.ok('checks' in valid)
+    assert.equal(valid.checks.length, 2)
+  })
+
   const architecture = [
     '## Architecture',
     'Shell: src/App.tsx',

@@ -433,6 +433,33 @@ describe('runCli', () => {
     assert.equal((await statusOf(blueprint, target)).canPlan, false)
   })
 
+  it('disables useless Retry for exhausted saved planning but keeps request failures retryable', async (context) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'planning-time-budget-status-'))
+    context.after(() => rm(root, { recursive: true, force: true }))
+    const blueprint = path.join(root, 'blueprint')
+    const target = path.join(root, 'app')
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'react'
+    for (const [name, contents] of Object.entries(planFiles(input, 'draft').files)) {
+      const file = path.join(blueprint, name)
+      await mkdir(path.dirname(file), { recursive: true })
+      await writeFile(file, contents)
+    }
+    const scoped = await resolveWorkspaceBlueprint(blueprint, target, true)
+    await mkdir(path.join(scoped, 'planning'), { recursive: true })
+    const session = { ...createSession(input.project.fileKey, input.project.revision), status: 'failed', activeFolder: target, planningElapsedMs: 1_453_170, failedStage: { stage: 'architecture', message: 'Planning run time budget exhausted during write.', attempts: 1 } }
+    await writeFile(path.join(scoped, 'planning/session.json'), JSON.stringify(session))
+    const exhausted = await statusOf(blueprint, target)
+    assert.equal(exhausted.mode, 'failed')
+    assert.equal(exhausted.canRetry, false)
+    assert.equal(exhausted.canReplan, true)
+    assert.match(exhausted.message, /Retry cannot renew.*Replan starts fresh.*clears generated/s)
+    session.planningElapsedMs = 123
+    session.failedStage.message = 'Planning request deadline exhausted during write.'
+    await writeFile(path.join(scoped, 'planning/session.json'), JSON.stringify(session))
+    assert.equal((await statusOf(blueprint, target)).canRetry, true)
+  })
+
   it('keeps completed planning bundles independent when folders share one blueprint', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'folder-plan-isolation-'))
     const blueprint = path.join(root, 'blueprint')
@@ -659,12 +686,13 @@ describe('runCli', () => {
         if (request.name === 'shell') commands.push(`${request.input.command} ${request.input.args.replaceAll('\n', ' ')}`)
         if (request.name === 'edit_file') edits.push(request.input.path)
         const stopAtEmptyBuild = changedArtifact ? request.name === 'shell' && request.input.args === 'run\nbuild' : request.name === 'edit_file'
-        input.write(`${JSON.stringify({ type: 'result', id: request.id, ok: !stopAtEmptyBuild, text: stopAtEmptyBuild ? 'Stopped at the rerun empty build.' : 'ok' })}\n`)
+        const missingRunnerConfig = request.name === 'read_file' && request.input.path === 'vitest.generation.mts'
+        input.write(`${JSON.stringify({ type: 'result', id: request.id, ok: !stopAtEmptyBuild && !missingRunnerConfig, text: missingRunnerConfig ? 'File not found.' : stopAtEmptyBuild ? 'Stopped at the rerun empty build.' : 'ok' })}\n`)
       }
     })
     io.completeAgent = async () => { providerCalls += 1; return { content: '', toolCalls: [], failed: true, message: 'Stopped at the fresh attempt.' } }
     assert.equal(await runCli(['run', '--restart', '--blueprint', blueprint, '--target', target], { sessionIo: io }), 1)
-    assert.deepEqual(commands, changedArtifact ? ['npm install', 'npm run build'] : [])
+    assert.deepEqual(commands, changedArtifact ? ['npm install', 'npm install --save-dev vitest@4.0.18 jsdom@27.4.0', 'npm run build'] : [])
     assert.equal(edits.length > 0, changedArtifact)
     assert.equal(providerCalls, changedArtifact ? 0 : 1)
     assert.equal(await readFile(path.join(target, 'preserve.txt'), 'utf8'), 'existing user content')

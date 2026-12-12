@@ -1,9 +1,10 @@
-import { commandText, frameworkAdapter, projectReady } from './adapter.js'
+import { commandText, frameworkAdapter, normalizeFramework, projectFrameworkError, projectReady } from './adapter.js'
 import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
 import { contractNodeText, contractLevel, contractLevelPage, tokenPage, type DesignContract } from './design-contract.js'
 import { screenPlanSection } from './documents.js'
 import { browserExpectMiss, browserScript, browserStepIssue, lineChange, screenshotGate, screenshotPath, visualVerdict, type ScreenshotIO, type VisualJudge } from './gates.js'
-import { generationAllowed } from './config.js'
+import { dependencyInstallCommands, generationAllowed } from './config.js'
+import { verifyApplicationMounts } from './mount-verification.js'
 import { errorLocations, formatExcerpt, missedPatchExcerpt, prependExcerpts, sourceWindow } from './error-context.js'
 import { compareMeasurement, formatIssue, parseMeasurement } from './measure.js'
 import { readCursorPlan, readTaskSchemaVersion, readPlanValidation, readPlanBehaviors, readPlanArchitecture, cursorPlanError, type CursorTodo, type PlanArchitecture, type PlanBehavior, type PlanCheck } from './planning-tools.js'
@@ -54,6 +55,7 @@ import {
 import type { GenerationConfig, GenerationTask, PlanModel, ProjectSpec, TaskContext, TaskGraph } from './types.js'
 
 export interface ApprovedPlanningContext {
+  framework?: string | null
   artifactId: string
   enrichment: PlanModel['enrichment']
   knowledge: PlanModel['knowledge']
@@ -479,6 +481,7 @@ export async function runAgentHarness(input: {
   }
   const allowed = generationAllowed(input.spec, input.config)
   if (!allowed.ok) return finish(1, allowed.message, 'blocked', 'Blocked')
+  if (input.planning?.framework && normalizeFramework(input.planning.framework) !== normalizeFramework(input.config.framework)) return finish(1, 'The approved plan and generation configuration select different frameworks.', 'blocked', 'Blocked')
   if (state.budgetArtifactId && state.budgetArtifactId !== (input.config.artifactId ?? 'legacy')) return finish(1, 'Generation state belongs to a different approved artifact. Restart generation without deleting project files.', 'blocked', 'Blocked')
   state.budgetArtifactId = input.config.artifactId ?? 'legacy'
   const planText = input.cursorPlan?.trim() ?? ''
@@ -1237,8 +1240,31 @@ export async function runAgentHarness(input: {
       if (check.kind === 'build' || check.kind === 'test') {
         const name = validationCheckName(check, input.spec)
         updateValidationCheck(state, io, name, 'running')
-        const command = check.kind === 'build' ? input.config.verify : { command: 'npm', args: ['test'] }
-        if (sequential && check.kind === 'test') {
+        const command = check.kind === 'build' ? input.config.verify : input.config.test ?? { command: 'npm', args: ['test'] }
+        if (check.kind === 'test' && input.config.frontendProfileVersion === 1) {
+          const manifest = await io.call('read_file', { path: 'package.json' })
+          let issue = ''
+          try {
+            const parsed = JSON.parse(sourceText(manifest.text))
+            const packages = { ...parsed.dependencies, ...parsed.devDependencies }
+            if (!manifest.ok || projectFrameworkError(input.config.framework, parsed)) issue = 'the project manifest does not match the approved framework'
+            for (const specifier of input.config.devPackages ?? []) {
+              const name = specifier.slice(0, specifier.lastIndexOf('@'))
+              if (!packages[name]) issue = `the approved runner dependency ${name} is missing`
+            }
+          } catch { issue = 'package.json could not be read' }
+          if (input.config.framework !== 'angular') {
+            const config = await io.call('read_file', { path: 'vitest.generation.mts' })
+            if (!config.ok) issue = 'the approved vitest.generation.mts runner configuration is missing'
+            else if (sourceText(config.text) !== input.config.configFiles.find((file) => file.path === 'vitest.generation.mts')?.contents) issue = 'vitest.generation.mts differs from the approved runner configuration'
+          }
+          if (issue) {
+            const detail = `Infrastructure verification failed: ${issue}. Restore the approved frontend runner and Retry; tests have not passed.`
+            updateValidationCheck(state, io, name, 'failed', detail)
+            return { ok: false, issue: detail }
+          }
+        }
+        if (sequential && check.kind === 'test' && !input.config.frontendProfileVersion) {
           const manifest = await io.call('read_file', { path: 'package.json' })
           let hasTest = false
           try { hasTest = manifest.ok && typeof JSON.parse(sourceText(manifest.text)).scripts?.test === 'string' } catch {}
@@ -1292,7 +1318,9 @@ export async function runAgentHarness(input: {
     }
     if (sequential && architecture) {
       updateValidationCheck(state, io, 'Application mounts', 'running')
-      const issue = await verifyMountedExport({ id: 'final-mount', name: 'report_goal', arguments: {} }, { id: 'application' } as PlanBehavior, architecture, todos, new Set(todos.flatMap((todo) => todo.files)), io, true)
+      const issue = input.config.frontendProfileVersion === 1 || architecture.contractVersion === 2
+        ? await verifyApplicationMounts(input.config.framework, architecture, todos, async (file) => { const result = await io.call('read_file', { path: file }); return result.ok ? sourceText(result.text) : null })
+        : await verifyMountedExport({ id: 'final-mount', name: 'report_goal', arguments: {} }, { id: 'application' } as PlanBehavior, architecture, todos, new Set(todos.flatMap((todo) => todo.files)), io, true)
       updateValidationCheck(state, io, 'Application mounts', issue ? 'failed' : 'passed', issue || 'Every planned screen is exported and mounted.')
       if (issue) return { ok: false, issue }
     }
@@ -2519,16 +2547,25 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
     const listed = await io.call('list_tree', { path: '.' })
     if (!listed.ok) return { ok: false, detail: listed.text || 'The project folder could not be read.' }
     const entries = new Set(listed.text.split('\n').map((item) => item.trim()).filter((item) => item && item !== 'generation-state.json' && item !== '.figma-blueprint.json' && item !== '.generation'))
+    if (config.frontendProfileVersion && entries.has('package.json')) {
+      const read = await io.call('read_file', { path: 'package.json' })
+      try {
+        const issue = !read.ok ? 'Infrastructure verification failed: package.json could not be read.' : projectFrameworkError(config.framework, JSON.parse(sourceText(read.text)))
+        if (issue) return { ok: false, detail: issue }
+      } catch { return { ok: false, detail: 'Infrastructure verification failed: package.json is invalid.' } }
+      if (!projectReady(config.framework, entries)) return { ok: false, detail: 'Infrastructure verification failed: the existing framework configuration is incomplete. Restore it before Retry.' }
+    }
     if (projectReady(config.framework, entries)) {
       return { ok: true, detail: 'The project is already in this folder.' }
     }
     return shellStep(io, config.create)
   }
   if (task.id === 'install-packages') {
-    const installed = await shellStep(io, config.install)
-    if (!installed.ok) return installed
-    if (config.packages.length === 0) return { ok: true, detail: 'Packages installed.' }
-    return shellStep(io, { command: 'npm', args: ['install', ...config.packages] })
+    for (const command of dependencyInstallCommands(config)) {
+      const installed = await shellStep(io, command)
+      if (!installed.ok) return installed
+    }
+    return { ok: true, detail: 'Approved packages installed.' }
   }
   if (task.id === 'write-structure') {
     for (const directory of config.directories) {
@@ -2539,6 +2576,14 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
   }
   if (task.id === 'write-config') {
     for (const file of config.configFiles) {
+      if (config.frontendProfileVersion && file.path === 'vitest.generation.mts') {
+        const existing = await io.call('read_file', { path: file.path })
+        if (existing.ok) {
+          if (sourceText(existing.text) !== file.contents) return { ok: false, detail: `Infrastructure verification failed: ${file.path} already exists with different contents; it was not overwritten.` }
+          continue
+        }
+        if (!/not found|ENOENT|does not exist/i.test(existing.text)) return { ok: false, detail: `Cannot inspect ${file.path}: ${existing.text}` }
+      }
       const wrote = await io.call('edit_file', { path: file.path, contents: file.contents, allow: file.path })
       if (!wrote.ok) return { ok: false, detail: wrote.text || `Rejected config file ${file.path}.` }
     }

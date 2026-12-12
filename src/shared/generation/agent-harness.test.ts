@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { BUILD_FAILED_TEXT, SEARCH_SCATTER_TEXT, TIMEOUT_TEXT, compactMessages, searchScatter, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
 import { agentStateText, emptyAgentState, readAgentState, runAgentHarness, type AgentIO, type AgentState } from './agent-harness.ts'
-import { reactConfig } from './config.ts'
+import { frameworkConfig, reactConfig } from './config.ts'
 import type { DesignContract } from './design-contract.ts'
 import { NO_EDIT_TEXT } from './agent-tools.ts'
 import { loginGenerationInput } from './login-fixture.ts'
@@ -2635,6 +2635,41 @@ Constraints: Keep React.
 }
 
 describe('behavior generation', () => {
+  for (const framework of ['react', 'vue', 'next', 'angular']) for (const missing of [false, true]) it(`restores native ${framework} final validation with approved runner: missing=${missing}`, async () => {
+    const ready = setup()
+    ready.config = frameworkConfig(framework, ready.spec.revision, 'approved', true)!
+    const shell = framework === 'vue' ? 'src/App.vue' : framework === 'angular' ? 'src/app/app.component.ts' : framework === 'next' ? 'app/layout.tsx' : 'src/App.tsx'
+    const screen = framework === 'vue' ? 'src/auth/LoginForm.vue' : framework === 'angular' ? 'src/app/login.component.ts' : framework === 'next' ? 'app/login/page.tsx' : 'src/auth/LoginForm.tsx'
+    const plan = sequentialArchitecturePlan().replaceAll('src/App.tsx', shell).replaceAll('src/auth/LoginForm.tsx', screen).replace('- build: The auth files compile.', '- build: The auth files compile.\n- test: The application tests pass.')
+    const files: Record<string, string> = {
+      [screen]: framework === 'vue' ? '<template><h1>Login</h1></template>' : framework === 'angular' ? "import {Component} from '@angular/core'; @Component({selector:'app-login', standalone:true, template:'<h1>Login</h1>'}) export class LoginForm {}" : 'export default function LoginForm(){return <h1>Login</h1>} export {LoginForm}',
+      [shell]: framework === 'vue' ? '<script setup lang="ts">import LoginForm from "./auth/LoginForm.vue"</script><template><LoginForm /></template>' : framework === 'angular' ? "import {Component} from '@angular/core'; import {LoginForm} from './login.component'; @Component({imports:[LoginForm], standalone:true, template:'<app-login/>'}) export class App {}" : framework === 'next' ? 'export default function Layout({children}){return <html><body>{children}</body></html>}' : 'import LoginForm from "./auth/LoginForm"; export default function App(){return <LoginForm/>}',
+      'src/main.ts': "import {bootstrapApplication} from '@angular/platform-browser'; import {App} from './app/app.component'; bootstrapApplication(App)",
+      'src/auth/login-api.ts': 'export const login = async () => true',
+      'src/auth/login-api.test.ts': 'export {}',
+      'vitest.generation.mts': ready.config.configFiles.find((file) => file.path === 'vitest.generation.mts')?.contents ?? '',
+      'package.json': JSON.stringify({ dependencies: framework === 'vue' ? { vue: '3' } : framework === 'angular' ? { '@angular/core': '21' } : framework === 'next' ? { next: '16', react: '19' } : { react: '19' }, devDependencies: missing ? {} : Object.fromEntries(ready.config.devPackages!.map((entry) => [entry.slice(0, entry.lastIndexOf('@')), entry.slice(entry.lastIndexOf('@') + 1)])) })
+    }
+    let models = 0
+    const commands: string[] = []
+    const box = harness(async (messages) => {
+      models += 1
+      assert.match(messages.find((message) => message.name === 'design_context')!.content, /Whole-application review/)
+      return { content: '', toolCalls: [], failed: true, message: 'Stopped after successful native final checks.' }
+    }, (name, input) => {
+      if (name === 'read_file' && input.path?.endsWith('/layout.tsx') && !(input.path in files)) return { ok: false, code: 'not_found', text: 'File not found.' }
+      if (name === 'read_file' && input.format !== 'page') return { ok: true, text: input.path === 'docs/planning/implementation-plan.md' ? plan : files[input.path!] ?? 'export {}' }
+      if (name === 'shell') { commands.push(`${input.command} ${input.args?.replaceAll('\n', ' ')}`); return { ok: true, text: 'Passed.' } }
+      return null
+    })
+    const state: AgentState = { ...emptyAgentState(), emptyBuild: true, generationPolicy: 'sequential-final', screenNotes: ['login-form', 'login-api', 'app-shell'].map((screenId) => ({ screenId, status: 'pass', note: 'Generated.', attempts: 1 })) }
+    const result = await runAgentHarness({ ...ready, cursorPlan: plan, io: box.io, state: readAgentState(JSON.parse(agentStateText(state))) })
+    assert.equal(result.message.includes(missing ? 'Infrastructure verification failed:' : 'Stopped after successful native final checks.'), true, result.message)
+    assert.equal(models, missing ? 0 : 1)
+    assert.equal(commands.includes(`npm ${ready.config.test!.args.join(' ')}`), !missing)
+    assert.equal(result.state.todos['login-form']!.stage, 'completed')
+  })
+
   it('reviews the whole v2 application without scheduling behavior validation tasks', async () => {
     const ready = setup()
     const state: AgentState = { ...emptyAgentState(), generationPolicy: 'sequential-final', emptyBuild: true, screenNotes: ['login-form', 'login-api', 'app-shell'].map((screenId) => ({ screenId, status: 'pass', note: 'Generated.', attempts: 1 })) }

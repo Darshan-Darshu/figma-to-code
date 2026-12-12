@@ -1,6 +1,6 @@
-import { mkdir, readdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { generationAllowed } from './config.js'
+import { dependencyInstallCommands, generationAllowed } from './config.js'
 import type { CommandResult, GenerationConfig, ProjectSpec, RunCommand } from './types.js'
 
 export interface ScaffoldResult {
@@ -23,11 +23,9 @@ export async function runScaffold(input: {
   if (existing.length > 0) return { ok: false, message: 'The target folder is not empty.', steps }
   const created = await runStep(steps, 'create-project', input.config.create, input.targetDir, input.run)
   if (!created.ok) return created
-  const installed = await runStep(steps, 'install-packages', input.config.install, input.targetDir, input.run)
-  if (!installed.ok) return installed
-  if (input.config.packages.length > 0) {
-    const extra = await runStep(steps, 'install-packages', { command: 'npm', args: ['install', ...input.config.packages] }, input.targetDir, input.run)
-    if (!extra.ok) return extra
+  for (const command of dependencyInstallCommands(input.config)) {
+    const installed = await runStep(steps, 'install-packages', command, input.targetDir, input.run)
+    if (!installed.ok) return installed
   }
   for (const directory of input.config.directories) {
     const safe = safePath(input.targetDir, directory)
@@ -38,6 +36,13 @@ export async function runScaffold(input: {
   for (const file of input.config.configFiles) {
     const safe = safePath(input.targetDir, file.path)
     if (!safe) return { ok: false, message: `Rejected config file ${file.path}.`, steps }
+    if (input.config.frontendProfileVersion && file.path === 'vitest.generation.mts') {
+      try {
+        const existing = await readFile(safe, 'utf8')
+        if (existing !== file.contents) return { ok: false, message: `${file.path} already exists with different contents; it was not overwritten.`, steps }
+        continue
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    }
     await mkdir(path.dirname(safe), { recursive: true })
     await writeFile(safe, file.contents)
     steps.push('write-config')

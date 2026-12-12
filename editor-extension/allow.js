@@ -38,11 +38,14 @@ function reviewShell(role, command, args, config) {
   if (role === 'model') return modelCommand(line, command, args, config)
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
   const allowed = [commandText(config.create), commandText(config.install), commandText(config.verify), DEV_LINE]
+  if (config.frontendProfileVersion === 1 && config.devPackages?.length) allowed.push(['npm', 'install', '--save-dev', ...config.devPackages].join(' '))
+  if (config.test) allowed.push(commandText(config.test))
   if (config.packages && config.packages.length > 0) allowed.push(['npm', 'install', ...config.packages].join(' '))
   return allowed.includes(line) ? null : 'Rejected command.'
 }
 
 function modelCommand(line, command, args, config) {
+  if (config.test && line === commandText(config.test)) return null
   if (line === commandText(config.verify) || line === 'npm test' || line === 'npm run test') return null
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
   return 'Only the project check command can run.'

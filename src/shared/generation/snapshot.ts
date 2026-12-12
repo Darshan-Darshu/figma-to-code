@@ -1,4 +1,5 @@
 import { createId, loadProject, updateScreen } from '../annotation/index.js'
+import { normalizeFramework } from './adapter.js'
 import type { AnnotationProject } from '../annotation/types.js'
 import type { DesignFile } from '../design.js'
 import type { EditDocument } from '../edit.js'
@@ -65,7 +66,8 @@ export function keepFramework(project: AnnotationProject, framework: string | nu
 
 export function applyPlanUpdate(project: AnnotationProject, update: PlanUpdate): { project: AnnotationProject } | { error: string } {
   if (update.kind === 'framework') {
-    const framework = update.value.trim()
+    const framework = normalizeFramework(update.value)
+    if (update.value.trim() && !framework) return { error: 'Select React, Vue 3, Next.js App Router, or standalone Angular. AngularJS is not supported.' }
     return { project: { ...project, plan: { ...project.plan, framework: framework || null } } }
   }
   if (update.kind === 'route') {

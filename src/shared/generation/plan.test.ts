@@ -230,7 +230,7 @@ Goal: Register the login screen route.
     const next = approvedStack('next')
     assert.equal(next.validation.ok, true, next.validation.message)
     assert.equal(next.config?.styling, 'tailwind')
-    assert.equal(next.config?.configFiles.length, 0)
+    assert.deepEqual(next.config?.configFiles.map((file) => file.path), ['vitest.generation.mts'])
     assert.match(next.config?.create.args.join(' ') ?? '', /--tailwind/)
     assert.match(next.config?.create.args.join(' ') ?? '', /--no-src-dir/)
     assert.deepEqual(next.graph.tasks.find((task) => task.id === 'login-screen')?.files, ['app/login/page.tsx'])

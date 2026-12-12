@@ -1,6 +1,6 @@
 import { missingPackages, reviewBrowser, reviewEdit, reviewEnsureDir, reviewGit, reviewRead, reviewShell, safeRelative, splitArgs } from './allow.js'
 import { summarizeCodebase } from './codebase.js'
-import { generationAllowed } from './config.js'
+import { dependencyInstallCommands, generationAllowed } from './config.js'
 import { evaluateChecks } from './checks.js'
 import { browserScript, firstProblemText, lineChange, screenshotGate, screenshotPath, visualVerdict } from './gates.js'
 import { contractPrompt, sectionClassOf, type DesignContract } from './design-contract.js'
@@ -13,7 +13,7 @@ import { knownRequestSource } from './request-client.js'
 import { stylesheetForCriteria } from './token-css.js'
 import { regionBrief } from './regions.js'
 import { classifyToolResult, rememberRejection } from './tool-result.js'
-import { projectReady } from './adapter.js'
+import { projectFrameworkError, projectReady } from './adapter.js'
 import { pascalName, screenComponentFile, screenStyleFile } from './task-graph.js'
 import type { GenerationEvent, ToolCode, ToolResult } from './protocol.js'
 import type { CheckResult, CompleteTurn, GenerationConfig, GenerationTask, ModelTurn, ProjectSpec, SpecScreen, TaskContext, TaskGraph } from './types.js'
@@ -187,16 +187,25 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
     const listed = await sessionCall(io, 'list_tree', { path: '.' }, config)
     if (!listed.ok) return { ok: false, detail: listed.text || 'The project folder could not be read.' }
     const entries = rootEntries(listed.text)
+    if (config.frontendProfileVersion && entries.has('package.json')) {
+      const read = await sessionCall(io, 'read_file', { path: 'package.json' }, config)
+      try {
+        const issue = !read.ok ? 'package.json could not be read.' : projectFrameworkError(config.framework, JSON.parse(read.text))
+        if (issue) return { ok: false, detail: issue }
+      } catch { return { ok: false, detail: 'package.json is invalid.' } }
+      if (!projectReady(config.framework, entries)) return { ok: false, detail: 'The existing framework configuration is incomplete.' }
+    }
     if (reactProjectReady(entries, config.framework)) {
       return { ok: true, detail: 'The project is already in this folder.' }
     }
     return shellStep(io, config, config.create)
   }
   if (task.id === 'install-packages') {
-    const installed = await shellStep(io, config, config.install)
-    if (!installed.ok) return installed
-    if (config.packages.length === 0) return { ok: true, detail: 'Packages installed.' }
-    return shellStep(io, config, { command: 'npm', args: ['install', ...config.packages] })
+    for (const command of dependencyInstallCommands(config)) {
+      const installed = await shellStep(io, config, command)
+      if (!installed.ok) return installed
+    }
+    return { ok: true, detail: 'Approved packages installed.' }
   }
   if (task.id === 'write-structure') {
     for (const directory of config.directories) {
@@ -207,6 +216,14 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
   }
   if (task.id === 'write-config') {
     for (const file of config.configFiles) {
+      if (config.frontendProfileVersion && file.path === 'vitest.generation.mts') {
+        const existing = await sessionCall(io, 'read_file', { path: file.path }, config)
+        if (existing.ok) {
+          if (existing.text !== file.contents) return { ok: false, detail: `${file.path} already exists with different contents; it was not overwritten.` }
+          continue
+        }
+        if (!/not found|ENOENT|does not exist/i.test(existing.text)) return { ok: false, detail: existing.text }
+      }
       const wrote = await sessionCall(io, 'edit_file', { path: file.path, contents: file.contents, allow: file.path }, config, [file.path])
       if (!wrote.ok) return { ok: false, detail: wrote.text || `Rejected config file ${file.path}.` }
     }

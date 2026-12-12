@@ -58,7 +58,7 @@ export function compilePlanModel(input: CompileInput, status: GenerationConfig['
     tokens,
     rules: referencedRules(input, spec),
     graph,
-    config: frameworkConfig(plan.framework, spec.revision, status),
+    config: frameworkConfig(plan.framework, spec.revision, status, true),
     planIdentity: input.planIdentity,
     planDelta: delta ? { omitted: delta.omitted, planned: delta.planned } : undefined
   }

@@ -193,6 +193,57 @@ function research(messages: AgentMessage[]): AgentTurn {
 }
 
 describe('planning harness', () => {
+  for (const framework of ['react', 'vue', 'next', 'angular']) it(`pins and accepts the selected ${framework} architecture instead of React fallback`, async () => {
+    const input = prepared()
+    input.project.plan.framework = framework
+    let writes = 0
+    const nativeShell = framework === 'vue' ? 'src/App.vue' : framework === 'angular' ? 'src/app/app.component.ts' : framework === 'next' ? 'app/page.tsx' : 'src/App.tsx'
+    const result = await runPlanning({ input, session: null, action: 'continue', completeAgent: async (messages) => {
+      if (phaseOf(messages) !== 'write') return research(messages)
+      writes += 1
+      const system = messages[0]!.content
+      assert.ok(system.includes(`Selected framework: ${framework}`))
+      assert.match(system, /Approved frontend test profile 1/)
+      if (framework === 'vue') assert.match(system, /script setup/)
+      if (framework === 'next') assert.match(system, /App Router.*layout.tsx/)
+      if (framework === 'angular') assert.match(system, /standalone Angular/)
+      return turn([call('write_plan', { body: planFromBrief(briefOf(messages)).replaceAll('src/App.tsx', nativeShell) })])
+    } })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(writes, 1)
+    assert.ok(result.documents?.['planning/implementation-plan.md']?.includes(nativeShell))
+  })
+
+  for (const mismatch of ['framework', 'contract', 'legacy-invalid'] as const) it(`revalidates ${mismatch} candidates without replaying research or resetting budgets`, async () => {
+    const first = await runPlanning({ input: prepared(), session: null, action: 'continue', completeAgent: async (messages) => research(messages) })
+    assert.equal(first.code, 0, first.message)
+    const saved = readSession(JSON.parse(sessionText(first.session)))!
+    saved.planningElapsedMs = 123
+    saved.planningRetries = 1
+    if (mismatch === 'framework') saved.planningCheckpoint!.framework = 'vue'
+    if (mismatch === 'contract') saved.planningCheckpoint!.contractVersion = 999
+    if (mismatch === 'legacy-invalid') {
+      delete saved.planningCheckpoint!.framework
+      delete saved.planningCheckpoint!.contractVersion
+      saved.planningCheckpoint!.plan = saved.planningCheckpoint!.plan!.replace('Shell: src/App.tsx\n', '')
+    }
+    const originalFacts = saved.planningCheckpoint!.facts
+    let writes = 0
+    const second = await runPlanning({ input: prepared(), session: saved, action: 'retry', completeAgent: async (messages) => {
+      assert.equal(phaseOf(messages), 'write', 'Research must not be replayed.')
+      writes += 1
+      return research(messages)
+    } })
+    assert.equal(second.code, 0, second.message)
+    assert.equal(writes, 1)
+    assert.deepEqual(second.session.planningCheckpoint!.facts, originalFacts)
+    assert.equal(second.session.planningCheckpoint!.framework, 'react')
+    assert.equal(second.session.planningCheckpoint!.contractVersion, 2)
+    assert.equal(second.session.planningRetries, 1)
+    assert.ok(second.session.planningElapsedMs! >= 123)
+    assert.ok(second.session.usage.prompt > saved.usage.prompt)
+  })
+
   it('corrects a missing Shell with formatted architecture within the writer allowance', async () => {
     let writes = 0
     const result = await runPlanning({
@@ -202,7 +253,7 @@ describe('planning harness', () => {
         writes += 1
         const system = messages.find((message) => message.role === 'system')?.content ?? ''
         assert.match(system, /Shell means the project UI file/)
-        assert.match(system, /## Architecture\nShell: <shell-file>\nTree:/)
+        assert.match(system, /## Architecture\nContract: 2\nShell: <shell-file>\nTree:/)
         assert.match(system, /testingPolicy: integrated-final/)
         assert.match(system, /implementation AND test file within that same TODO/)
         assert.match(system, /Behavior goals are coverage criteria, not separate reviewers/)
@@ -423,6 +474,24 @@ describe('planning harness', () => {
     assert.equal(second.documents?.['planning/implementation-plan.md'], first.documents?.['planning/implementation-plan.md'])
   })
 
+  it('stamps valid metadata-free candidates and clears incompatible ones even when the writer fails', async () => {
+    const first = await runPlanning({ input: prepared(), session: null, action: 'continue', completeAgent: async (messages) => research(messages) })
+    const legacy = readSession(JSON.parse(sessionText(first.session)))!
+    delete legacy.planningCheckpoint!.framework
+    delete legacy.planningCheckpoint!.contractVersion
+    const restored = await runPlanning({ input: prepared(), session: legacy, action: 'retry', completeAgent: async () => { throw new Error('Valid legacy candidate should restore.') } })
+    assert.equal(restored.code, 0, restored.message)
+    assert.equal(restored.session.planningCheckpoint!.framework, 'react')
+    assert.equal(restored.session.planningCheckpoint!.contractVersion, 2)
+    const mismatch = readSession(JSON.parse(sessionText(first.session)))!
+    mismatch.planningCheckpoint!.framework = 'vue'
+    const failed = await runPlanning({ input: prepared(), session: mismatch, action: 'retry', completeAgent: async () => ({ content: '', toolCalls: [], failed: true, message: 'Writer unavailable.' }) })
+    assert.equal(failed.code, 1)
+    assert.equal(failed.session.planningCheckpoint!.plan, undefined)
+    assert.equal(failed.session.planningEvidence?.some((item) => item.batchId === 'write'), false)
+    assert.deepEqual(failed.session.planningCheckpoint!.facts, mismatch.planningCheckpoint!.facts)
+  })
+
   it('stops without publication when checkpoint persistence fails', async () => {
     let calls = 0
     await assert.rejects(runPlanning({ input: prepared(), session: null, action: 'continue', onCheckpoint: async () => { throw new Error('Disk full') }, completeAgent: async (messages) => { calls += 1; return research(messages) } }), /Disk full/)
@@ -465,6 +534,25 @@ describe('planning harness', () => {
     assert.equal(signal?.aborted, true)
     assert.equal(result.code, 1)
     assert.match(result.message, /time budget exhausted during screen:/)
+  })
+
+  it('enforces a request deadline independently of the aggregate budget without refunding Retry', async () => {
+    let signal: AbortSignal | undefined
+    let limit = 0
+    const result = await runPlanning({ input: prepared(), session: null, action: 'continue', runBudgetMs: 250, requestBudgetMs: 15, completeAgent: async (_messages, _tools, context) => {
+      signal = context?.signal
+      limit = context?.remainingMs ?? 0
+      return new Promise(() => {})
+    } })
+    assert.equal(signal?.aborted, true)
+    assert.equal(limit, 15)
+    assert.equal(result.code, 1)
+    assert.match(result.message, /request deadline exhausted.*15 ms/)
+    assert.ok(result.session.planningElapsedMs! < 250)
+    const exhausted = { ...result.session, planningElapsedMs: 250 }
+    const retry = await runPlanning({ input: prepared(), session: exhausted, action: 'retry', runBudgetMs: 250, requestBudgetMs: 15, completeAgent: async () => { throw new Error('Exhausted Retry must not call the provider.') } })
+    assert.match(retry.message, /run time budget exhausted/)
+    assert.ok(retry.session.planningElapsedMs! >= 250)
   })
 
   it('retries one transient provider failure but not authentication errors', async () => {

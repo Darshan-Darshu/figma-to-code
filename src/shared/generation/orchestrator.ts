@@ -59,6 +59,7 @@ export async function runPlanning(request: {
   complete?: CompleteJson
   completeAgent?: CompletePlanningAgent
   runBudgetMs?: number
+  requestBudgetMs?: number
   now?: () => number
   signal?: AbortSignal
   readCode?: (filePath: string) => string | null
@@ -163,6 +164,7 @@ export async function runPlanning(request: {
       skipHigh,
       completeAgent: request.completeAgent,
       runBudgetMs: request.runBudgetMs,
+      requestBudgetMs: request.requestBudgetMs,
       now: request.now,
       signal: request.signal,
       async onPhase(phase) {
@@ -221,7 +223,7 @@ export async function runPlanning(request: {
   }
   for (const part of parts) {
     if (part.count > 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: `part ${part.index} of ${part.count}` })
-    const decided = await ask(complete, architectureMessages(part.text, citeable, part.count), (body) => parseArchitecture(body, allowed, compiled), session)
+    const decided = await ask(complete, architectureMessages(part.text, citeable, part.count, compiled.decisions.framework), (body) => parseArchitecture(body, allowed, compiled), session)
     session = decided.session
     if (!decided.ok) return failRun(session, 'architecture', decided.message, (next) => { session = next; return finish(1, decided.message, null, false) })
     architecture = mergeArchitecture(architecture, decided.value)

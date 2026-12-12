@@ -165,6 +165,9 @@ export interface ConfigFile {
 }
 
 export interface GenerationConfig {
+  frontendProfileVersion?: 1
+  devPackages?: string[]
+  test?: ShellCommand
   artifactId?: string
   sourceFingerprint?: string
   schemaVersion: 1
@@ -470,6 +473,8 @@ export interface PlanningEvidenceNote {
 
 export interface PlanningSession {
   planningCheckpoint?: {
+    framework?: string
+    contractVersion?: number
     facts: {
       screens: Record<string, { route: string; frame: string; text: string[] }>
       operations: Record<string, { method: string; path: string; fields: string[] }>

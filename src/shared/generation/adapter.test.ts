@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { commandText, frameworkAdapter, nextPageFile, projectReady } from './adapter.ts'
+import { commandText, frameworkAdapter, frameworkArchitecture, namesIncompatibleFramework, normalizeFramework, nextPageFile, projectReady } from './adapter.ts'
 import { compileTaskGraph } from './task-graph.ts'
 import type { ProjectSpec } from './types.ts'
 
 describe('framework adapters', () => {
+  it('normalizes supported aliases and rejects framework contamination without rejecting React within Next', () => {
+    for (const [alias, id] of [['Vue.js', 'vue'], ['Vue 3', 'vue'], ['NextJS', 'next'], ['React.js', 'react'], ['Angular', 'angular']]) assert.equal(normalizeFramework(alias), id)
+    for (const name of ['AngularJS', 'Nuxt', 'unknown']) assert.equal(frameworkAdapter(name), null)
+    assert.equal(namesIncompatibleFramework('React TSX app/page.tsx', 'next'), false)
+    assert.equal(namesIncompatibleFramework('Use React hooks in src/App.tsx', 'vue'), true)
+    assert.equal(namesIncompatibleFramework('Use Vue SFCs', 'angular'), true)
+    assert.equal(namesIncompatibleFramework('Use Next.js routing', 'react'), true)
+    assert.match(frameworkArchitecture('vue'), /script setup.*src\/App.vue/)
+    assert.match(frameworkArchitecture('angular'), /RouterOutlet/)
+  })
+
   it('maps Next routes onto the app directory without a stylesheet', () => {
     assert.equal(nextPageFile('Home', '/'), 'app/page.tsx')
     assert.equal(nextPageFile('Login', '/login'), 'app/login/page.tsx')
