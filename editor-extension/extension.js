@@ -40,7 +40,16 @@ function activate(context) {
     fs,
     path
   })
-  const bugs = createBugsPanel({ vscode, fs, workspaceFolder, context })
+  const bugs = createBugsPanel({
+    vscode,
+    fs,
+    workspaceFolder,
+    blueprintDir,
+    context,
+    isPlanning: () => Boolean(panel.running),
+    startPlan: () => panel.onMessage({ command: 'plan' }),
+    focusPlan: () => { void vscode.commands.executeCommand(`${VIEW_ID}.focus`) }
+  })
   applyTheme()
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VIEW_ID, panel, { webviewOptions: { retainContextWhenHidden: true } }),

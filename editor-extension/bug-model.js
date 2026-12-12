@@ -1,78 +1,85 @@
-const path = require('node:path')
+const { FILTERS, filterStories, resolveLink } = require('./jira-mock')
 
-const MAX_DOCUMENTS = 10
-const MAX_BYTES = 100 * 1024
-const TEXT_EXTENSIONS = new Set(['.md', '.txt', '.markdown'])
-const LIMIT_DOCUMENTS = 'You can add up to 10 documents.'
-const LIMIT_BYTES = 'A document can be at most 100 KB.'
-const BAD_TYPE = 'That file is not a markdown or text document.'
+const PLAN_RUNNING = 'A plan is already running.'
+const NO_PROJECT = 'Open this project from the Figma app first.'
 
 function emptyBugs() {
-  return { epic: '', documents: [], error: '' }
+  return { link: '', resolved: '', filter: 'All', selectedKeys: [], focusedKey: '', error: '' }
 }
 
-function pastedName(documents) {
-  const names = new Set(documents.map((item) => item.name))
-  if (!names.has('Pasted note')) return 'Pasted note'
-  let count = 2
-  while (names.has(`Pasted note ${count}`)) count += 1
-  return `Pasted note ${count}`
+function selectedKeysOf(state) {
+  if (Array.isArray(state?.selectedKeys)) return state.selectedKeys.filter((key) => typeof key === 'string' && key)
+  if (typeof state?.selectedKey === 'string' && state.selectedKey) return [state.selectedKey]
+  return []
 }
 
-function addBugDocument(state, doc) {
-  const documents = state.documents || []
-  if (documents.length >= MAX_DOCUMENTS) return { ...state, error: LIMIT_DOCUMENTS }
-  const text = String(doc.text ?? '')
-  if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) return { ...state, error: LIMIT_BYTES }
-  const name = String(doc.name || '').trim() || pastedName(documents)
-  const id = doc.id || `doc-${documents.length + 1}`
-  return { ...state, error: '', documents: [...documents, { id, name, text }] }
+function loadLink(state, value) {
+  const link = String(value ?? '').trim()
+  const next = { ...state, link }
+  const resolved = resolveLink(link)
+  if (resolved.error) return { ...next, error: resolved.error }
+  if (resolved.kind === 'story') {
+    return { ...next, error: '', resolved: resolved.story.key, selectedKeys: [resolved.story.key], focusedKey: resolved.story.key }
+  }
+  const selectedKeys = selectedKeysOf(state).filter((key) => resolved.stories.some((story) => story.key === key))
+  const focusedKey = selectedKeys.includes(state.focusedKey) ? state.focusedKey : ''
+  return { ...next, error: '', resolved: resolved.epic.key, selectedKeys, focusedKey }
 }
 
-function acceptPaste(state, text) {
-  if (!String(text || '').trim()) return state
-  return addBugDocument(state, { name: pastedName(state.documents || []), text: String(text) })
+function setFilter(state, value) {
+  const filter = FILTERS.includes(value) ? value : state.filter || 'All'
+  return { ...state, filter }
 }
 
-function acceptFile(state, file, text) {
-  if (!TEXT_EXTENSIONS.has(path.extname(file).toLowerCase())) return { ...state, error: BAD_TYPE }
-  return addBugDocument(state, { name: path.basename(file), text })
+function selectStory(state, key) {
+  const resolved = resolveLink(state.resolved)
+  if (resolved.error || resolved.kind !== 'epic') return state
+  if (!resolved.stories.some((story) => story.key === key)) return state
+  const selectedKeys = selectedKeysOf(state)
+  const has = selectedKeys.includes(key)
+  const nextKeys = has ? selectedKeys.filter((item) => item !== key) : [...selectedKeys, key]
+  const focusedKey = has ? (state.focusedKey === key ? nextKeys[nextKeys.length - 1] || '' : state.focusedKey) : key
+  return { ...state, selectedKeys: nextKeys, focusedKey }
 }
 
-function removeBugDocument(state, id) {
-  return { ...state, error: '', documents: (state.documents || []).filter((item) => item.id !== id) }
+function visibleBugs(state) {
+  const resolved = state.resolved ? resolveLink(state.resolved) : null
+  if (!resolved || resolved.error) return { kind: 'empty', error: state.error || '' }
+  const selectedKeys = selectedKeysOf(state)
+  if (resolved.kind === 'story') return { kind: 'story', story: resolved.story, error: state.error || '' }
+  const filter = FILTERS.includes(state.filter) ? state.filter : 'All'
+  const stories = filterStories(resolved.stories, filter)
+  const selected = stories.filter((story) => selectedKeys.includes(story.key))
+  const focused = stories.find((story) => story.key === state.focusedKey && selectedKeys.includes(story.key)) || null
+  const selectedCount = resolved.stories.filter((story) => selectedKeys.includes(story.key)).length
+  return { kind: 'epic', epic: resolved.epic, stories, selected, focused, selectedCount, filter, error: state.error || '' }
 }
 
-function setEpic(state, value) {
-  return { ...state, epic: String(value ?? '').trim() }
+function selectedStories(state) {
+  const resolved = state.resolved ? resolveLink(state.resolved) : null
+  if (!resolved || resolved.error) return []
+  if (resolved.kind === 'story') return [resolved.story]
+  const keys = new Set(selectedKeysOf(state))
+  return resolved.stories.filter((story) => keys.has(story.key))
 }
 
 function normalizeBugs(value) {
-  const epic = typeof value?.epic === 'string' ? value.epic : ''
-  const documents = []
-  if (Array.isArray(value?.documents)) {
-    for (const item of value.documents) {
-      if (!item || typeof item.name !== 'string' || typeof item.text !== 'string') continue
-      if (Buffer.byteLength(item.text, 'utf8') > MAX_BYTES) continue
-      documents.push({ id: typeof item.id === 'string' && item.id ? item.id : `doc-${documents.length + 1}`, name: item.name, text: item.text })
-      if (documents.length >= MAX_DOCUMENTS) break
-    }
-  }
-  return { epic, documents, error: '' }
+  const link = typeof value?.link === 'string' ? value.link : ''
+  const resolved = typeof value?.resolved === 'string' ? value.resolved : ''
+  const filter = FILTERS.includes(value?.filter) ? value.filter : 'All'
+  const selectedKeys = selectedKeysOf(value)
+  const focusedKey = typeof value?.focusedKey === 'string' && selectedKeys.includes(value.focusedKey) ? value.focusedKey : ''
+  return { link, resolved, filter, selectedKeys, focusedKey, error: '' }
 }
 
 module.exports = {
-  BAD_TYPE,
-  LIMIT_BYTES,
-  LIMIT_DOCUMENTS,
-  MAX_BYTES,
-  MAX_DOCUMENTS,
-  acceptFile,
-  acceptPaste,
-  addBugDocument,
+  NO_PROJECT,
+  PLAN_RUNNING,
   emptyBugs,
+  loadLink,
   normalizeBugs,
-  pastedName,
-  removeBugDocument,
-  setEpic
+  selectStory,
+  selectedStories,
+  setFilter,
+  visibleBugs
 }

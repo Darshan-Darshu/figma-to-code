@@ -38,13 +38,17 @@ function memoryState(initial = {}) {
   }
 }
 
-function bugsPanel(context) {
+function bugsPanel(context, options = {}) {
   const page = webview()
   const panel = createBugsPanel({
-    vscode: { window: { showOpenDialog: async () => undefined } },
-    fs: { readFileSync: () => '' },
-    workspaceFolder: () => '/proj',
-    context
+    vscode: { window: { showOpenDialog: async () => undefined }, commands: { executeCommand() {} } },
+    fs: options.fs || { readFileSync: () => '' },
+    workspaceFolder: options.workspaceFolder || (() => '/proj'),
+    blueprintDir: options.blueprintDir || (() => null),
+    context,
+    isPlanning: options.isPlanning || (() => false),
+    startPlan: options.startPlan || (() => {}),
+    focusPlan: options.focusPlan || (() => {})
   })
   panel.resolveWebviewView({ webview: page })
   return { panel, page }
@@ -300,7 +304,7 @@ describe('bugs panel', () => {
   it('keeps its page when generation renders in its own view', () => {
     const { context } = memoryState()
     const { page } = bugsPanel(context)
-    assert.match(page.htmlText, /Analysis and fixes are not part of this view yet/)
+    assert.match(page.htmlText, /Enter a Jira link/)
     const writes = page.writes
     const generationPage = webview()
     const generation = createGenerationPanel({
@@ -316,19 +320,115 @@ describe('bugs panel', () => {
     generation.state = { ...generation.state, label: 'Implementing', mode: 'running' }
     generation.render()
     assert.equal(page.writes, writes)
-    assert.match(page.htmlText, /Jira epic/)
+    assert.match(page.htmlText, /Jira link/)
     assert.match(generationPage.htmlText, /Implementing/)
   })
 
-  it('keeps pasted bug documents for the open folder', () => {
+  it('remembers the Jira link, filter, and selected story for the open folder', () => {
     const { context, memory } = memoryState()
     const { page } = bugsPanel(context)
-    page.handler({ command: 'add-paste', text: '# Login bug' })
-    assert.match(page.htmlText, /Pasted note/)
-    assert.match(page.htmlText, /Login bug/)
+    page.handler({ command: 'load', value: 'https://example.atlassian.net/browse/EPIC-1' })
+    page.handler({ command: 'select-story', key: 'SHOP-2' })
+    page.handler({ command: 'select-story', key: 'SHOP-1' })
+    page.handler({ command: 'set-filter', value: 'In Development' })
+    assert.match(page.htmlText, /Pay with card/)
+    assert.match(page.htmlText, /Plan 2 stories/)
     const saved = memory.value[path.resolve('/proj')]
-    assert.equal(saved.documents[0].text, '# Login bug')
+    assert.equal(saved.link, 'https://example.atlassian.net/browse/EPIC-1')
+    assert.equal(saved.resolved, 'EPIC-1')
+    assert.equal(saved.filter, 'In Development')
+    assert.deepEqual(saved.selectedKeys, ['SHOP-2', 'SHOP-1'])
     const next = bugsPanel(context)
-    assert.match(next.page.htmlText, /Login bug/)
+    assert.match(next.page.htmlText, /Pay with card/)
+    assert.match(next.page.htmlText, /Plan 2 stories/)
+  })
+
+  it('writes the selected story and starts the existing plan', () => {
+    const { context } = memoryState()
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'jira-bugs-'))
+    const blueprint = path.join(folder, 'blueprint')
+    const file = path.join(blueprint, 'source', 'compile-input.json')
+    const started = []
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, `${JSON.stringify({ project: { documents: [{ id: 'notes', name: 'notes.md', text: 'Keep me' }] } }, null, 2)}\n`)
+      const { page } = bugsPanel(context, {
+        fs,
+        workspaceFolder: () => folder,
+        blueprintDir: () => blueprint,
+        startPlan: () => started.push('plan'),
+        focusPlan: () => started.push('focus')
+      })
+      page.handler({ command: 'load', value: 'NOPE-1' })
+      page.handler({ command: 'plan-story' })
+      assert.deepEqual(started, [])
+      assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).project.documents.length, 1)
+      page.handler({ command: 'load', value: 'https://example.atlassian.net/browse/SHOP-2' })
+      page.handler({ command: 'plan-story' })
+      const documents = JSON.parse(fs.readFileSync(file, 'utf8')).project.documents
+      assert.deepEqual(documents.map((item) => item.id), ['notes', 'jira-story'])
+      assert.equal(documents[1].name, 'SHOP-2.md')
+      assert.match(documents[1].text, /# SHOP-2 Pay with card/)
+      assert.equal(documents[0].text, 'Keep me')
+      assert.deepEqual(started, ['plan', 'focus'])
+      page.handler({ command: 'load', value: 'EPIC-1' })
+      page.handler({ command: 'select-story', key: 'SHOP-2' })
+      page.handler({ command: 'select-story', key: 'SHOP-1' })
+      page.handler({ command: 'select-story', key: 'SHOP-3' })
+      page.handler({ command: 'plan-story' })
+      const several = JSON.parse(fs.readFileSync(file, 'utf8')).project.documents
+      assert.deepEqual(several.map((item) => item.id), ['notes', 'jira-story'])
+      assert.equal(several[1].name, 'SHOP-1-SHOP-3.md')
+      assert.match(several[1].text, /# SHOP-1 Add address/)
+      assert.match(several[1].text, /# SHOP-3 Confirm order/)
+      assert.doesNotMatch(several[1].text, /# SHOP-2 Pay with card/)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+  })
+
+  it('does not write a story while a plan is running or the project cannot be read', () => {
+    const { context } = memoryState()
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'jira-bugs-'))
+    const blueprint = path.join(folder, 'blueprint')
+    const file = path.join(blueprint, 'source', 'compile-input.json')
+    const started = []
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const original = `${JSON.stringify({ project: { documents: [{ id: 'notes', name: 'notes.md', text: 'Keep me' }] } }, null, 2)}\n`
+      fs.writeFileSync(file, original)
+      const running = bugsPanel(context, {
+        fs,
+        workspaceFolder: () => folder,
+        blueprintDir: () => blueprint,
+        isPlanning: () => true,
+        startPlan: () => started.push('plan')
+      })
+      running.page.handler({ command: 'load', value: 'SHOP-2' })
+      running.page.handler({ command: 'plan-story' })
+      assert.equal(fs.readFileSync(file, 'utf8'), original)
+      assert.deepEqual(started, [])
+      assert.match(running.page.htmlText, /A plan is already running/)
+      fs.writeFileSync(file, '{')
+      const broken = bugsPanel(context, {
+        fs,
+        workspaceFolder: () => folder,
+        blueprintDir: () => blueprint,
+        startPlan: () => started.push('plan')
+      })
+      broken.page.handler({ command: 'load', value: 'SHOP-2' })
+      broken.page.handler({ command: 'plan-story' })
+      assert.equal(fs.readFileSync(file, 'utf8'), '{')
+      assert.deepEqual(started, [])
+      assert.match(broken.page.htmlText, /The project context could not be read/)
+      const missing = bugsPanel(context, {
+        fs,
+        workspaceFolder: () => null,
+        blueprintDir: () => blueprint,
+        startPlan: () => started.push('plan')
+      })
+      missing.panel.bugs = { link: 'SHOP-2', resolved: 'SHOP-2', filter: 'All', selectedKeys: ['SHOP-2'], focusedKey: 'SHOP-2', error: '' }
+      missing.panel.onMessage({ command: 'plan-story' })
+      assert.deepEqual(started, [])
+      assert.match(missing.page.htmlText, /Open this project from the Figma app first/)
+    } finally { fs.rmSync(folder, { recursive: true, force: true }) }
   })
 })
