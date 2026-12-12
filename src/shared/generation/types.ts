@@ -165,12 +165,16 @@ export interface ConfigFile {
 }
 
 export interface GenerationConfig {
+  frontendProfileVersion?: 1
+  sourceKind?: 'api'
+  test?: ShellCommand
+  setupCommands?: ShellCommand[]
   artifactId?: string
   sourceFingerprint?: string
   schemaVersion: 1
   specRevision: number
   framework: string
-  language: 'typescript'
+  language: 'typescript' | 'java' | 'go' | 'python'
   styling: string
   data: 'fetch' | 'httpclient'
   status: 'draft' | 'approved'
@@ -470,6 +474,8 @@ export interface PlanningEvidenceNote {
 
 export interface PlanningSession {
   planningCheckpoint?: {
+    framework?: string
+    contractVersion?: number
     facts: {
       screens: Record<string, { route: string; frame: string; text: string[] }>
       operations: Record<string, { method: string; path: string; fields: string[] }>

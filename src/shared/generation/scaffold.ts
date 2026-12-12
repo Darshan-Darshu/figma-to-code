@@ -26,7 +26,7 @@ export async function runScaffold(input: {
   const installed = await runStep(steps, 'install-packages', input.config.install, input.targetDir, input.run)
   if (!installed.ok) return installed
   if (input.config.packages.length > 0) {
-    const extra = await runStep(steps, 'install-packages', { command: 'npm', args: ['install', ...input.config.packages] }, input.targetDir, input.run)
+    const extra = await runStep(steps, 'install-packages', { command: 'npm', args: ['install', ...(input.config.frontendProfileVersion ? ['--save-dev'] : []), ...input.config.packages] }, input.targetDir, input.run)
     if (!extra.ok) return extra
   }
   for (const directory of input.config.directories) {

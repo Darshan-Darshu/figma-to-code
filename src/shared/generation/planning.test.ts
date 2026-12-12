@@ -56,6 +56,17 @@ describe('planning gaps', () => {
 })
 
 describe('plan enrichment', () => {
+  it('pins every fallback prompt to its selected framework and permits React within Next.js', () => {
+    for (const framework of ['react', 'vue', 'next', 'angular']) {
+      const messages = architectureMessages('facts', ['screen:screen-login'], 1, framework)
+      assert.match(messages[0].content, new RegExp(`selected framework is ${framework}`))
+      assert.doesNotMatch(messages[0].content, /Do not name Vue/)
+    }
+    const input = loginGenerationInput()
+    input.project.plan.framework = 'next'
+    const parsed = parseEnrichment({ summary: [{ text: 'Use React components in the Next.js App Router.', kind: 'fact', sources: ['screen:screen-login'] }] }, sourceIds(input), compilePlanModel(input))
+    assert.equal(parsed.ok, true)
+  })
   it('rejects a summary that names an unrecorded framework', () => {
     const input = loginGenerationInput()
     input.project.plan.framework = 'react'

@@ -109,6 +109,7 @@ class PlanPanel {
       else answerArgs.push('--value', String(message.value || ''))
       const saved = this.host.runPlan(answerArgs)
       if (saved.code !== 0) return this.finish(saved, 'The answer could not be saved.')
+      if (message.notDecided) this.openQuestion = ''
       this.render()
       if (this.shouldContinue(before)) return this.runAgent({ command: 'continue' }, args, folder)
       return
@@ -134,7 +135,7 @@ class PlanPanel {
       }
       return this.finish(this.host.runPlan(['approve', ...args]), 'The plan could not be approved.')
     }
-    if (message.command === 'plan' || message.command === 'continue' || message.command === 'retry' || message.command === 'replan') {
+    if (message.command === 'plan' || message.command === 'continue' || message.command === 'continue-pass' || message.command === 'retry' || message.command === 'replan') {
       void this.runAgent(message, args, folder)
     }
   }
@@ -184,6 +185,7 @@ class PlanPanel {
 
   async runAgent(message, args, folder) {
     const identity = this.identity()
+    if (message.command === 'continue-pass' && (this.status?.sourceKind !== 'api' || !this.status?.canContinuePass)) return
     if (this.status?.generating || this.host.isGenerating?.()) return
     if (this.running) {
       if (message.command !== 'replan' || this.restarting) return
@@ -200,13 +202,13 @@ class PlanPanel {
       this.render()
       if (this.hasOpenQuestion() || !this.shouldContinue(before)) return
     }
-    const flag = message.command === 'continue' ? '--continue' : message.command === 'retry' ? '--retry' : message.command === 'replan' ? '--replan' : ''
+    const flag = message.command === 'continue-pass' ? '--new-pass' : message.command === 'continue' ? '--continue' : message.command === 'retry' ? '--retry' : message.command === 'replan' ? '--replan' : ''
     const planArgs = ['plan', ...args]
     if (flag) planArgs.push(flag)
     this.running = true
     this.checking = message.command === 'continue'
     if (message.command !== 'continue' || !Array.isArray(this.stages)) {
-      this.stages = STAGES.map(([id, label]) => ({ id, label, state: 'waiting', detail: '' }))
+      this.stages = STAGES.filter(([id]) => this.status?.sourceKind !== 'api' || !['figma', 'annotations'].includes(id)).map(([id, label]) => ({ id, label, state: 'waiting', detail: '' }))
     }
     this.activity = this.stages
     this.error = ''
@@ -305,7 +307,7 @@ class PlanPanel {
     }
     const folder = this.host.workspaceFolder()
     const blueprint = folder ? this.host.blueprintDir() : null
-    if (folder && blueprint && !this.host.fs.existsSync(this.host.path.join(folder, 'context', 'figma.md'))) {
+    if (folder && blueprint && !this.host.fs.existsSync(this.host.path.join(folder, 'context', this.host.fs.existsSync(this.host.path.join(blueprint, 'source', 'api-input.json')) ? 'api.md' : 'figma.md'))) {
       this.host.runPlan(['context', '--blueprint', blueprint, '--target', folder])
     }
     let error = this.error

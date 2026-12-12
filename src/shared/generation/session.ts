@@ -158,7 +158,7 @@ function readCheckpoint(value: unknown): PlanningSession['planningCheckpoint'] {
     files[id] = text
   }
   if (!strings(facts.returned)) return undefined
-  return { facts: { screens, operations, documents, files, returned: facts.returned }, ...(typeof value.plan === 'string' ? { plan: value.plan } : {}) }
+  return { facts: { screens, operations, documents, files, returned: facts.returned }, ...(typeof value.plan === 'string' ? { plan: value.plan } : {}), ...(typeof value.framework === 'string' ? { framework: value.framework } : {}), ...(typeof value.contractVersion === 'number' ? { contractVersion: value.contractVersion } : {}) }
 }
 
 function readUsage(value: unknown): PlanningSession['usage'] {

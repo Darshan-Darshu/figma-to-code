@@ -373,9 +373,10 @@ export async function completeAgentTurn(
       timer = setTimeout(() => controller.abort(), Math.min(idleMs, remaining))
     }
     try {
+      const constrainApiPlanning = wait.planning === true && tools.length === 2 && tools.some((tool) => tool.function.name === 'ask_user') && tools.some((tool) => ['record_research', 'write_plan', 'report_review'].includes(tool.function.name))
       const turn = await untilAbort(generateVertexAgentTurn(messages, tools, provider.vertexTextModel, controller.signal, bump, undefined, {
-        streamFunctionCallArguments: wait.planning === true && tools.some((tool) => tool.function.name === 'write_plan'),
-        constrainTools: wait.generation === true && [
+        streamFunctionCallArguments: wait.planning === true && tools.some((tool) => Object.hasOwn(tool.function.parameters.properties, 'body')),
+        constrainTools: constrainApiPlanning || wait.generation === true && [
           ['edit_file', 'write_file', 'report_phase'],
           ['prepare_task', 'report_phase']
         ].some((names) => tools.length === names.length && names.every((name) => tools.some((tool) => tool.function.name === name)))

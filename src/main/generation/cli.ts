@@ -5,6 +5,7 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 import { lockWorkspace, resolveWorkspaceBlueprint, sourceBlueprint, workspaceOperation, workspaceSourceChanged } from './workspace-plan.js'
+import { runApiCli } from './api-cli.js'
 import { completeAgentTurn, completeBoundedGenerationAgent, GENERATION_MODEL, generationWaitSettings, completeGenerationTurn, completeJson, completePlanningAgentTurn, planningWaitSettings, describeFrameImage, judgeScreenshot } from '../agent/ollama.js'
 import { readAIProviderConfig } from '../agent/provider-config.js'
 import { agentStateText, readAgentState, runAgentHarness, type AgentIO } from '../../shared/generation/agent-harness.js'
@@ -71,6 +72,7 @@ async function runCliCommand(argv: string[], deps: CliDeps): Promise<number> {
     process.stderr.write('Pass --blueprint and --target.\n')
     return 1
   }
+  if (existsSync(path.join(blueprint, 'source', 'api-input.json'))) return runApiCli({ command: command!, blueprint, target, flags, complete: (messages, tools, remainingMs) => deps.completePlanAgent ? deps.completePlanAgent(messages, tools) : completePlanningAgentTurn(messages, tools, fetch, { deadlineMs: remainingMs }), io: (spec) => deps.sessionIo ?? stdioSession(deps.complete ?? completeGenerationTurn, blueprint!, target, spec) })
   if (command === 'link' || command === 'publish') {
     try {
       if (command === 'link') await linkProjectFolder(blueprint, target)

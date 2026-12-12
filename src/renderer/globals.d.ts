@@ -3,10 +3,14 @@ import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
 import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
+import type { ApiSheetMapping, ApiSource } from '../shared/generation/api-source.js'
 
 declare global {
   interface Window {
     api: {
+      importApiContext(): Promise<{ ok: true; sources: ApiSource[] } | { ok: false; message: string; cancelled?: boolean }>
+      chooseApiFolder(): Promise<{ ok: true; projectDir: string } | { ok: false; message: string; cancelled?: boolean }>
+      prepareApiEditor(input: { sourceIds: string[]; mappings: ApiSheetMapping[]; reviewed: boolean }): Promise<{ ok: boolean; message: string }>
       listFigmaPages(input: ImportInput): Promise<PageListResult>
       cancelPageDiscovery(): Promise<void>
       importFigmaFile(input: SelectedImportInput): Promise<ImportResult>

@@ -196,7 +196,7 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
     const installed = await shellStep(io, config, config.install)
     if (!installed.ok) return installed
     if (config.packages.length === 0) return { ok: true, detail: 'Packages installed.' }
-    return shellStep(io, config, { command: 'npm', args: ['install', ...config.packages] })
+    return shellStep(io, config, { command: 'npm', args: ['install', ...(config.frontendProfileVersion ? ['--save-dev'] : []), ...config.packages] })
   }
   if (task.id === 'write-structure') {
     for (const directory of config.directories) {

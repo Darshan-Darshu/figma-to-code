@@ -3,13 +3,27 @@ import { createServer } from 'node:http'
 import { readFile, mkdir } from 'node:fs/promises'
 import { extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { chromium, expect } from '@playwright/test'
 
+const { renderPlan } = createRequire(import.meta.url)('../editor-extension/plan-view.js')
+const apiPlanStatus = { sourceKind: 'api', mode: 'failed', framework: 'gin', language: 'go', backendFrameworks: [{ language: 'go', value: 'gin', label: 'Gin' }], approved: false, canRetry: false, canContinuePass: true, canReplan: true, message: 'API planning time allowance exhausted. Progress is saved; use Continue to start a new bounded pass.', inventory: { screens: 0, apis: 3, rules: 0, documents: 1 }, screens: [], operations: [], rules: [], requirementDocuments: [{ name: 'SmartComm requirements.xlsx' }], questions: [], answers: [], warnings: [], contextProgress: { total: 12, completed: 4, synthesis: 0, review: 0 }, planningBudget: { pass: 1, turns: 14, elapsedMs: 600000, lifetimeTurns: 14 }, contextDocuments: [{ file: 'docs/api-context/INDEX.md', label: 'API context parts' }] }
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)))
 const output = resolve(process.env.IMPORT_SMOKE_OUTPUT || '/tmp/figma-to-code-import-smoke')
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2' }
 const server = createServer(async (request, response) => {
   try {
+    if (request.url === '/api-plan-questions-smoke.html') {
+      const status = { ...apiPlanStatus, mode: 'questions', sessionStatus: 'awaiting_clarification', canContinuePass: false, message: '', questions: [{ id: 'database', prompt: 'What persistence/database is required?', mandatory: true, type: 'text', options: [], source: 'API architecture' }, { id: 'authentication', prompt: 'What authentication/authorization is required?', mandatory: true, type: 'text', options: [], source: 'API architecture' }] }
+      response.writeHead(200, { 'Content-Type': 'text/html' })
+      response.end(renderPlan({ hasFolder: true, folder: '/fixture/api-project', status, planned: false, running: false, activity: [] }))
+      return
+    }
+    if (request.url === '/api-plan-smoke.html') {
+      response.writeHead(200, { 'Content-Type': 'text/html' })
+      response.end(renderPlan({ hasFolder: true, folder: '/fixture/api-project', status: apiPlanStatus, planned: false, running: false, activity: [], error: apiPlanStatus.message }))
+      return
+    }
     if (request.url === '/fixture-image.svg') {
       response.writeHead(200, { 'Content-Type': 'image/svg+xml' })
       response.end('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#eeeef0"/><text x="24" y="60" font-size="24">Checkout preview</text></svg>')
@@ -59,6 +73,12 @@ try {
     let progress
     window.api = {
       onImportProgress: (callback) => { progress = callback }, onRateLimit: () => {},
+      importApiContext: async () => ({ ok: true, sources: [{
+        id: 'api-workbook', hash: 'api-workbook-hash', name: 'EndpointRequirementsWorkbookWithALongName.xlsx', kind: 'excel', sections: [],
+        sheets: [{ name: 'Endpoints', rows: [{ number: 1, cells: ['Method', 'Path', 'Response'] }, { number: 2, cells: ['GET', '/items', 'array of items'] }] }]
+      }] }),
+      chooseApiFolder: async () => ({ ok: true, projectDir: '/fixture/api-project' }),
+      prepareApiEditor: async (input) => { state.apiEditorInput = input; return { ok: true, message: 'Opened' } },
       listRecents: async () => state.imported.length ? [{ fileKey: 'FileKey', name: 'Page import fixture', url: 'https://www.figma.com/design/FileKey', openedAt: new Date().toISOString(), thumbnailUrl: null }] : [],
       listFigmaPages: async () => {
         state.calls.push('list')
@@ -130,6 +150,44 @@ try {
     }
   })
   await page.goto(`http://127.0.0.1:${server.address().port}/dist/renderer/index.html`)
+  await page.locator('#open-api-workspace').click()
+  const apiPanel = page.locator('#inspector-api')
+  await expect(apiPanel).toBeVisible()
+  assert.equal(await page.evaluate(() => window.fixture.imports.length), 0)
+  const apiOpen = apiPanel.getByRole('button', { name: 'Open in editor', exact: true })
+  await expect(apiOpen).toBeDisabled()
+  await apiPanel.getByRole('button', { name: 'Add context', exact: true }).click()
+  await expect(apiPanel.getByRole('textbox', { name: 'API context preview' })).toContainText('')
+  await apiPanel.getByRole('button', { name: 'Select project folder', exact: true }).click()
+  await expect(apiOpen).toBeDisabled()
+  await apiPanel.getByLabel('HTTP method', { exact: true }).selectOption('0')
+  await expect(apiPanel.getByLabel('Context reviewed')).toBeDisabled()
+  await apiPanel.getByLabel('Endpoint path', { exact: true }).selectOption('1')
+  await expect(apiPanel.getByRole('textbox', { name: 'API context preview' })).toHaveValue(/Endpoint: GET \/items/)
+  await apiPanel.getByLabel('Context reviewed').check()
+  await expect(apiOpen).toBeEnabled()
+  await apiOpen.click()
+  assert.deepEqual(await page.evaluate(() => window.fixture.apiEditorInput), {
+    sourceIds: ['api-workbook'], mappings: [{ sourceId: 'api-workbook', sheet: 'Endpoints', headerRow: 1, methodColumn: 0, pathColumn: 1, included: true }], reviewed: true
+  })
+  await page.screenshot({ path: `${output}/api-workspace-desktop.png` })
+  assert.equal(await apiPanel.evaluate((element) => element.scrollWidth <= element.clientWidth), true)
+  await page.setViewportSize({ width: 390, height: 780 })
+  await expect(apiPanel.getByRole('button', { name: 'Projects', exact: true })).toBeVisible()
+  const apiBounds = await apiPanel.boundingBox()
+  assert.ok(apiBounds.x >= 0 && apiBounds.x + apiBounds.width <= 390)
+  assert.equal(await apiPanel.evaluate((element) => element.scrollWidth <= element.clientWidth), true)
+  await page.screenshot({ path: `${output}/api-workspace-mobile.png` })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.locator('#inspector-tab-ui').click()
+  await expect(page.locator('#inspector-ui #select-project')).toBeVisible()
+  await expect(page.locator('#inspector-ui #open-editor')).toBeVisible()
+  await page.locator('#inspector-tab-ui').press('ArrowRight')
+  await expect(apiPanel).toBeVisible()
+  await apiPanel.getByRole('button', { name: 'Remove', exact: true }).click()
+  await expect(apiOpen).toBeDisabled()
+  await page.locator('#close-project').click()
+  await expect(page.locator('#home')).toBeVisible()
   const modal = page.locator('#import-modal')
   const submit = page.locator('#import-button')
   const checkbox = (id) => page.locator(`#import-page-list input[value="${id}"]`)
@@ -297,8 +355,34 @@ try {
   await expect(modal).toBeHidden()
   await expect(page.locator('#page-select')).toHaveValue('B')
   assert.deepEqual(await page.evaluate(() => window.fixture.imports.at(-1).selectedPageIds), ['B'])
+  await page.addInitScript(() => {
+    window.acquireVsCodeApi = () => ({ getState: () => ({}), setState() {}, postMessage: (message) => { window.fixture.planMessages = [...(window.fixture.planMessages || []), message] } })
+  })
+  await page.goto(`http://127.0.0.1:${server.address().port}/api-plan-smoke.html`)
+  await expect(page.locator('.header')).toContainText('Research 4/12')
+  await expect(page.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled()
+  for (const width of [280, 390, 600]) {
+    await page.setViewportSize({ width, height: 780 })
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth), true)
+    await page.screenshot({ path: `${output}/api-plan-recovery-${width}.png` })
+  }
+  await page.locator('.sources > summary').click()
+  await page.getByRole('button', { name: 'Open API context parts', exact: true }).click()
+  await page.getByRole('button', { name: 'Continue', exact: true }).click()
+  assert.equal(await page.evaluate(() => window.fixture.planMessages.some((message) => message.command === 'open-doc' && message.file === 'docs/api-context/INDEX.md')), true)
+  assert.equal(await page.evaluate(() => window.fixture.planMessages.some((message) => message.command === 'continue-pass')), true)
+  await page.goto(`http://127.0.0.1:${server.address().port}/api-plan-questions-smoke.html`)
+  await expect(page.getByRole('heading', { name: 'What persistence/database is required?', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Skip', exact: true })).toBeEnabled()
+  for (const width of [280, 390, 600]) {
+    await page.setViewportSize({ width, height: 780 })
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= window.innerWidth), true)
+    await page.screenshot({ path: `${output}/api-plan-skip-${width}.png` })
+  }
+  await page.getByRole('button', { name: 'Skip', exact: true }).click()
+  assert.equal(await page.evaluate(() => window.fixture.planMessages.some((message) => message.command === 'answer' && message.question === 'database' && message.notDecided === true)), true)
   assert.deepEqual(errors, [])
-  console.log(`Import UI smoke passed: shallow inventory, early image, reopen in place, token validation and resume, selected-only/additive, stale discovery, cancellation, retry, all-cached reimport, desktop/mobile. Screenshots: ${output}`)
+  console.log(`Import UI smoke passed: standalone API mapping, visible API questions and Skip, checkpoint recovery panel, bounded Continue, source links, shallow inventory, early image, reopen in place, token validation and resume, selected-only/additive, stale discovery, cancellation, retry, all-cached reimport, desktop/mobile. Screenshots: ${output}`)
 } finally {
   await browser?.close()
   await new Promise((done) => server.close(done))

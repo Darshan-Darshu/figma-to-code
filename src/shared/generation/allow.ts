@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { commandText } from './adapter.js'
+import { commandText, frameworkLaunch } from './adapter.js'
 import type { GenerationConfig, ShellCommand } from './types.js'
 
 export const DEV_SERVER: ShellCommand = {
@@ -15,7 +15,7 @@ export function safeRelative(relative: string): boolean {
   return true
 }
 
-const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design', '.generation', 'dist', 'build', 'generation-state.json', '.figma-plan.json', '.figma-blueprint.json'])
+const AGENT_BLOCKED = new Set(['node_modules', '.git', '.venv', 'design', '.generation', 'dist', 'build', 'generation-state.json', '.figma-plan.json', '.figma-blueprint.json'])
 
 export function reviewEdit(relative: string, allow: readonly string[]): string | null {
   if (!safeRelative(relative) || relative === '.') return `Rejected ${relative}.`
@@ -61,6 +61,10 @@ export function missingPackages(text: string): string[] {
 
 export function reviewShell(role: 'model' | 'session', command: string, args: readonly string[], config: GenerationConfig): string | null {
   if (destructiveCommand(command, args)) return 'Rejected command.'
+  if (config.sourceKind === 'api') {
+    const commands = [config.verify, config.test, ...(role === 'session' ? config.setupCommands ?? [] : [])].filter((entry): entry is ShellCommand => !!entry)
+    return commands.some((entry) => entry.command === command && JSON.stringify(entry.args) === JSON.stringify(args)) ? null : 'Only exact approved backend commands can run.'
+  }
   const line = [command, ...args].join(' ')
   if (role === 'model') return modelCommand(line, command, args, config)
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
@@ -69,7 +73,7 @@ export function reviewShell(role: 'model' | 'session', command: string, args: re
 }
 
 function modelCommand(line: string, command: string, args: readonly string[], config: GenerationConfig): string | null {
-  if (line === commandText(config.verify) || line === 'npm test' || line === 'npm run test') return null
+  if (line === commandText(config.verify) || config.test && line === commandText(config.test) || line === 'npm test' || line === 'npm run test') return null
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
   return 'Only the project check command can run.'
 }
@@ -82,8 +86,8 @@ function destructiveCommand(command: string, args: readonly string[]): boolean {
 }
 
 export function sessionCommands(config: GenerationConfig): string[] {
-  const commands = [commandText(config.create), commandText(config.install), commandText(config.verify), commandText(DEV_SERVER)]
-  if (config.packages.length > 0) commands.push(['npm', 'install', ...config.packages].join(' '))
+  const commands = [commandText(config.create), commandText(config.install), commandText(config.verify), commandText(frameworkLaunch(config.framework)), ...(config.test ? [commandText(config.test)] : [])]
+  if (config.packages.length > 0) commands.push(['npm', 'install', ...(config.frontendProfileVersion ? ['--save-dev'] : []), ...config.packages].join(' '))
   return commands
 }
 

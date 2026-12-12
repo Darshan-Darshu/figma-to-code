@@ -43,6 +43,7 @@ class GenerationPanel {
     if (!folder) return
     try {
       const marker = JSON.parse(fs.readFileSync(path.join(folder, '.figma-plan.json'), 'utf8'))
+      this.state.sourceKind = marker.sourceKind === 'api' ? 'api' : undefined
       this.state.identity = this.identityFor(folder, marker.artifactId || 'legacy')
       this.state.artifactId = marker.artifactId || ''
       this.restoreTraces(this.state.identity)
@@ -65,6 +66,7 @@ class GenerationPanel {
       if (saved.agentValidation && typeof saved.agentValidation === 'object') this.state = applyGenerationEvent(this.state, { kind: 'validation', validation: saved.agentValidation })
       this.state.mode = saved.blocked ? 'blocked' : 'stopped'
       this.state.label = saved.blocked ? 'Blocked' : 'Saved progress'
+      if (this.state.sourceKind === 'api' && saved.agentMatched === true && !saved.blocked) this.state = applyGenerationEvent(this.state, { kind: 'status', mode: 'verified', label: 'Verified' })
       this.state.budgetExhausted = saved.agentBudgetExhausted === true || /time budget exhausted|(?:run|phase) deadline expired/i.test(saved.blocked?.reason || '')
       this.state.restartRequired = !!saved.blocked && saved.agentTaskProgress?.taskId === saved.blocked.taskId && saved.agentTaskProgress?.stopReason === 'nonprogress'
       if (saved.blocked?.reason) this.state = applyGenerationEvent(this.state, { kind: 'feed', tone: 'note', line: saved.blocked.reason })
@@ -90,6 +92,7 @@ class GenerationPanel {
     }
     if (message.command === 'open-file') return this.host.openFile(message.file)
     if (message.command === 'open-app') return this.host.openApp()
+    if (message.command === 'open-spec' && this.state.sourceKind === 'api') return this.host.openFile('docs/PROJECT_SPEC.md')
     if (message.command === 'review-plan') return this.host.openFile('docs/planning/implementation-plan.md')
   }
 
@@ -123,7 +126,7 @@ class GenerationPanel {
     resetTools()
     const identity = this.identityFor(folder, current.status.artifactId || 'legacy')
     const retained = this.state.identity === identity ? { trace: this.state.trace, validation: this.state.validation } : {}
-    this.state = { ...emptyView(), ...retained, identity, artifactId: current.status.artifactId || this.state.artifactId || '' }
+    this.state = { ...emptyView(), ...retained, identity, artifactId: current.status.artifactId || this.state.artifactId || '', sourceKind: current.status.sourceKind === 'api' ? 'api' : undefined }
     this.state.mode = 'running'
     this.state.label = 'Creating project'
     this.render()

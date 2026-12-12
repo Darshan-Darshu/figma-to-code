@@ -4,8 +4,12 @@ import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
 import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
+import type { ApiSheetMapping, ApiSource } from '../shared/generation/api-source.js'
 
 contextBridge.exposeInMainWorld('api', {
+  importApiContext: (): Promise<{ ok: true; sources: ApiSource[] } | { ok: false; message: string; cancelled?: boolean }> => ipcRenderer.invoke('api:import-context'),
+  chooseApiFolder: (): Promise<{ ok: true; projectDir: string } | { ok: false; message: string; cancelled?: boolean }> => ipcRenderer.invoke('api:choose-folder'),
+  prepareApiEditor: (input: { sourceIds: string[]; mappings: ApiSheetMapping[]; reviewed: boolean }): Promise<{ ok: boolean; message: string }> => ipcRenderer.invoke('api:prepare-editor', input),
   listFigmaPages: (input: ImportInput): Promise<PageListResult> => ipcRenderer.invoke('figma:list-pages', input),
   cancelPageDiscovery: (): Promise<void> => ipcRenderer.invoke('figma:cancel-page-list'),
   importFigmaFile: (input: SelectedImportInput): Promise<ImportResult> => ipcRenderer.invoke('figma:import', input),

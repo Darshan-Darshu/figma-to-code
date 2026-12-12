@@ -75,7 +75,7 @@ function renderGeneration(state) {
   return layout(`
     <header class="header">
       <div class="title-row">
-        <h1>Generate</h1>
+        <h1>${state.sourceKind === 'api' ? 'Generate API' : 'Generate'}</h1>
         <span class="grow"></span>
         <span class="meta">${escapeHtml(state.label || 'Idle')}</span>
       </div>
@@ -142,7 +142,7 @@ function validationStatus(status) {
 function footer(state) {
   if (state.mode === 'running') return primary('Stop', 'stop')
   if (state.mode === 'blocked' || state.mode === 'stuck') return (state.budgetExhausted || state.restartRequired ? primary('Restart generation', 'restart') : primary('Retry', 'retry')) + '<button type="button" class="row" id="review-plan">Review Plan</button>'
-  if (state.mode === 'verified') return primary('Open app', 'open-app')
+  if (state.mode === 'verified') return state.sourceKind === 'api' ? primary('Open specification', 'open-spec') : primary('Open app', 'open-app')
   if (state.mode === 'stopped') return primary('Resume', 'continue')
   return primary('Generate', 'generate')
 }

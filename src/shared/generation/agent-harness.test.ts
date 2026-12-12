@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { BUILD_FAILED_TEXT, SEARCH_SCATTER_TEXT, TIMEOUT_TEXT, compactMessages, searchScatter, stationarityAction, type AgentMessage, type AgentToolCall, type AgentTurn } from './agent-tools.ts'
 import { agentStateText, emptyAgentState, readAgentState, runAgentHarness, type AgentIO, type AgentState } from './agent-harness.ts'
-import { reactConfig } from './config.ts'
+import { frameworkConfig, reactConfig } from './config.ts'
 import type { DesignContract } from './design-contract.ts'
 import { NO_EDIT_TEXT } from './agent-tools.ts'
 import { loginGenerationInput } from './login-fixture.ts'
@@ -95,7 +95,10 @@ function contract(): DesignContract {
 
 function setup() {
   const spec = compileProjectSpec(loginGenerationInput())
-  return { spec, config: reactConfig(spec.revision, 'approved'), graph: compileTaskGraph(spec) }
+  const config = reactConfig(spec.revision, 'approved')
+  delete config.test
+  delete config.frontendProfileVersion
+  return { spec, config, graph: compileTaskGraph(spec) }
 }
 
 function firstScreenFile(ready: ReturnType<typeof setup>): string {
@@ -2635,6 +2638,57 @@ Constraints: Keep React.
 }
 
 describe('behavior generation', () => {
+  for (const framework of ['react', 'vue', 'next', 'angular']) it(`validates restored ${framework} work with its native runner and mount evidence`, async () => {
+    const ready = setup()
+    const shell = framework === 'vue' ? 'src/App.vue' : framework === 'next' ? 'app/layout.tsx' : framework === 'angular' ? 'src/app/app.component.ts' : 'src/App.tsx'
+    const screen = framework === 'vue' ? 'src/auth/LoginForm.vue' : framework === 'next' ? 'app/login/page.tsx' : framework === 'angular' ? 'src/app/screens/login/login.component.ts' : 'src/auth/LoginForm.tsx'
+    const plan = sequentialArchitecturePlan().replaceAll('src/App.tsx', shell).replaceAll('src/auth/LoginForm.tsx', screen).replace('- build: The auth files compile.', '- build: The auth files compile.\n- test: The application tests pass.')
+    const shellSource = framework === 'vue' ? '<script setup>import LoginForm from "./auth/LoginForm.vue"</script><template><LoginForm /></template>'
+      : framework === 'next' ? 'export default function Layout({ children }) { return <html><body>{children}</body></html> }'
+        : framework === 'angular' ? 'import { Component } from "@angular/core"; import { LoginForm } from "./screens/login/login.component"; @Component({ imports: [LoginForm], template: "<app-login />" }) export class App {}'
+          : 'import { LoginForm } from "./auth/LoginForm"; export function App() { return <LoginForm /> }'
+    const screenSource = framework === 'vue' ? '<script setup lang="ts">const error = ""</script><template><form>{{ error }}</form></template>'
+      : framework === 'angular' ? 'import { Component } from "@angular/core"; @Component({ selector: "app-login", template: "<form />" }) export class LoginForm {}'
+        : 'export default function LoginForm() { return <form /> }'
+    const files = new Map([[shell, shellSource], [screen, screenSource], ['src/auth/login-api.ts', 'export const login = true'], ['src/auth/login-api.test.ts', 'export {}']])
+    const config = frameworkConfig(framework, ready.spec.revision, 'approved')!
+    const commands: string[] = []
+    const state = readAgentState(JSON.parse(agentStateText({ ...emptyAgentState(), emptyBuild: true, generationPolicy: 'sequential-final', screenNotes: ['login-form', 'login-api', 'app-shell'].map((screenId) => ({ screenId, status: 'pass', note: 'Previously generated.', attempts: 1 })) } as AgentState)))
+    const box = harness(async (messages) => {
+      assert.match(messages.find((message) => message.name === 'design_context')!.content, /Whole-application review/)
+      if (!messages.some((message) => message.toolCallId === 'native-reads')) return turn([call('read_file', { path: 'docs/planning/implementation-plan.md' }, 'native-reads'), ...[...files.keys()].map((path) => call('read_file', { path }, path))])
+      return turn([call('report_phase', { summary: 'pass: Native generated application satisfies the approved contract.' })])
+    }, (name, input) => {
+      if (name === 'shell') { commands.push(`${input.command} ${input.args.replaceAll('\n', ' ')}`); return { ok: true, text: 'Passed.' } }
+      if (name === 'read_file' && input.path === 'package.json') return { ok: true, text: '{"devDependencies":{"vitest":"4.0.18","jsdom":"27.4.0"}}' }
+      if (name === 'read_file' && input.format !== 'page') return { ok: true, text: input.path === 'docs/planning/implementation-plan.md' ? plan : files.get(input.path!) ?? '{}' }
+      return null
+    })
+    const result = await runAgentHarness({ ...ready, config, cursorPlan: plan, state, io: box.io })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.state.matched, true)
+    assert.ok(commands.includes([config.test!.command, ...config.test!.args].join(' ')))
+    assert.ok(commands.some((command) => command.includes('exec --no --')))
+    assert.equal(result.state.screenNotes.filter((note) => ['login-form', 'login-api', 'app-shell'].includes(note.screenId)).every((note) => note.attempts === 1), true)
+  })
+
+  it('blocks a missing native runner as infrastructure without downloading or source repair', async () => {
+    const ready = setup()
+    const config = reactConfig(ready.spec.revision, 'approved')
+    const state: AgentState = { ...emptyAgentState(), emptyBuild: true, generationPolicy: 'sequential-final', screenNotes: ['login-form', 'login-api', 'app-shell'].map((screenId) => ({ screenId, status: 'pass', note: 'Generated.', attempts: 1 })) }
+    let tests = 0
+    const box = harness(async () => { throw new Error('Missing native tooling must not start source repair.') }, (name, input) => {
+      if (name === 'read_file' && input.path === 'package.json') return { ok: true, text: '{}' }
+      if (name === 'shell' && input.args.includes('vitest')) tests += 1
+      return null
+    })
+    const plan = sequentialArchitecturePlan().replace('- build: The auth files compile.', '- build: The auth files compile.\n- test: The application tests pass.')
+    const result = await runAgentHarness({ ...ready, config, cursorPlan: plan, state, io: box.io })
+    assert.equal(result.code, 1)
+    assert.match(result.message, /Infrastructure verification failed.*approved frontend runner/)
+    assert.equal(tests, 0)
+  })
+
   it('reviews the whole v2 application without scheduling behavior validation tasks', async () => {
     const ready = setup()
     const state: AgentState = { ...emptyAgentState(), generationPolicy: 'sequential-final', emptyBuild: true, screenNotes: ['login-form', 'login-api', 'app-shell'].map((screenId) => ({ screenId, status: 'pass', note: 'Generated.', attempts: 1 })) }
@@ -2644,7 +2698,7 @@ describe('behavior generation', () => {
       for (const id of ['login-submit', 'api-helper', 'screen-view']) assert.ok(context.includes(id))
       assert.equal(tools.some((tool) => tool.function.name === 'report_goal'), false)
       return { content: '', toolCalls: [], failed: true, message: 'Stopped after checking application review.' }
-    }, (name, input) => name === 'read_file' && input.format !== 'page' ? { ok: true, text: 'export function App() { return LoginForm() }; export function LoginForm() { return null }' } : null)
+    }, (name, input) => name === 'read_file' && input.format !== 'page' ? { ok: true, text: input.path === 'src/App.tsx' ? 'import { LoginForm } from "./auth/LoginForm"; export function App() { return <LoginForm /> }' : 'export function LoginForm() { return null }' } : null)
     const result = await runAgentHarness({ ...ready, cursorPlan: sequentialArchitecturePlan(), state, io: box.io })
     assert.equal(result.message, 'Stopped after checking application review.')
     assert.equal(Object.keys(result.state.todos).some((id) => id.startsWith('goal:')), false)
@@ -2653,7 +2707,7 @@ describe('behavior generation', () => {
   it('repairs a whole-application semantic failure without replaying file workers', async () => {
     const ready = setup()
     const plan = sequentialArchitecturePlan().replace('- build: The auth files compile.', '- build: The auth files compile.\n- test: The application tests pass.')
-    const files = new Map([['src/App.tsx', 'export function App() { return LoginForm() }'], ['src/auth/LoginForm.tsx', 'export function LoginForm() { return "missing-error" }'], ['src/auth/login-api.ts', 'export const login = true'], ['src/auth/login-api.test.ts', 'export {}']])
+    const files = new Map([['src/App.tsx', 'import { LoginForm } from "./auth/LoginForm"; export function App() { return <LoginForm /> }'], ['src/auth/LoginForm.tsx', 'export function LoginForm() { return "missing-error" }'], ['src/auth/login-api.ts', 'export const login = true'], ['src/auth/login-api.test.ts', 'export {}']])
     let goals = 0
     let repairs = 0
     let builds = 0
@@ -2714,7 +2768,7 @@ describe('behavior generation', () => {
       return { content: '', toolCalls: [], failed: true, message: 'Paused in application validation.' }
     }, (name, input) => {
       if (name === 'shell' && input.args === 'run\nbuild') builds += 1
-      if (name === 'read_file' && input.format !== 'page') return { ok: true, text: 'export function App() { return LoginForm() }; export function LoginForm() { return null }' }
+      if (name === 'read_file' && input.format !== 'page') return { ok: true, text: input.path === 'src/App.tsx' ? 'import { LoginForm } from "./auth/LoginForm"; export function App() { return <LoginForm /> }' : 'export function LoginForm() { return null }' }
       return null
     })
     const result = await runAgentHarness({ ...ready, cursorPlan: sequentialArchitecturePlan(), state: readAgentState(JSON.parse(agentStateText(state))), now: () => 5000, io: box.io })
@@ -2881,7 +2935,7 @@ describe('behavior generation', () => {
       if (!wrote('save')) {
         implemented.push(id)
         const paths = id === 'login-form' ? ['src/auth/LoginForm.tsx'] : id === 'login-api' ? ['src/auth/login-api.ts', 'src/auth/login-api.test.ts'] : ['src/App.tsx']
-        return turn(paths.map((path, index) => call('write_file', { path, contents: path.endsWith('App.tsx') ? `export function App() { return ${repair ? 'Starter' : 'LoginForm'}() }` : 'export function LoginForm() { return null }' }, index === 0 ? 'save' : 'save-test')))
+        return turn(paths.map((path, index) => call('write_file', { path, contents: path.endsWith('App.tsx') ? `import { LoginForm } from './auth/LoginForm'; export function App() { return <${repair ? 'Starter' : 'LoginForm'} /> }` : 'export function LoginForm() { return null }' }, index === 0 ? 'save' : 'save-test')))
       }
       return turn([call('report_phase', { summary: 'Saved the owned files.' })])
     }, (name, input) => {

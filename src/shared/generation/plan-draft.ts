@@ -341,7 +341,7 @@ const FRAMEWORK_NAMES: { id: FrameworkId; pattern: RegExp }[] = [
 
 export function namesUnrecordedStructure(text: string, model: PlanModel): boolean {
   const adapter = frameworkAdapter(model.decisions.framework)
-  if (FRAMEWORK_NAMES.some((item) => item.id !== adapter?.id && item.pattern.test(text))) return true
+  if (FRAMEWORK_NAMES.some((item) => item.id !== adapter?.id && !(adapter?.id === 'next' && item.id === 'react') && item.pattern.test(text))) return true
   const directories = adapter?.directories ?? []
   const tokenFile = adapter?.tokenFile ?? ''
   const extraPaths = adapter?.extraPaths ?? []

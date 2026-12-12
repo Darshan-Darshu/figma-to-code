@@ -211,17 +211,17 @@ export async function runPlanning(request: {
   const screenSources = input.project.screens.map((screen) => annotationScreenSource(screen, input.project.screens))
   const answerSources = knowledge.entries.filter((entry) => entry.approved).map(answerSource)
   const citeable = [...screenSources, ...answerSources, ...[...allowed].filter((id) => !id.startsWith('node:') && !id.startsWith('screen:') && !id.startsWith('answer:')).sort()]
-  if (parts.length === 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: 'React' })
+  if (parts.length === 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: compiled.decisions.framework ?? 'Select a framework' })
   for (const part of parts) {
     if (part.count > 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: `part ${part.index} of ${part.count}` })
-    const understood = await ask(complete, understandingMessages(part.text, understandingSources, part.count), (body) => parseEnrichment(body, allowed, compiled), session)
+    const understood = await ask(complete, understandingMessages(part.text, understandingSources, part.count, compiled.decisions.framework ?? ''), (body) => parseEnrichment(body, allowed, compiled), session)
     session = understood.session
     if (!understood.ok) return failRun(session, 'architecture', understood.message, (next) => { session = next; return finish(1, understood.message, null, false) })
     enrichment = mergeEnrichment(enrichment, understood.value.enrichment)
   }
   for (const part of parts) {
     if (part.count > 1) emit({ event: 'stage', stage: 'architecture', status: session.status, detail: `part ${part.index} of ${part.count}` })
-    const decided = await ask(complete, architectureMessages(part.text, citeable, part.count), (body) => parseArchitecture(body, allowed, compiled), session)
+    const decided = await ask(complete, architectureMessages(part.text, citeable, part.count, compiled.decisions.framework ?? ''), (body) => parseArchitecture(body, allowed, compiled), session)
     session = decided.session
     if (!decided.ok) return failRun(session, 'architecture', decided.message, (next) => { session = next; return finish(1, decided.message, null, false) })
     architecture = mergeArchitecture(architecture, decided.value)

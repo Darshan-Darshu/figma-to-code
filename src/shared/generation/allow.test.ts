@@ -1,11 +1,22 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { missingPackages, reviewAgentPath, reviewBrowser, reviewEdit, reviewGit, reviewRead, reviewShell } from './allow.ts'
-import { reactConfig } from './config.ts'
+import { frameworkConfig, reactConfig } from './config.ts'
+import { frameworkLaunch } from './adapter.ts'
 
 const config = reactConfig(1, 'approved')
 
 describe('generation allowlist', () => {
+  it('authorizes only the selected native runner and launch commands', () => {
+    for (const framework of ['react', 'vue', 'next', 'angular']) {
+      const config = frameworkConfig(framework, 1, 'approved')!
+      assert.equal(reviewShell('model', config.test!.command, config.test!.args, config), null)
+      const launch = frameworkLaunch(framework)
+      assert.equal(reviewShell('session', launch.command, launch.args, config), null)
+      assert.notEqual(reviewShell('model', 'npm', ['exec', '--', 'unapproved-runner'], config), null)
+      assert.notEqual(reviewShell('session', launch.command, [...launch.args, '--arbitrary'], config), null)
+    }
+  })
   it('refuses paths and commands outside the session and model lists', () => {
     assert.equal(reviewEdit('../secrets', ['src/App.tsx']), 'Rejected ../secrets.')
     assert.equal(reviewEdit('src/App.tsx', ['src/components/screens/LoginForm.tsx']), 'Rejected src/App.tsx.')

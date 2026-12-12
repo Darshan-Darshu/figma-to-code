@@ -4,6 +4,7 @@ import { renderPlanDocuments } from './documents.js'
 import { readCursorPlan, readTaskSchemaVersion } from './planning-tools.js'
 import { serializedTodoContextSize, todoContextMessage, TODO_CONTEXT_CHAR_LIMIT } from './task-context.js'
 import type { GenerationTask, PlanModel, PlanValidation } from './types.js'
+import { generationAllowed } from './config.js'
 
 export function validatePlan(model: PlanModel, documents: Record<string, string>, input: CompileInput): PlanValidation {
   const message = firstFailure(model, documents, input)
@@ -16,6 +17,11 @@ function firstFailure(model: PlanModel, documents: Record<string, string>, input
   if (critical) return critical.description
   if (!model.decisions.framework) return 'Select a framework before approving the plan.'
   if (!model.decisions.adapterId) return `The ${model.decisions.framework} command list is not registered.`
+  if (model.config) {
+    if (model.config.framework !== model.decisions.framework || model.decisions.adapterId !== model.config.framework || input.project.plan.framework !== model.config.framework) return 'The selected framework, adapter and generation configuration must agree.'
+    const contract = generationAllowed(model.spec, { ...model.config, status: 'approved' })
+    if (!contract.ok) return contract.message
+  }
   const requirementIds = model.requirements.map((item) => item.id)
   const duplicateRequirement = duplicate(requirementIds)
   if (duplicateRequirement) return `Requirement ${duplicateRequirement} is duplicated.`

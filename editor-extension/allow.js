@@ -30,20 +30,25 @@ function packageName(specifier) {
   return PACKAGE_NAME.test(name) ? name : null
 }
 
-const AGENT_BLOCKED = new Set(['node_modules', '.git', 'design', '.generation', 'dist', 'build', 'generation-state.json', '.figma-plan.json', '.figma-blueprint.json'])
+const AGENT_BLOCKED = new Set(['node_modules', '.git', '.venv', 'design', '.generation', 'dist', 'build', 'generation-state.json', '.figma-plan.json', '.figma-blueprint.json'])
 
 function reviewShell(role, command, args, config) {
   if (destructiveCommand(command, args)) return 'Rejected command.'
+  if (config.sourceKind === 'api') {
+    const commands = [config.verify, config.test, ...(role === 'session' ? config.setupCommands || [] : [])].filter(Boolean)
+    return commands.some((entry) => entry.command === command && JSON.stringify(entry.args) === JSON.stringify(args)) ? null : 'Only exact approved backend commands can run.'
+  }
   const line = [command, ...args].join(' ')
   if (role === 'model') return modelCommand(line, command, args, config)
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
-  const allowed = [commandText(config.create), commandText(config.install), commandText(config.verify), DEV_LINE]
-  if (config.packages && config.packages.length > 0) allowed.push(['npm', 'install', ...config.packages].join(' '))
+  const launch = config.framework === 'next' ? 'npm run dev -- --hostname 127.0.0.1 --port 5173' : config.framework === 'angular' ? 'npm run start -- --host 127.0.0.1 --port 5173' : DEV_LINE
+  const allowed = [commandText(config.create), commandText(config.install), commandText(config.verify), launch, ...(config.test ? [commandText(config.test)] : [])]
+  if (config.packages && config.packages.length > 0) allowed.push(['npm', 'install', ...(config.frontendProfileVersion ? ['--save-dev'] : []), ...config.packages].join(' '))
   return allowed.includes(line) ? null : 'Rejected command.'
 }
 
 function modelCommand(line, command, args, config) {
-  if (line === commandText(config.verify) || line === 'npm test' || line === 'npm run test') return null
+  if (line === commandText(config.verify) || config.test && line === commandText(config.test) || line === 'npm test' || line === 'npm run test') return null
   if (command === 'npm' && args[0] === 'install' && args.length > 1 && args.slice(1).every((item) => packageName(item) === item)) return null
   return 'Only the project check command can run.'
 }

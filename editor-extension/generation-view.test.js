@@ -3,6 +3,16 @@ const { describe, it } = require('node:test')
 const { applyGenerationEvent, emptyView, renderGeneration } = require('./generation-view')
 
 describe('generation view', () => {
+  it('offers the API specification after backend verification without opening a browser app', () => {
+    let state = { ...emptyView(), sourceKind: 'api' }
+    state = applyGenerationEvent(state, { kind: 'status', mode: 'verified', label: 'Verified' })
+    const html = renderGeneration(state)
+    assert.match(html, /Generate API/)
+    assert.match(html, /data-action="open-spec"/)
+    assert.doesNotMatch(html, /data-action="open-app"/)
+    assert.match(renderGeneration(applyGenerationEvent(state, { kind: 'status', mode: 'stopped' })), /Resume/)
+  })
+
   it('distinguishes generated v2 files from pending final validation', () => {
     let state = applyGenerationEvent(emptyView(), { kind: 'tasks', generationPolicy: 'sequential-final', tasks: [
       { id: 'component', title: 'Generate component', behaviorId: 'screen', role: 'file' },

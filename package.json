@@ -21,10 +21,17 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "@angular/compiler": "21.2.27",
     "@google/genai": "^2.32.0",
+    "@vue/compiler-sfc": "3.5.47",
+    "fast-xml-parser": "5.12.1",
+    "fflate": "0.8.4",
+    "mammoth": "1.11.0",
     "marked": "^18.4.1",
+    "pdfjs-dist": "5.4.624",
     "pixelmatch": "^8.0.0",
     "pngjs": "^7.0.0",
+    "read-excel-file": "9.3.26",
     "typescript-api": "npm:typescript@^5.9.3",
     "yaml": "^2.9.1"
   }

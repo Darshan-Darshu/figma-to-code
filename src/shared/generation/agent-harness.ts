@@ -1,4 +1,5 @@
-import { commandText, frameworkAdapter, projectReady } from './adapter.js'
+import { commandText, frameworkAdapter, packageFramework, projectReady } from './adapter.js'
+import { verifyFrameworkMount } from './mount-verification.js'
 import { reviewAgentList, reviewAgentPath, reviewShell } from './allow.js'
 import { contractNodeText, contractLevel, contractLevelPage, tokenPage, type DesignContract } from './design-contract.js'
 import { screenPlanSection } from './documents.js'
@@ -454,7 +455,7 @@ export async function runAgentHarness(input: {
         state.taskProgress.stopReason ??= /context.*(?:budget|limit)|contracts exceed/i.test(message) ? 'context_overflow' : /preparation did not complete/i.test(message) ? 'preparation' : /token/i.test(message) ? 'tokens' : /time budget|deadline/i.test(message) ? 'time' : /prepar/i.test(message) ? 'preparation' : /iteration/i.test(message) ? 'iterations' : fatalToolFailure ? 'tool' : 'quality_or_provider'
       }
     }
-    await io.call('browser', { action: 'stop' }).catch(() => undefined)
+    if (input.config.sourceKind !== 'api') await io.call('browser', { action: 'stop' }).catch(() => undefined)
     if (mode === 'verified' && io.cancelled()) {
       state.matched = false
       code = 0; mode = 'stopped'; label = 'Stopped'; message = 'Stopped.'
@@ -1232,13 +1233,33 @@ export async function runAgentHarness(input: {
   async function runPlanChecks(checks: PlanCheck[]): Promise<{ ok: true } | { ok: false; issue: string }> {
     if (sequential && !checks.some((check) => check.kind === 'build')) checks = [{ kind: 'build', outcome: 'The generated project compiles.' }, ...checks]
     let built = false
+    if (input.config.sourceKind === 'api') {
+      for (const command of input.config.setupCommands ?? []) {
+        const installed = await io.call('shell', { command: command.command, args: command.args.join('\n'), role: 'session' })
+        if (!installed.ok) return { ok: false, issue: `Infrastructure verification failed: ${commandText(command)}\n${installed.text}` }
+      }
+    }
     let browserReady = false
     for (const check of checks) {
       if (check.kind === 'build' || check.kind === 'test') {
         const name = validationCheckName(check, input.spec)
         updateValidationCheck(state, io, name, 'running')
-        const command = check.kind === 'build' ? input.config.verify : { command: 'npm', args: ['test'] }
-        if (sequential && check.kind === 'test') {
+        const command = check.kind === 'build' ? input.config.verify : input.config.test ?? { command: 'npm', args: ['test'] }
+        if (sequential && check.kind === 'test' && input.config.frontendProfileVersion) {
+          const manifest = await io.call('read_file', { path: 'package.json' })
+          let ready = false
+          try {
+            const value = JSON.parse(manifest.text)
+            const dependencies = { ...value.dependencies, ...value.devDependencies }
+            ready = manifest.ok && !!dependencies.vitest && !!dependencies.jsdom
+          } catch {}
+          if (!ready) {
+            const issue = 'Infrastructure verification failed: install the approved frontend runner packages before Retry. No tests have passed and no package download was authorized by this test command.'
+            updateValidationCheck(state, io, name, 'failed', issue)
+            return { ok: false, issue }
+          }
+        }
+        if (sequential && check.kind === 'test' && input.config.sourceKind !== 'api' && (!input.config.test || command.args[0] === 'test' || command.args[0] === 'run' && command.args[1] === 'test')) {
           const manifest = await io.call('read_file', { path: 'package.json' })
           let hasTest = false
           try { hasTest = manifest.ok && typeof JSON.parse(sourceText(manifest.text)).scripts?.test === 'string' } catch {}
@@ -1253,7 +1274,10 @@ export async function runAgentHarness(input: {
         const detail = `${commandText(command)}\n${explained.split('\n').slice(-8).join('\n')}`.trim().slice(-2400)
         io.emit({ kind: 'feed', tone: 'command', line: detail })
         updateValidationCheck(state, io, name, ran.ok ? 'passed' : 'failed', detail || (ran.ok ? 'Passed.' : 'The command failed.'))
-        if (!ran.ok) return { ok: false, issue: checkIssue(check, explained || 'The command failed.') }
+        if (!ran.ok) {
+          if (check.kind === 'test' && input.config.frontendProfileVersion && /could not determine executable|npm (?:error|ERR!).*cancel|cannot find (?:package|module).*vitest|failed to load config/i.test(explained)) return { ok: false, issue: `Infrastructure verification failed: the approved frontend runner is unavailable. Restore its installed packages/configuration and Retry.\n${explained}` }
+          return { ok: false, issue: checkIssue(check, explained || 'The command failed.') }
+        }
         if (check.kind === 'build') {
           state.builtEdits = state.edits
           built = true
@@ -1290,9 +1314,19 @@ export async function runAgentHarness(input: {
       }
       if (!measured.ok) return { ok: false, issue: checkIssue(check, measured.issue) }
     }
-    if (sequential && architecture) {
+    if (sequential && architecture && input.config.sourceKind !== 'api') {
       updateValidationCheck(state, io, 'Application mounts', 'running')
-      const issue = await verifyMountedExport({ id: 'final-mount', name: 'report_goal', arguments: {} }, { id: 'application' } as PlanBehavior, architecture, todos, new Set(todos.flatMap((todo) => todo.files)), io, true)
+      const sources = new Map<string, string>()
+      let sourceChars = 0
+      for (const file of architecture.tree.filter((file) => !/\.(?:test|spec)\.[jt]sx?$/.test(file) && /\.(?:[jt]sx?|vue|html)$/.test(file))) {
+        const result = await io.call('read_file', { path: file })
+        if (result.ok) {
+          sourceChars += result.text.length
+          if (sourceChars > 2_000_000) return { ok: false, issue: 'Infrastructure verification failed: approved application mount sources exceed the 2000000-character verification limit. Narrow the architecture evidence; no mount was accepted.' }
+          sources.set(file, result.text)
+        }
+      }
+      const issue = architecture.mounts.map((mount) => verifyFrameworkMount(input.config.framework, mount, sources)).find((issue) => issue !== null) ?? null
       updateValidationCheck(state, io, 'Application mounts', issue ? 'failed' : 'passed', issue || 'Every planned screen is exported and mounted.')
       if (issue) return { ok: false, issue }
     }
@@ -2059,6 +2093,7 @@ async function executeCall(
     if (rejection) return { ok: false, text: rejection, code: 'rejected' }
   }
   if (call.name === 'diagnostics') {
+    if (input.config.sourceKind === 'api' && input.config.language !== 'typescript') return { ok: false, code: 'rejected', text: 'Use the approved native build and tests for this backend language, not TypeScript diagnostics.' }
     const paths = (call.arguments.paths ?? '').split('\n').map((item) => item.trim()).filter(Boolean)
     for (const file of paths) {
       const rejection = reviewAgentPath(file)
@@ -2363,6 +2398,7 @@ async function measureScreen(screen: ProjectSpec['screens'][number], io: AgentIO
 }
 
 async function writeTokens(spec: ProjectSpec, config: GenerationConfig, io: AgentIO): Promise<string | null> {
+  if (config.sourceKind === 'api') return null
   const tokenFile = frameworkToken(config.framework)
   const contracts = spec.screens.flatMap((screen) => {
     const contract = io.designContract(screen.id)
@@ -2519,8 +2555,12 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
     const listed = await io.call('list_tree', { path: '.' })
     if (!listed.ok) return { ok: false, detail: listed.text || 'The project folder could not be read.' }
     const entries = new Set(listed.text.split('\n').map((item) => item.trim()).filter((item) => item && item !== 'generation-state.json' && item !== '.figma-blueprint.json' && item !== '.generation'))
-    if (projectReady(config.framework, entries)) {
-      return { ok: true, detail: 'The project is already in this folder.' }
+    if (entries.has('package.json')) {
+      const manifest = await io.call('read_file', { path: 'package.json' })
+      const detected = manifest.ok ? packageFramework(sourceText(manifest.text)) : null
+      if (detected !== config.framework) return { ok: false, detail: `Existing project framework ${detected ?? 'unknown'} does not match ${config.framework}. Choose the matching framework or a new folder; no existing project was converted.` }
+      if (projectReady(config.framework, entries, sourceText(manifest.text))) return { ok: true, detail: 'The project is already in this folder.' }
+      return { ok: false, detail: `The existing ${config.framework} project is missing required framework configuration. Restore it or choose a new folder; existing files were preserved.` }
     }
     return shellStep(io, config.create)
   }
@@ -2528,7 +2568,7 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
     const installed = await shellStep(io, config.install)
     if (!installed.ok) return installed
     if (config.packages.length === 0) return { ok: true, detail: 'Packages installed.' }
-    return shellStep(io, { command: 'npm', args: ['install', ...config.packages] })
+    return shellStep(io, { command: 'npm', args: ['install', ...(config.frontendProfileVersion ? ['--save-dev'] : []), ...config.packages] })
   }
   if (task.id === 'write-structure') {
     for (const directory of config.directories) {
@@ -2539,6 +2579,11 @@ async function runScaffoldStep(task: GenerationTask, config: GenerationConfig, i
   }
   if (task.id === 'write-config') {
     for (const file of config.configFiles) {
+      if (config.frontendProfileVersion && file.path === 'vitest.config.ts') {
+        const existing = await io.call('read_file', { path: file.path })
+        if (existing.ok && existing.text.trim()) continue
+        if (!existing.ok && existing.code !== 'not_found') return { ok: false, detail: `Cannot inspect existing test configuration ${file.path}: ${existing.text}` }
+      }
       const wrote = await io.call('edit_file', { path: file.path, contents: file.contents, allow: file.path })
       if (!wrote.ok) return { ok: false, detail: wrote.text || `Rejected config file ${file.path}.` }
     }

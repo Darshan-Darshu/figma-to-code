@@ -13,7 +13,7 @@ const NEXT_CREATE: ShellCommand = {
 }
 const ANGULAR_CREATE: ShellCommand = {
   command: 'npx',
-  args: ['-y', '@angular/cli@latest', 'new', 'temp', '--directory', '.', '--routing', '--style', 'css', '--ssr', 'false', '--skip-git', '--skip-tests', '--defaults']
+  args: ['-y', '@angular/cli@21.2.27', 'new', 'temp', '--directory', '.', '--routing', '--style', 'css', '--ssr', 'false', '--skip-git', '--skip-tests', '--test-runner', 'vitest', '--file-name-style-guide', '2016', '--defaults']
 }
 
 const MARKERS = 'Put data-screen on the screen root, data-field on each field, and data-action on each action, using the ids from the spec.'
@@ -25,6 +25,33 @@ const SHARED = [
 ]
 
 export type FrameworkId = 'react' | 'next' | 'vue' | 'angular'
+
+export function normalizeFramework(value: string | null | undefined): FrameworkId | null {
+  const name = value?.trim().toLowerCase().replace(/\s+/g, '')
+  if (name === 'react' || name === 'react.js' || name === 'reactjs') return 'react'
+  if (name === 'vue' || name === 'vue.js' || name === 'vuejs') return 'vue'
+  if (name === 'next' || name === 'next.js' || name === 'nextjs') return 'next'
+  if (name === 'angular') return 'angular'
+  return null
+}
+
+export function packageFramework(packageJson: string): FrameworkId | null {
+  try {
+    const value = JSON.parse(packageJson)
+    const dependencies = { ...value.dependencies, ...value.devDependencies }
+    if (dependencies.next) return 'next'
+    if (dependencies['@angular/core']) return 'angular'
+    if (dependencies.vue) return 'vue'
+    if (dependencies.react) return 'react'
+  } catch {}
+  return null
+}
+
+export function frameworkLaunch(framework: string): ShellCommand {
+  if (framework === 'next') return { command: 'npm', args: ['run', 'dev', '--', '--hostname', '127.0.0.1', '--port', '5173'] }
+  if (framework === 'angular') return { command: 'npm', args: ['run', 'start', '--', '--host', '127.0.0.1', '--port', '5173'] }
+  return { command: 'npm', args: ['run', 'dev', '--', '--host', '127.0.0.1', '--port', '5173', '--strictPort'] }
+}
 
 export interface ScreenTarget {
   name: string
@@ -55,6 +82,22 @@ export interface FrameworkAdapter {
   componentFiles: (name: string) => string[]
 }
 
+export function frontendTestProfile(framework: string): { test: ShellCommand; packages: string[]; configFiles: { path: string; contents: string }[] } {
+  const packages = ['vitest@4.0.18', 'jsdom@27.4.0']
+  if (framework === 'angular') return { test: { command: 'npm', args: ['exec', '--no', '--', 'ng', 'test', '--watch=false'] }, packages, configFiles: [] }
+  const contents = [
+    "import { defineConfig } from 'vitest/config'",
+    ...(framework === 'vue' ? ["import vue from '@vitejs/plugin-vue'"] : []),
+    'export default defineConfig({',
+    ...(framework === 'vue' ? ['  plugins: [vue()],'] : []),
+    "  resolve: { alias: { '@': new URL('.', import.meta.url).pathname } },",
+    "  esbuild: { jsx: 'automatic' },",
+    "  test: { environment: 'jsdom', globals: true, include: ['{src,app,components,lib,tests}/**/*.{test,spec}.{ts,tsx}'] }",
+    '})', ''
+  ].join('\n')
+  return { test: { command: 'npm', args: ['exec', '--no', '--', 'vitest', 'run', '--config', 'vitest.config.ts'] }, packages, configFiles: [{ path: 'vitest.config.ts', contents }] }
+}
+
 export function commandText(command: ShellCommand): string {
   return [command.command, ...command.args].join(' ')
 }
@@ -81,13 +124,15 @@ export function sectionComponentFile(screenName: string, className: string): str
   return `src/components/screens/${pascalName(screenName)}${pascalName(className)}.tsx`
 }
 
-export function projectReady(framework: string | null, entries: Set<string>): boolean {
+export function projectReady(framework: string | null, entries: Set<string>, packageJson?: string): boolean {
   const adapter = frameworkAdapter(framework)
   if (!adapter || !entries.has('package.json')) return false
+  if (packageJson !== undefined && packageFramework(packageJson) !== adapter.id) return false
   return adapter.readyGroups.every((group) => group.some((name) => entries.has(name)))
 }
 
 export function frameworkAdapter(framework: string | null): FrameworkAdapter | null {
+  framework = normalizeFramework(framework)
   if (framework === 'react') return reactAdapter()
   if (framework === 'next') return nextAdapter()
   if (framework === 'vue') return vueAdapter()

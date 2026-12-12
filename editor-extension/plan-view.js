@@ -7,7 +7,7 @@ function renderPlan(state) {
   return layout(`
     <header class="header">
       <div class="title-row">
-        <h1>Plan</h1>
+        <h1>${status?.sourceKind === 'api' ? 'API Plan' : 'Plan'}</h1>
         ${statusLabel ? `<span class="status-label">${escapeHtml(statusLabel)}</span>` : ''}
         <span class="grow"></span>
         ${frameworkControl(status, state.hasFolder && !state.running && status?.mode !== 'running' && !status?.generating)}
@@ -53,6 +53,12 @@ const FRAMEWORKS = [
 ]
 
 function frameworkControl(status, hasFolder) {
+  if (status?.sourceKind === 'api') {
+    const language = status.language || ''
+    const languages = [['java', 'Java'], ['go', 'Go'], ['nodejs', 'Node.js'], ['python', 'Python']]
+    const choices = (status.backendFrameworks || []).filter((item) => item.language === language)
+    return `<label class="framework">Language<select id="backend-language" ${hasFolder ? '' : 'disabled'}><option value="">Choose language</option>${languages.map(([value, label]) => `<option value="${value}" ${language === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label><label class="framework">Framework<select id="framework" ${hasFolder && language ? '' : 'disabled'}><option value="">Choose framework</option>${choices.map((item) => `<option value="${escapeHtml(item.value)}" ${status.framework === item.value ? 'selected' : ''}>${escapeHtml(item.label)}</option>`).join('')}</select></label>`
+  }
   const current = status?.framework || ''
   const known = FRAMEWORKS.some(([value]) => value === current)
   const options = FRAMEWORKS.map(([value, label]) => `<option value="${value}" ${current === value ? 'selected' : ''}>${label}</option>`).join('')
@@ -68,8 +74,8 @@ function inventory(state) {
   const status = state.status
   if (!status) return '<p class="meta">No project is open.</p>'
   const counts = status.inventory
-  const line = `${counts.screens} screens · ${counts.apis} APIs · ${counts.rules} rules · ${counts.documents} documents`
-  const rows = (state.context || []).map((item) => `<button type="button" class="row" data-file="${escapeHtml(item.file)}">Open ${escapeHtml(item.label)}</button>`).join('')
+  const line = status.sourceKind === 'api' ? `${counts.apis} APIs · ${counts.documents} documents` : `${counts.screens} screens · ${counts.apis} APIs · ${counts.rules} rules · ${counts.documents} documents`
+  const rows = [...(state.context || []), ...(status.sourceKind === 'api' ? status.contextDocuments || [] : [])].map((item) => `<button type="button" class="row" data-file="${escapeHtml(item.file)}">Open ${escapeHtml(item.label)}</button>`).join('')
   const warnings = (status.warnings || []).map((warning) => `<p class="warn">${escapeHtml(warning)}</p>`).join('')
   const groups = [
     ['Screens', status.screens.map((item) => `${item.name} · ${item.route || 'Route missing'}`)],
@@ -78,11 +84,12 @@ function inventory(state) {
     ['Documents', status.requirementDocuments.map((item) => item.name)]
   ].filter(([, items]) => items.length).map(([label, items]) => `<div class="source-group"><h2>${label}</h2><ul>${items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul></div>`).join('')
   return `<details class="sources" data-persist="sources" ${state.inventoryOpen ? 'open' : ''}><summary><span>Sources</span><span class="meta">${escapeHtml(line)}</span></summary><div class="source-list">${groups}${rows}</div></details>
-    ${warnings}`
+    ${status.sourceKind === 'api' && status.contextProgress ? `<p class="meta">Research ${Number(status.contextProgress.completed)}/${Number(status.contextProgress.total)} · Synthesis ${Number(status.contextProgress.synthesis)}/${Number(status.contextProgress.total)} · Review ${Number(status.contextProgress.review)}/${Number(status.contextProgress.total)}</p>` : ''}
+    ${status.sourceKind === 'api' && status.planningBudget ? `<p class="meta">Pass ${Number(status.planningBudget.pass)} · ${Number(status.planningBudget.turns)}/25 turns · ${Math.ceil(Number(status.planningBudget.elapsedMs) / 1000)}/600s · ${Number(status.planningBudget.lifetimeTurns)} total turns</p>` : ''}${warnings}`
 }
 
 function body(state, mode) {
-  const notice = state.error && mode !== 'running' && mode !== 'missing' ? `<p class="err">${escapeHtml(state.error)}</p>` : ''
+  const notice = state.error && mode !== 'running' && mode !== 'missing' && !(state.status?.sourceKind === 'api' && state.error === state.status.message) ? `<p class="err">${escapeHtml(state.error)}</p>` : ''
   if (mode === 'empty') return '<p>Select the project folder in the Figma app, then open the editor.</p>'
   if (mode === 'missing') return `<p>${escapeHtml(state.error || 'Open this project from the Figma app.')}</p>`
   if (mode === 'running' || mode === 'failed' || mode === 'questions') return notice + activity(state) + failure(state) + (mode === 'questions' ? clarification(state) : '')
@@ -122,7 +129,7 @@ function clarification(state) {
   const open = focusedQuestion(status, state.openQuestion)
   const unanswered = status.questions.filter((question) => !status.answers.some((answer) => answer.questionId === question.id))
   const navigation = status.questions.length > 1 ? `<nav class="question-nav" aria-label="Questions">${status.questions.map((question, index) => `<button type="button" class="question-index ${open?.id === question.id ? 'selected' : ''}" data-open="${escapeHtml(question.id)}" aria-label="Question ${index + 1}" aria-current="${open?.id === question.id ? 'step' : 'false'}">${index + 1}</button>`).join('')}</nav>` : ''
-  const later = open && !open.mandatory ? '<button type="button" class="quiet" id="not-decided">Not decided yet</button>' : ''
+  const later = open && (status.sourceKind === 'api' || !open.mandatory) ? `<button type="button" class="quiet" id="not-decided">${status.sourceKind === 'api' ? 'Skip' : 'Not decided yet'}</button>` : ''
   const blocking = blockingQuestion(status)
   const submit = open && (open.type === 'text' || open.type === 'multiple') ? primary('Continue', 'continue', Boolean(blocking && blocking.id !== open.id)) : ''
   return `<section class="clarification"><div class="title-row"><h2>Needs your input</h2><span class="meta">${unanswered.length} remaining</span></div>${navigation}${questionCard(status, state.openQuestion)}<div class="question-actions">${later}${submit}</div></section>`
@@ -164,9 +171,9 @@ function questionCard(status, openId) {
   if (!open) return ''
   const answered = new Map(status.answers.map((answer) => [answer.questionId, answer.value]))
   return `<article class="card ask" data-id="${escapeHtml(open.id)}" data-mandatory="${open.mandatory ? 'true' : 'false'}">
-    <h2>${escapeHtml(open.title)}</h2>
-    <p>${escapeHtml(open.why)}</p>
-    <p class="meta">${open.mandatory ? 'Required before planning can continue.' : 'Optional clarification.'}</p>
+    <h2>${escapeHtml(open.title || open.prompt)}</h2>
+    <p>${escapeHtml(open.why || open.source)}</p>
+    <p class="meta">${status.sourceKind === 'api' ? 'Decision pending.' : open.mandatory ? 'Required before planning can continue.' : 'Optional clarification.'}</p>
     ${chips(open)}
     ${control(open, answered.get(open.id))}
   </article>`
@@ -251,7 +258,7 @@ function footer(state, mode) {
   if (mode === 'missing') return ''
   if (mode === 'running') return `${state.checking ? '<p class="meta" id="checking">Checking the answer…</p>' : ''}${replanButton(state)}`
   if (mode === 'stale') return primary('Replan', 'replan', status.canReplan === false)
-  if (mode === 'failed') return `${replanButton(state)}${primary('Retry', 'retry', status.canRetry === false)}`
+  if (mode === 'failed') return `${replanButton(state)}${status.sourceKind === 'api' && status.canContinuePass ? primary('Continue', 'continue-pass') : primary('Retry', 'retry', status.canRetry === false)}`
   if (mode === 'questions') return `${replanButton(state)}<p class="meta">Planning is paused for your answer.</p>`
   if (mode === 'approved') return `<button type="button" class="quiet" id="undo" ${status.generating ? 'disabled' : ''}>Undo plan</button>${replanButton(state)}`
   if (mode === 'review') {
@@ -259,7 +266,7 @@ function footer(state, mode) {
     const again = retry ? primary('Retry', 'retry') : ''
     return `<button type="button" class="quiet" id="undo">Undo plan</button>${replanButton(state)}${again}`
   }
-  const disabled = status.canPlan === false || !FRAMEWORKS.some(([value]) => value === status.framework)
+  const disabled = status.canPlan === false || !(status.sourceKind === 'api' ? (status.backendFrameworks || []).some((item) => item.value === status.framework) : FRAMEWORKS.some(([value]) => value === status.framework))
   return `<button type="button" class="quiet" id="constraint-toggle">Add a constraint</button>${primary('Plan', 'plan', disabled)}`
 }
 
@@ -302,6 +309,9 @@ function clientScript() {
     field?.addEventListener('input', () => vscode.setState({ ...(vscode.getState() || {}), folder, draft: field.value, draftQuestion: card.dataset.id }))
     document.getElementById('framework')?.addEventListener('change', (event) => {
       if (event.target.value) send('update', { kind: 'framework', value: event.target.value })
+    })
+    document.getElementById('backend-language')?.addEventListener('change', (event) => {
+      if (event.target.value) send('update', { kind: 'language', value: event.target.value })
     })
     document.getElementById('primary')?.addEventListener('click', () => {
       const action = document.getElementById('primary').dataset.action

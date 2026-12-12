@@ -232,11 +232,11 @@ export function cursorPlanDiagnostics(markdown: string, facts: PlanningFacts, fr
   if (!blocks.some((block) => block.title === 'Decisions')) return blocked('decisions', 'The plan needs a Decisions section.')
   if (!blocks.some((block) => block.title === 'Tests')) return blocked('tests', 'The plan needs a Tests section.')
   if (!isBehaviorPlan(parsed.body)) return blocked('behaviors', 'The plan must group file todos under Behavior sections.')
-  const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+  const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos, parsed.api)
   if ('error' in analyzed) return blocked('behavior-structure', analyzed.error)
   const diagnostics: PlanDiagnostic[] = []
   if (parsed.testingPolicy) {
-    const issue = testOwnershipError(analyzed.todos)
+    const issue = testOwnershipError(analyzed.todos, parsed.api)
     if (issue) diagnostics.push({ code: 'test-ownership', message: issue })
   }
   for (const todo of analyzed.todos) {
@@ -294,9 +294,11 @@ export function readPlanTestingPolicy(markdown: string): 'integrated-final' | nu
 
 function namesOtherFramework(markdown: string, framework: string): boolean {
   const selected = framework.trim().toLowerCase()
-  for (const name of ['vue', 'angular', 'svelte']) {
+  for (const name of ['react', 'next', 'vue', 'angular', 'svelte']) {
     if (selected.includes(name)) continue
-    if (new RegExp(`\\b${name}\\b`, 'i').test(markdown)) return true
+    if (selected === 'next' && name === 'react') continue
+    const pattern = name === 'next' ? /\bnext(?:\.js|js)\b|\bnext\s+(?:framework|app router|project)\b|\bcreate-next-app\b/i : new RegExp(`\\b${name}(?:\\.js|js)?\\b`, 'i')
+    if (pattern.test(markdown)) return true
   }
   return false
 }
@@ -306,7 +308,7 @@ type TodoCategory = typeof TODO_CATEGORIES[number]
 type TodoScope = { screens: string[]; components: string[]; operations: string[]; requirements: string[]; nodes: string[]; graphTasks: string[]; evidence: string[] }
 type ParsedTodo = { id: string; content: string; status: string; behavior: string; category: TodoCategory | null; scope: TodoScope }
 
-function parseFrontmatter(markdown: string): { name: string; overview: string; taskSchemaVersion: number; testingPolicy: 'integrated-final' | null; todos: ParsedTodo[]; body: string } | { error: string } {
+function parseFrontmatter(markdown: string): { name: string; overview: string; api: boolean; taskSchemaVersion: number; testingPolicy: 'integrated-final' | null; todos: ParsedTodo[]; body: string } | { error: string } {
   const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
   if (!match) return { error: 'The plan needs frontmatter.' }
   const body = match[2] ?? ''
@@ -355,7 +357,7 @@ function parseFrontmatter(markdown: string): { name: string; overview: string; t
   if (todos.some((todo) => !todo.id || !todo.content || todo.status !== 'pending')) return { error: 'Each todo needs content and status pending.' }
   if (todos.some((todo) => ['__proto__', 'constructor', 'prototype'].includes(todo.id))) return { error: 'The plan contains a reserved todo ID.' }
   if (new Set(todos.map((todo) => todo.id)).size !== todos.length) return { error: 'The plan contains duplicate todo IDs.' }
-  return { name, overview, taskSchemaVersion, testingPolicy, todos, body }
+  return { name, overview, api: data.sourceKind === 'api', taskSchemaVersion, testingPolicy, todos, body }
 }
 
 function planSections(body: string): { title: string; text: string; depth: number; start: number; end: number }[] {
@@ -372,15 +374,17 @@ function planSections(body: string): { title: string; text: string; depth: numbe
 }
 
 const TEST_FILE = /\.(?:test|spec)\.tsx?$/
+const BACKEND_TEST_FILE = /(?:\.(?:test|spec)\.tsx?|(?:Test|Tests)\.java|_test\.go|(?:^|\/)(?:test_[^/]+|tests)\.py)$/
 const SOURCE_FILE = /^(?!.*(?:^|\/)\.{1,2}(?:\/|$))(?:[\w.@()[\]-]+\/)*[\w.@()[\]-]+\.[A-Za-z0-9]+$/
 
-function testOwnershipError(todos: CursorTodo[]): string | null {
+function testOwnershipError(todos: CursorTodo[], api = false): string | null {
+  const testPattern = api ? BACKEND_TEST_FILE : TEST_FILE
   const owners = new Map<string, string>()
   for (const todo of todos) {
     if (todo.category === 'verification') return `Todo ${todo.id} cannot be verification-only. Write tests within the owning implementation TODO and move all execution to final application Validation.`
     const cases = todo.section.match(/^Test cases:[ \t]*([^\r\n]+)$/mi)?.[1]?.trim()
     if (!cases) return `Todo ${todo.id} needs Test cases: with concrete expected success, failure, and boundary outcomes as applicable.`
-    const test = todo.files.find((file) => TEST_FILE.test(file))
+    const test = todo.files.find((file) => testPattern.test(file))
     if (test) {
       if (owners.has(test)) return `Test file ${test} has multiple owners: ${owners.get(test)} and ${todo.id}. Assign it to one implementation TODO.`
       owners.set(test, todo.id)
@@ -390,7 +394,7 @@ function testOwnershipError(todos: CursorTodo[]): string | null {
     const shared = tests.match(/^covered by ([\w-]+) - (\S.*)$/i)
     if (shared) {
       const owner = todos.find((item) => item.id === shared[1])
-      if (owner?.id !== todo.id && owner?.files.some((file) => TEST_FILE.test(file))) continue
+      if (owner?.id !== todo.id && owner?.files.some((file) => testPattern.test(file))) continue
       return `Todo ${todo.id} must name an implementation TODO that owns a declared test file in Tests: covered by <todo-id> - <coverage rationale>.`
     }
     if (/^none - \S.+$/i.test(tests) && (todo.category === 'shared-foundation' || /\.(?:css|scss|less|json)$/.test(todo.files[0] ?? ''))) continue
@@ -452,7 +456,8 @@ export interface PlanBehavior {
   section: string
 }
 
-function analyzeBehaviorPlan(body: string, todos: ParsedTodo[]): { todos: CursorTodo[]; behaviors: PlanBehavior[]; steps: ReturnType<typeof planSections> } | { error: string } {
+function analyzeBehaviorPlan(body: string, todos: ParsedTodo[], api = false): { todos: CursorTodo[]; behaviors: PlanBehavior[]; steps: ReturnType<typeof planSections> } | { error: string } {
+  const testPattern = api ? BACKEND_TEST_FILE : TEST_FILE
   const blocks = planSections(body)
   const groups = blocks.filter((block) => block.depth === 2 && /^behavior\s+\S+/i.test(block.title))
   const decisions = decisionEntries(body)
@@ -504,7 +509,7 @@ function analyzeBehaviorPlan(body: string, todos: ParsedTodo[]): { todos: Cursor
     const invalidFile = files.find((file) => !SOURCE_FILE.test(file))
     if (invalidFile) return { error: `Todo ${todo.id} has an invalid Files path: ${invalidFile}.` }
     if (!use || !goal) return { error: `Todo ${todo.id} needs Use and Goal.` }
-    if (files.length < 1 || files.length > 2 || TEST_FILE.test(files[0] ?? '') || (files.length === 2 && !TEST_FILE.test(files[1] ?? ''))) return { error: `Todo ${todo.id} needs one source file and an optional test file.` }
+    if (files.length < 1 || files.length > 2 || testPattern.test(files[0] ?? '') || (files.length === 2 && !testPattern.test(files[1] ?? ''))) return { error: `Todo ${todo.id} needs one source file and an optional test file.` }
     const behavior = behaviors.find((item) => item.id === behaviorId)!
     behavior.fileIds.push(todo.id)
     const decision = decisions.find((item) => item.id === behavior.decisionId)
@@ -617,7 +622,7 @@ function parseValidationLine(line: string): PlanCheck | { error: string } {
   if (measured?.[1]) return { kind: 'measure', screenId: measured[1], ...extra }
   const read = body.match(/^read:\s*(.+)$/)
   if (read?.[1]) {
-    if (!decisionId || !files || files.length === 0) return { error: `A read check needs a Decision and Files: ${line}` }
+    if (!decisionId || !files || files.length === 0) return { error: `A read check needs literal metadata: read: <outcome>. Decision: <declared-id>. Files: <path>, <path>. Use one declared decision per check, not a range. Rejected: ${line}` }
     return { kind: 'read', outcome: read[1].trim(), decisionId, files }
   }
   return { error: `Unknown validation check: ${line}` }
@@ -662,10 +667,10 @@ export function cursorPlanError(markdown: string): string | null {
   if ('error' in parsed) return parsed.error
   if (parsed.testingPolicy && !isBehaviorPlan(parsed.body)) return 'Integrated-final plans need implementation TODOs grouped under Behavior sections.'
   if (isBehaviorPlan(parsed.body)) {
-    const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+    const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos, parsed.api)
     if ('error' in analyzed) return analyzed.error
     if (parsed.testingPolicy) {
-      const issue = testOwnershipError(analyzed.todos)
+      const issue = testOwnershipError(analyzed.todos, parsed.api)
       if (issue) return issue
     }
   } else {
@@ -786,6 +791,24 @@ function architectureDiagnostics(body: string, todos: CursorTodo[]): PlanDiagnos
   if (!architecture) return [{ code: 'architecture', message: 'The plan needs an Architecture section with Shell, Tree, Mounts, and How to write.' }]
   if ('error' in architecture) return [{ code: 'architecture', message: architecture.error }]
   if (!architecture.tree.includes(architecture.shell)) diagnostics.push({ code: 'architecture-tree', message: `Architecture Tree must include the shell ${architecture.shell}.` })
+  const relations = new Map<string, string>()
+  for (const todo of todos) {
+    const relation = todo.mount.match(/^([A-Za-z_][A-Za-z0-9_]*) from (\S+) in (\S+)$/)
+    if (!relation) continue
+    const [, component, source, consumer] = relation as [string, string, string, string]
+    if (!SOURCE_FILE.test(source) || !SOURCE_FILE.test(consumer) || !architecture.tree.includes(source) || !architecture.tree.includes(consumer)) {
+      diagnostics.push({ code: 'mount', message: `Todo ${todo.id} mount source and consumer must be declared in Architecture Tree.` })
+    } else if (source === consumer || relations.has(source) || !todo.files.includes(source) || todo.exportsName !== component) {
+      diagnostics.push({ code: 'mount', message: `Todo ${todo.id} mount must identify its own declared source and Exports.` })
+    } else relations.set(source, consumer)
+  }
+  for (const mount of architecture.mounts) {
+    if (architecture.mounts.filter((item) => item.screenId === mount.screenId).length !== 1) diagnostics.push({ code: 'mount', message: `Screen ${mount.screenId} needs exactly one unambiguous Architecture mount.` })
+    if (!architecture.tree.includes(mount.file) || !architecture.tree.includes(mount.shell)) diagnostics.push({ code: 'mount', message: `Screen ${mount.screenId} mount source and shell must be declared in Architecture Tree.` })
+  }
+  for (const screenId of new Set(todos.flatMap((todo) => todo.screenScope.length ? todo.screenScope : todo.screenIds))) {
+    if (!architecture.mounts.some((mount) => mount.screenId === screenId)) diagnostics.push({ code: 'mount', message: `Screen ${screenId} needs a Mount.` })
+  }
   for (const todo of todos) {
     for (const file of todo.files) {
       if (!architecture.tree.includes(file)) diagnostics.push({ code: 'architecture-tree', message: `Architecture Tree must include ${file}.` })
@@ -799,7 +822,18 @@ function architectureDiagnostics(body: string, todos: CursorTodo[]): PlanDiagnos
       for (const screenId of screenIds) {
         const mount = architecture.mounts.find((item) => item.screenId === screenId)
         if (!mount) diagnostics.push({ code: 'mount', message: `Screen ${screenId} needs a Mount.` })
-        else if (!todo.mount.includes(mount.component) || !todo.mount.includes(mount.shell)) diagnostics.push({ code: 'mount', message: `Todo ${todo.id} Write mount must name ${mount.component} in ${mount.shell}.` })
+        else {
+          if (todo.mount === 'none' && todo.files.filter((file) => !/\.(?:test|spec)\.[jt]sx?$/.test(file)).every((file) => /\.(?:html|css|scss|sass|less|json)$/.test(file))) continue
+          const ownSource = todo.files.find((file) => relations.has(file))
+          let consumer = ownSource ? relations.get(ownSource) : undefined
+          const visited = new Set(ownSource ? [ownSource] : [])
+          while (consumer && (consumer !== mount.file || ownSource === mount.file) && consumer !== mount.shell && !visited.has(consumer)) {
+            visited.add(consumer)
+            consumer = relations.get(consumer)
+          }
+          const connected = consumer === mount.file && ownSource !== mount.file || consumer === mount.shell
+          if (ownSource ? !connected : !todo.mount.includes(mount.component) || !todo.mount.includes(mount.shell)) diagnostics.push({ code: 'mount', message: `Todo ${todo.id} Write mount must name ${mount.component} in ${mount.shell}, or declare <Export> from <owned-source> in <immediate-consumer> connected to that screen.` })
+        }
       }
     }
   }
@@ -817,7 +851,7 @@ export function readPlanBehaviors(markdown: string): PlanBehavior[] | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return null
   if (!isBehaviorPlan(parsed.body)) return []
-  const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+  const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos, parsed.api)
   return 'error' in analyzed ? null : analyzed.behaviors
 }
 
@@ -825,7 +859,7 @@ export function readCursorPlan(markdown: string): CursorTodo[] | null {
   const parsed = parseFrontmatter(markdown)
   if ('error' in parsed) return null
   if (isBehaviorPlan(parsed.body)) {
-    const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos)
+    const analyzed = analyzeBehaviorPlan(parsed.body, parsed.todos, parsed.api)
     return 'error' in analyzed ? null : analyzed.todos
   }
   const mapped = taskSections(parsed.body, parsed.todos)

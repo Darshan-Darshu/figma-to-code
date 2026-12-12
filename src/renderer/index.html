@@ -25,6 +25,7 @@
       <main class="home-main">
         <header class="home-header">
           <h1>Recents</h1>
+          <button id="open-api-workspace" type="button">API project</button>
           <button id="open-import" type="button">Import</button>
         </header>
         <div id="recent-list" class="recent-grid"></div>
@@ -218,7 +219,8 @@
           <button id="inspector-tab-design" class="panel-tab is-selected" type="button" role="tab" aria-selected="true" aria-controls="inspector-design">Design</button>
           <button id="inspector-tab-inspect" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-inspect">Inspect</button>
           <button id="inspector-tab-annotation" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-annotation">Annotation</button>
-          <button id="inspector-tab-plan" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-plan">Plan</button>
+          <button id="inspector-tab-ui" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-ui">UI</button>
+          <button id="inspector-tab-api" class="panel-tab" type="button" role="tab" aria-selected="false" aria-controls="inspector-api">API</button>
         </div>
         <div id="inspector-design" class="inspector-pane" role="tabpanel">
           <div id="design-pane" hidden>
@@ -309,7 +311,7 @@
             <form id="behavior-form"></form>
           </section>
         </div>
-        <div id="inspector-plan" class="inspector-pane" role="tabpanel" hidden>
+        <div id="inspector-ui" class="inspector-pane" role="tabpanel" hidden>
           <div class="plan-toolbar">
             <button id="select-project" class="anno-button" type="button">Select project folder</button>
             <button id="open-editor" class="anno-button" type="button">Open in editor</button>
@@ -317,6 +319,7 @@
           <p id="project-folder" class="plan-folder">No project folder selected.</p>
           <p class="plan-note">The editor opens this folder. Planning continues there.</p>
         </div>
+        <div id="inspector-api" class="inspector-pane api-workflow" role="tabpanel" hidden></div>
       </aside>
     </div>
     <script type="module" src="./app.js"></script>

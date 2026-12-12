@@ -31,6 +31,30 @@ describe('Vertex AI provider', () => {
     assert.deepEqual(config.toolConfig, constrained ? { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: names } } : undefined)
   })
 
+  for (const name of ['record_research', 'write_plan', 'report_review']) it(`constrains API planning to ${name} or ask_user`, async (context) => {
+    let request: Record<string, unknown> = {}
+    useCloud(context, { generateContentStream: async function* (input) {
+      request = input
+      yield { candidates: [{ finishReason: 'STOP', content: { parts: [{ functionCall: { name, args: name === 'report_review' ? { outcome: 'pass' } : { body: '{}' } } }] } }] }
+    } })
+    const tools: ToolDefinition[] = [name, 'ask_user'].map((toolName) => ({ type: 'function', function: { name: toolName, description: toolName, parameters: { type: 'object', properties: toolName === 'ask_user' ? { question: { type: 'string', description: 'Question.' } } : name === 'report_review' ? { outcome: { type: 'string', description: 'Outcome.' } } : { body: { type: 'string', description: 'JSON body.' } }, required: [] } } }))
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Continue the API plan.' }], tools)
+    assert.equal(result.failed, undefined)
+    assert.deepEqual((request.config as { toolConfig: unknown }).toolConfig, { functionCallingConfig: { ...(name !== 'report_review' ? { streamFunctionCallArguments: true } : {}), mode: 'ANY', allowedFunctionNames: [name, 'ask_user'] } })
+  })
+
+  it('rejects MALFORMED_FUNCTION_CALL even when partial streamed arguments were received', async (context) => {
+    useCloud(context, { generateContentStream: async function* () {
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'bad-plan', name: 'write_plan', willContinue: true, partialArgs: [{ jsonPath: '$.body', stringValue: '{"tasks":[', willContinue: true }] } }] } }] }
+      yield { candidates: [{ finishReason: 'MALFORMED_FUNCTION_CALL', content: { parts: [] } }] }
+    } })
+    const tools: ToolDefinition[] = [{ type: 'function', function: { name: 'write_plan', description: 'Plan.', parameters: { type: 'object', properties: { body: { type: 'string', description: 'JSON body.' } }, required: ['body'] } } }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Plan.' }], tools)
+    assert.equal(result.failed, true)
+    assert.deepEqual(result.toolCalls, [])
+    assert.match(result.message ?? '', /MALFORMED_FUNCTION_CALL/)
+  })
+
   it('streams and losslessly assembles large planning tool arguments', async (context) => {
     let request: Record<string, unknown> = {}
     const body = '---\ntaskSchemaVersion: 2\n---\n# A "quoted" plan\nC:\\work\n'
@@ -43,6 +67,28 @@ describe('Vertex AI provider', () => {
     const result = await completePlanningAgentTurn([{ role: 'user', content: 'Write the plan.' }], tools)
     assert.equal(result.failed, undefined)
     assert.deepEqual(result.toolCalls, [{ id: 'plan', name: 'write_plan', arguments: { body }, thoughtSignature: 'plan-signature' }])
+    assert.deepEqual((request.config as { toolConfig: unknown }).toolConfig, { functionCallingConfig: { streamFunctionCallArguments: true } })
+  })
+
+  it('streams and reassembles API research body arguments', async (context) => {
+    let request: Record<string, unknown> = {}
+    const body = JSON.stringify({ partId: 'part-011', findings: [{ unitId: 'unit-42', kind: 'requirement', facts: 'Preserve the documented access rule.', quote: 'Access is limited to authorized users.' }] })
+    useCloud(context, { generateContentStream: async function* (input) {
+      request = input
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'research', name: 'record_research', willContinue: true, partialArgs: [{ jsonPath: '$.body', stringValue: body.slice(0, 37), willContinue: true }] } }] } }] }
+      yield { candidates: [{ content: { parts: [{ functionCall: { id: 'research', willContinue: false, partialArgs: [{ jsonPath: '$.body', stringValue: body.slice(37), willContinue: false }] } }] } }] }
+    } })
+    const tools: ToolDefinition[] = [{
+      type: 'function',
+      function: {
+        name: 'record_research',
+        description: 'Record part research.',
+        parameters: { type: 'object', properties: { body: { type: 'string', description: 'Bounded research JSON.' } }, required: ['body'] }
+      }
+    }]
+    const result = await completePlanningAgentTurn([{ role: 'user', content: 'Research part-011.' }], tools)
+    assert.equal(result.failed, undefined)
+    assert.deepEqual(result.toolCalls[0]?.arguments, { body })
     assert.deepEqual((request.config as { toolConfig: unknown }).toolConfig, { functionCallingConfig: { streamFunctionCallArguments: true } })
   })
 

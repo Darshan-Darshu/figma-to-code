@@ -65,6 +65,14 @@ function panel() {
 }
 
 describe('plan view', () => {
+  it('offers Skip for mandatory API questions without relaxing mandatory UI questions', () => {
+    const questionStatus = { ...status(), approved: false, sourceKind: 'api', mode: 'questions', sessionStatus: 'waiting_for_answers', questions: [{ id: 'database', prompt: 'Which database?', mandatory: true, type: 'text', options: [] }] }
+    const state = { hasFolder: true, folder: '/proj', status: questionStatus, planned: false, running: false }
+    assert.match(renderPlan(state), /id="not-decided">Skip<\/button>/)
+    assert.match(renderPlan(state), /Which database\?/)
+    assert.match(renderPlan(state), /notDecided: true/)
+    assert.doesNotMatch(renderPlan({ ...state, status: { ...questionStatus, sourceKind: 'ui' } }), /id="not-decided"/)
+  })
   it('renders the real planner event sequence while the model response is deferred', async () => {
     const { runPlanning } = await import('../src/shared/generation/orchestrator.ts')
     const { loginGenerationInput } = await import('../src/shared/generation/login-fixture.ts')
@@ -128,6 +136,43 @@ describe('plan view', () => {
     const stale = renderPlan({ ...base, planned: true, status: { ...status(), target: '/proj', mode: 'stale', stale: true, canBuild: false } })
     assert.match(stale, /data-action="replan"/)
     assert.doesNotMatch(stale, /data-action="build"/)
+  })
+
+  it('renders API language and dependent backend choices without frontend inventory', () => {
+    const apiStatus = { ...status(), sourceKind: 'api', language: 'nodejs', framework: 'express', target: '/proj', mode: 'briefing', canPlan: true, backendFrameworks: [
+      { language: 'nodejs', value: 'express', label: 'Express' },
+      { language: 'nodejs', value: 'nestjs', label: 'NestJS' },
+      { language: 'python', value: 'fastapi', label: 'FastAPI' }
+    ] }
+    const state = { hasFolder: true, folder: '/proj', running: false, planned: false, activity: [], status: apiStatus }
+    const html = renderPlan(state)
+    assert.match(html, /API Plan/)
+    assert.match(html, /id="backend-language"/)
+    assert.match(html, /value="express"/)
+    assert.match(html, /value="nestjs"/)
+    assert.doesNotMatch(html, /value="fastapi"|value="react"|2 screens/)
+    assert.match(html, /data-action="plan"/)
+    const unselected = renderPlan({ ...state, status: { ...apiStatus, language: '', framework: '', canPlan: false } })
+    assert.match(unselected, /id="framework" disabled/)
+    assert.match(unselected, /data-action="plan" disabled/)
+  })
+
+  it('offers explicit bounded-pass Continue and source-part progress only for exhausted API planning', async () => {
+    const failed = { ...status(), sourceKind: 'api', mode: 'failed', approved: false, canRetry: false, canContinuePass: true, message: 'Turn allowance exhausted.', contextProgress: { total: 8, completed: 2, synthesis: 0, review: 0 }, planningBudget: { pass: 1, turns: 25, elapsedMs: 1000, lifetimeTurns: 25 }, contextDocuments: [{ file: 'docs/api-context/INDEX.md', label: 'API context parts' }] }
+    const html = renderPlan({ hasFolder: true, folder: '/proj', running: false, planned: false, activity: [], status: failed, error: failed.message })
+    assert.match(html, /data-action="continue-pass"/)
+    assert.match(html, /Research 2\/8/)
+    assert.match(html, /data-file="docs\/api-context\/INDEX.md"/)
+    assert.equal(html.match(/Turn allowance exhausted\./g)?.length, 1)
+    const { view, host } = panel()
+    let calls = 0
+    host.runPlanLive = async (args) => { calls++; assert.ok(args.includes('--new-pass')); return { code: 0, status: failed, stderr: '' } }
+    view.status = { ...failed, canContinuePass: false }
+    await view.runAgent({ command: 'continue-pass' }, [], '/proj')
+    assert.equal(calls, 0)
+    view.status = failed
+    await view.runAgent({ command: 'continue-pass' }, [], '/proj')
+    assert.equal(calls, 1)
   })
 
   it('ignores late planning events and old webview commands after switching folders', async () => {
@@ -404,6 +449,32 @@ describe('plan view', () => {
     assert.match(html, /Missing route/)
     assert.doesNotMatch(html, /Created Plan/)
     assert.doesNotMatch(html, /data-action="build"/)
+  })
+
+  it('skips API questions, advances focus and continues only after all decisions are recorded', async () => {
+    const { view, webview, host } = panel()
+    const questions = ['database', 'authentication'].map((id) => ({ id, prompt: `Which ${id}?`, mandatory: true, type: 'text', options: [] }))
+    const answers = []
+    let calls = 0
+    let plans = 0
+    host.runPlan = (args) => {
+      if (args[0] === 'answer') {
+        assert.ok(args.includes('--not-decided'))
+        assert.ok(!args.includes('--value'))
+        answers.push({ questionId: args[args.indexOf('--question') + 1], value: 'Deferred by user.', deferred: true })
+        calls++
+      }
+      return { code: 0, stderr: '', status: { ...status(), sourceKind: 'api', approved: false, sessionStatus: 'awaiting_clarification', mode: 'questions', questions, answers } }
+    }
+    host.runPlanLive = (args) => { assert.ok(args.includes('--continue')); plans++; return Promise.resolve({ code: 0, stderr: '' }) }
+    view.openQuestion = 'database'
+    view.render()
+    await webview.handler({ command: 'answer', question: 'database', notDecided: true })
+    assert.match(webview.htmlText, /Which authentication\?/)
+    assert.equal(plans, 0)
+    await webview.handler({ command: 'answer', question: 'authentication', notDecided: true })
+    assert.equal(calls, 2)
+    assert.equal(plans, 1)
   })
 
   it('checks the answer and continues only when no question remains', async () => {

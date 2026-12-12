@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { commandText, frameworkAdapter, nextPageFile, projectReady } from './adapter.ts'
+import { commandText, frameworkAdapter, nextPageFile, normalizeFramework, projectReady } from './adapter.ts'
 import { compileTaskGraph } from './task-graph.ts'
 import type { ProjectSpec } from './types.ts'
 
 describe('framework adapters', () => {
+  it('normalizes supported labels without confusing AngularJS or unknown frameworks', () => {
+    for (const [label, id] of [['React.js', 'react'], [' VueJS ', 'vue'], ['Next.js', 'next'], ['Angular', 'angular']]) assert.equal(normalizeFramework(label), id)
+    assert.equal(normalizeFramework('AngularJS'), null)
+    assert.equal(normalizeFramework('svelte'), null)
+  })
+
+  it('does not reuse the other Vite framework or an unknown package', () => {
+    const entries = new Set(['package.json', 'vite.config.ts'])
+    assert.equal(projectReady('vue', entries, '{"dependencies":{"react":"19"}}'), false)
+    assert.equal(projectReady('react', entries, '{"dependencies":{"vue":"3"}}'), false)
+    assert.equal(projectReady('vue', entries, '{"dependencies":{"vue":"3"}}'), true)
+    assert.equal(projectReady('react', entries, '{}'), false)
+  })
   it('maps Next routes onto the app directory without a stylesheet', () => {
     assert.equal(nextPageFile('Home', '/'), 'app/page.tsx')
     assert.equal(nextPageFile('Login', '/login'), 'app/login/page.tsx')

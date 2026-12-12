@@ -16,9 +16,9 @@ import type { ToolResult } from './protocol.ts'
 
 const UNIQUE_NODE = 'UNIQUE_NODE_TEXT'
 
-function prepared() {
+function prepared(framework = 'react') {
   const input = loginGenerationInput()
-  input.project.plan.framework = 'react'
+  input.project.plan.framework = framework
   return input
 }
 
@@ -51,8 +51,8 @@ function toolNames(messages: AgentMessage[]): string[] {
   return messages.filter((message) => message.role === 'tool').map((message) => message.name ?? '')
 }
 
-function planFromBrief(brief: string): string {
-  const bundle = compileBlueprint(prepared(), 'approved')
+function planFromBrief(brief: string, framework = 'react'): string {
+  const bundle = compileBlueprint(prepared(framework), 'approved')
   const graph = bundle.graph
   const facts = brief.slice(brief.indexOf('Facts:\n') + 'Facts:\n'.length)
   const screens = [...facts.matchAll(/^screen:(\S+) route=(\S+) frame=\S+ text=(.*)$/gm)].map((match) => ({
@@ -193,6 +193,31 @@ function research(messages: AgentMessage[]): AgentTurn {
 }
 
 describe('planning harness', () => {
+  for (const framework of ['react', 'vue', 'next', 'angular']) it(`publishes an active-writer plan with the selected ${framework} contract`, async () => {
+    let writes = 0
+    const result = await runPlanning({
+      input: prepared(framework), session: null, action: 'continue',
+      completeAgent: async (messages) => {
+        if (phaseOf(messages) !== 'write') return research(messages)
+        writes += 1
+        const system = messages.find((message) => message.role === 'system')!.content
+        assert.ok(system.includes(`"framework":"${framework}"`))
+        assert.match(system, /Decision: <declared-id>\. Files:/)
+        assert.match(system, framework === 'angular' ? /ng.*test.*--watch=false/ : /vitest.*run/)
+        const root = framework === 'vue' ? 'src/App.vue' : framework === 'next' ? 'app/page.tsx' : framework === 'angular' ? 'src/app/app.component.ts' : 'src/App.tsx'
+        let body = planFromBrief(briefOf(messages), framework).replaceAll('src/App.tsx', root)
+        if (framework === 'next') body = body.replace('Shell: app/page.tsx', 'Shell: app/layout.tsx').replace('Tree:\n', 'Tree:\n- app/layout.tsx - root layout\n').replaceAll('in app/page.tsx', 'in app/layout.tsx').replaceAll('Mount: app/page.tsx renders', 'Mount: app/layout.tsx renders')
+        return turn([call('write_plan', { body })])
+      }
+    })
+    assert.equal(result.code, 0, result.message)
+    assert.equal(result.publish, true)
+    assert.equal(writes, 1)
+    const restored = readSession(JSON.parse(sessionText(result.session)))!
+    assert.equal(restored.planningCheckpoint?.framework, framework)
+    assert.equal(restored.planningCheckpoint?.contractVersion, 2)
+  })
+
   it('corrects a missing Shell with formatted architecture within the writer allowance', async () => {
     let writes = 0
     const result = await runPlanning({
@@ -421,6 +446,30 @@ describe('planning harness', () => {
     assert.equal(calls, 0)
     assert.equal(second.code, 0, second.message)
     assert.equal(second.documents?.['planning/implementation-plan.md'], first.documents?.['planning/implementation-plan.md'])
+  })
+
+  for (const mismatch of ['framework', 'contract']) it(`revalidates incompatible ${mismatch} candidates without replaying research or resetting budgets`, async () => {
+    const first = await runPlanning({ input: prepared(), session: null, action: 'continue', completeAgent: async (messages) => research(messages) })
+    assert.equal(first.code, 0, first.message)
+    const saved = readSession(JSON.parse(sessionText(first.session)))!
+    if (mismatch === 'framework') saved.planningCheckpoint!.framework = 'vue'
+    else saved.planningCheckpoint!.contractVersion = 999
+    const before = saved.usage.prompt
+    saved.planningElapsedMs = 1234
+    let writes = 0
+    const second = await runPlanning({ input: prepared(), session: saved, action: 'retry', now: () => 0, completeAgent: async (messages) => {
+      assert.equal(phaseOf(messages), 'write')
+      writes += 1
+      return research(messages)
+    } })
+    assert.equal(second.code, 0, second.message)
+    assert.equal(writes, 1)
+    assert.ok(second.session.usage.prompt >= before)
+    assert.equal(second.session.planningElapsedMs, 1234)
+    assert.equal(second.session.planningRetries, saved.planningRetries)
+    assert.deepEqual(second.session.planningCheckpoint!.facts, saved.planningCheckpoint!.facts)
+    assert.equal(second.session.planningCheckpoint!.framework, 'react')
+    assert.equal(second.session.planningCheckpoint!.contractVersion, 2)
   })
 
   it('stops without publication when checkpoint persistence fails', async () => {

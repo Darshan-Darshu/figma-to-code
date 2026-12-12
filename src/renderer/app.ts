@@ -1,6 +1,7 @@
 import type { DesignFile, ImportProgress, PageListSuccess, RecentProject } from '../shared/design.js'
 import { mountViewer } from './canvas.js'
 import { mergeImportProgress } from './import-progress.js'
+import { mountApiWorkflow } from './api-workflow.js'
 
 function required<T extends Element>(selector: string): T {
   const element = document.querySelector<T>(selector)
@@ -118,9 +119,16 @@ bindTabs(
   [required('#sidebar-design'), required('#sidebar-api'), required('#sidebar-rules'), required('#sidebar-documents')]
 )
 bindTabs(
-  [required('#inspector-tab-design'), required('#inspector-tab-inspect'), required('#inspector-tab-annotation'), required('#inspector-tab-plan')],
-  [required('#inspector-design'), required('#inspector-inspect'), required('#inspector-annotation'), required('#inspector-plan')]
+  [required('#inspector-tab-design'), required('#inspector-tab-inspect'), required('#inspector-tab-annotation'), required('#inspector-tab-ui'), required('#inspector-tab-api')],
+  [required('#inspector-design'), required('#inspector-inspect'), required('#inspector-annotation'), required('#inspector-ui'), required('#inspector-api')]
 )
+mountApiWorkflow(required('#inspector-api'))
+required('#open-api-workspace').addEventListener('click', () => {
+  home.hidden = true
+  workspace.hidden = false
+  workspace.classList.add('api-standalone')
+  required<HTMLButtonElement>('#inspector-tab-api').click()
+})
 
 function bindTabs(tabs: HTMLButtonElement[], panes: HTMLElement[]): void {
   tabs.forEach((tab, index) => {
@@ -131,6 +139,12 @@ function bindTabs(tabs: HTMLButtonElement[], panes: HTMLElement[]): void {
         item.setAttribute('aria-selected', selected ? 'true' : 'false')
         panes[itemIndex].hidden = !selected
       })
+    })
+    tab.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+      event.preventDefault()
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+      tabs[next]?.focus(); tabs[next]?.click()
     })
   })
 }
@@ -262,6 +276,7 @@ closeProject.addEventListener('click', () => {
   clearImportView()
   void window.api.cancelImport(jobId)
   workspace.hidden = true
+  workspace.classList.remove('api-standalone')
   home.hidden = false
   void refreshRecents()
 })

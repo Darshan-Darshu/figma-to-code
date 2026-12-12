@@ -4,6 +4,7 @@ import type { DesignFile } from '../design.js'
 import type { EditDocument } from '../edit.js'
 import { blueprintFiles, compileBlueprint, type Blueprint } from './blueprint.js'
 import type { AnnotationPlanIdentity, CompileInput, GenerationConfig } from './types.js'
+import { normalizeFramework } from './adapter.js'
 
 export interface CompileSnapshot {
   project: unknown
@@ -65,7 +66,8 @@ export function keepFramework(project: AnnotationProject, framework: string | nu
 
 export function applyPlanUpdate(project: AnnotationProject, update: PlanUpdate): { project: AnnotationProject } | { error: string } {
   if (update.kind === 'framework') {
-    const framework = update.value.trim()
+    const framework = normalizeFramework(update.value)
+    if (update.value.trim() && !framework) return { error: 'Choose React, Vue, Next.js, or Angular. AngularJS is not supported.' }
     return { project: { ...project, plan: { ...project.plan, framework: framework || null } } }
   }
   if (update.kind === 'route') {

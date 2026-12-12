@@ -22,9 +22,56 @@ import { PageDiscovery } from './figma/page-discovery.js'
 import { listRecents, readStoredDesign, saveDesignFile } from './figma/recents.js'
 import { FigmaUrlError } from './figma/parse-url.js'
 import { loadFigmaToken, saveFigmaToken } from './figma/token-store.js'
+import { importApiSource } from './generation/api-source-import.js'
+import { prepareApiEditor } from './generation/api-prepare.js'
+import type { ApiSource, ApiSheetMapping } from '../shared/generation/api-source.js'
 
 export function registerFigmaIpc(userData: string): void {
   const cacheDir = cacheDirectory(userData)
+  const apiSources = new Map<number, Map<string, ApiSource>>()
+  const apiFolders = new Map<number, string>()
+  const apiImports = new Map<number, AbortController>()
+  ipcMain.handle('api:import-context', async (event) => {
+    if (apiImports.has(event.sender.id)) return { ok: false, message: 'A document import is already running.' }
+    watch(event.sender.id)
+    const controller = new AbortController()
+    apiImports.set(event.sender.id, controller)
+    try {
+      const picked = await dialog.showOpenDialog({ title: 'Select API context', properties: ['openFile', 'multiSelections'], filters: [{ name: 'API context', extensions: ['xlsx', 'docx', 'pdf'] }] })
+      if (picked.canceled || controller.signal.aborted) return { ok: false, cancelled: true, message: 'No context selected.' }
+      if (picked.filePaths.length > 10) return { ok: false, message: 'Select at most 10 documents per import.' }
+      const sources: ApiSource[] = []
+      for (const file of picked.filePaths) sources.push(await importApiSource(file, { signal: controller.signal }))
+      const stored = apiSources.get(event.sender.id) ?? new Map<string, ApiSource>()
+      if (stored.size + sources.filter((source) => !stored.has(source.id)).length > 20) throw new Error('The project supports at most 20 context documents.')
+      for (const source of sources) stored.set(source.id, source)
+      apiSources.set(event.sender.id, stored)
+      return { ok: true, sources }
+    } catch (error) { return { ok: false, message: error instanceof Error ? error.message : 'Context import failed.' } }
+    finally { if (apiImports.get(event.sender.id) === controller) apiImports.delete(event.sender.id) }
+  })
+  ipcMain.handle('api:choose-folder', async (event) => {
+    watch(event.sender.id)
+    const picked = await dialog.showOpenDialog({ title: 'Select API project folder', properties: ['openDirectory', 'createDirectory'] })
+    if (picked.canceled || !picked.filePaths[0] || event.sender.isDestroyed()) return { ok: false, cancelled: true, message: 'No folder selected.' }
+    apiFolders.set(event.sender.id, picked.filePaths[0])
+    return { ok: true, projectDir: picked.filePaths[0] }
+  })
+  ipcMain.handle('api:prepare-editor', async (event, input: unknown) => {
+    try {
+      if (!isRecord(input) || input.reviewed !== true || !Array.isArray(input.sourceIds) || input.sourceIds.some((id) => typeof id !== 'string') || !Array.isArray(input.mappings)) throw new Error('Review the selected API context.')
+      const target = apiFolders.get(event.sender.id)
+      if (!target) throw new Error('Select an API project folder.')
+      const sources = input.sourceIds.map((id) => apiSources.get(event.sender.id)?.get(id as string))
+      if (!sources.length || sources.some((source) => !source)) throw new Error('Reimport the selected context documents.')
+      for (const mapping of input.mappings) {
+        if (!isRecord(mapping) || typeof mapping.sourceId !== 'string' || typeof mapping.sheet !== 'string' || !Number.isInteger(mapping.headerRow) || typeof mapping.included !== 'boolean' || [mapping.methodColumn, mapping.pathColumn].some((column) => column !== null && (!Number.isInteger(column) || Number(column) < 0))) throw new Error('Invalid workbook mapping.')
+      }
+      const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+      await prepareApiEditor({ root: path.join(userData, 'generation'), projectRoot, input: { kind: 'api', schemaVersion: 1, target, sources: sources as ApiSource[], mappings: input.mappings as ApiSheetMapping[], reviewed: true, framework: null } })
+      return { ok: true, message: 'Opened the API project in the editor.' }
+    } catch (error) { return { ok: false, message: error instanceof Error ? error.message : 'The API project could not be opened.' } }
+  })
   const discovery = new PageDiscovery(cacheDir)
   const jobs = new ImportJobManager(cacheDir, (owner, progress) => {
     const sender = webContents.fromId(owner)
@@ -37,19 +84,27 @@ export function registerFigmaIpc(userData: string): void {
     return request
   }
   const watched = new Set<number>()
+  const clearApi = (owner: number): void => {
+    apiImports.get(owner)?.abort()
+    apiImports.delete(owner)
+    apiSources.delete(owner)
+    apiFolders.delete(owner)
+  }
   const watch = (owner: number): void => {
     const sender = webContents.fromId(owner)
     if (!sender || watched.has(owner)) return
     watched.add(owner)
     sender.once('destroyed', () => {
       watched.delete(owner)
+      clearApi(owner)
       discovery.cancel(owner)
       viewRequests.delete(owner)
       void jobs.cancel(owner)
     })
-    sender.on('render-process-gone', () => { discovery.cancel(owner); void jobs.cancel(owner) })
+    sender.on('render-process-gone', () => { clearApi(owner); discovery.cancel(owner); void jobs.cancel(owner) })
     sender.on('did-start-navigation', (_event, _url, _inPlace, isMainFrame) => {
       if (isMainFrame) {
+        clearApi(owner)
         discovery.cancel(owner)
         nextRequest(owner)
         void jobs.cancel(owner)
@@ -60,6 +115,7 @@ export function registerFigmaIpc(userData: string): void {
   app.on('before-quit', (event) => {
     if (stopping) return
     event.preventDefault()
+    for (const owner of apiImports.keys()) clearApi(owner)
     for (const owner of watched) discovery.cancel(owner)
     void jobs.stopAll().finally(() => { stopping = true; app.quit() })
   })

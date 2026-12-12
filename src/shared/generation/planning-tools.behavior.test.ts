@@ -103,6 +103,34 @@ Goal: Returns the API error text.
 }
 
 describe('behavior plan parser', () => {
+  it('explains the literal metadata required by screenshot-shaped read checks', () => {
+    const invalid = behaviorPlan().replace('Decision: d-auth. Files: src/auth/LoginForm.tsx', 'upholding d-auth across src/auth/LoginForm.tsx')
+    const result = readPlanValidation(invalid)
+    assert.ok('error' in result)
+    assert.match(result.error, /Decision: <declared-id>\. Files: <path>/)
+    assert.ok('checks' in readPlanValidation(behaviorPlan()))
+  })
+
+  it('accepts explicit immediate-parent mounts without repeating the screen root', () => {
+    const legacy = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n')
+      .replaceAll('    status: pending', '    status: pending\n    category: screen-component\n    scope: { screens: [login], nodes: ["2:2"], graphTasks: [login-form] }')
+      .replaceAll('src/auth/LoginForm.tsx', 'src/auth/LoginForm.vue')
+      .replaceAll('src/auth/login-api.ts', 'src/auth/LoginScreen.vue')
+      .replace('Exports: login\n', 'Exports: LoginScreen\n')
+      .replace('Mount: src/App.tsx renders LoginForm', 'Mount: LoginForm from src/auth/LoginForm.vue in src/auth/LoginScreen.vue')
+      .replace('Mount: src/App.tsx renders LoginForm', 'Mount: src/App.vue renders LoginScreen')
+    const plan = ensureArchitecture(legacy)
+      .replaceAll('src/App.tsx', 'src/App.vue')
+      .replace('login: LoginForm from src/App.vue', 'login: LoginScreen from src/auth/LoginScreen.vue')
+    const facts = emptyFacts()
+    facts.returned.add('screen:login')
+    assert.deepEqual(cursorPlanDiagnostics(plan, facts, 'vue', true), [])
+    assert.ok(cursorPlanDiagnostics(plan.replace('Mount: src/App.vue renders LoginScreen', 'Mount: LoginScreen from src/auth/LoginScreen.vue in src/auth/LoginForm.vue'), facts, 'vue', true).some((item) => item.code === 'mount'))
+    assert.match(cursorPlanDiagnostics(plan.replace('in src/auth/LoginScreen.vue', 'in src/Unknown.vue'), facts, 'vue', true).map((item) => item.message).join('\n'), /mount.*Tree|mount.*declared/i)
+    const template = plan.replaceAll('src/auth/LoginForm.vue', 'src/auth/LoginForm.html').replace('Mount: LoginForm from src/auth/LoginForm.html in src/auth/LoginScreen.vue', 'Mount: none')
+    assert.deepEqual(cursorPlanDiagnostics(template, facts, 'vue', true), [])
+  })
+
   it('requires inline cases and test ownership only for integrated-final plans', () => {
     const legacy = behaviorPlan().replace('todos:\n', 'taskSchemaVersion: 2\ntodos:\n').replaceAll('    status: pending', '    status: pending\n    category: shared-foundation\n    scope: {}')
     const plan = ensureArchitecture(legacy)

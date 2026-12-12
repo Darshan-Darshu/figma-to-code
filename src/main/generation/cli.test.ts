@@ -664,7 +664,7 @@ describe('runCli', () => {
     })
     io.completeAgent = async () => { providerCalls += 1; return { content: '', toolCalls: [], failed: true, message: 'Stopped at the fresh attempt.' } }
     assert.equal(await runCli(['run', '--restart', '--blueprint', blueprint, '--target', target], { sessionIo: io }), 1)
-    assert.deepEqual(commands, changedArtifact ? ['npm install', 'npm run build'] : [])
+    assert.deepEqual(commands, changedArtifact ? ['npm install', 'npm install --save-dev vitest@4.0.18 jsdom@27.4.0', 'npm run build'] : [])
     assert.equal(edits.length > 0, changedArtifact)
     assert.equal(providerCalls, changedArtifact ? 0 : 1)
     assert.equal(await readFile(path.join(target, 'preserve.txt'), 'utf8'), 'existing user content')

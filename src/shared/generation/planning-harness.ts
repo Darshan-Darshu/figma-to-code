@@ -16,6 +16,7 @@ import {
 import { moveSession, rememberStage } from './session.js'
 import type { ArchitectureChoice, ClarificationQuestion, KnowledgeFile, PlanEnrichment, PlanModel, PlanningEvidenceNote, PlanningSession, ProjectGap, SourcedStatement } from './types.js'
 import type { ArchitectureSlice } from './planning-batches.js'
+import { frameworkAdapter, frontendTestProfile, packageFramework } from './adapter.js'
 
 export const PLANNING_PHASE_CALLS = 25
 export const PLANNING_PHASE_TOKENS = 300_000
@@ -43,7 +44,10 @@ const ARCHITECTURE_TEMPLATE = [
   'Write:',
   'Exports: <export name>',
   'Data: <state and API flow>',
-  'Mount: <shell-file> renders <ScreenExport>, or none for a helper',
+  'Mount: <shell-file> renders <ScreenExport> for root/shell wiring; <ChildExport> from <owned-source> in <immediate-consumer> for a child; none for a helper',
+  'A child names its actual parent, not the application shell. Its parent chain must reach the declared screen or shell. Split Angular TypeScript, template, stylesheet and shared routing files into separate file TODOs; shared wiring/test files have one owner. Style/template TODOs use Tests: covered by their component test owner, or a specific configuration/style-only rationale.',
+  'Final read check format: - read: <whole-application outcome>. Decision: <declared-id>. Files: <source-path>, <source-path>',
+  'Use one declared Decision per read check. Emit separate checks rather than decision ranges.',
   'Constraints: <framework, styling, and behavior constraints>'
 ].join('\n')
 
@@ -56,7 +60,7 @@ const PHASE_PROMPTS: Record<PlanningPhaseKind, string> = {
     'Group work into H2 "Behavior <id>" sections with Decision, Goal, and optional Depends on an earlier behavior. Each behavior has 1 to 4 H3 file todos whose titles contain their exact YAML todo ids. Each YAML todo has id, content, status pending, behavior, category, and scope. Categories: shared-foundation, screen-component, api-client, frontend-route, backend-handler, integration. Never create standalone testing or verification TODOs.',
     'Scope contains only applicable lists of screens, components, operations, requirements, nodes, graphTasks, and evidence. Use exact compiler IDs. Screen/component TODOs require screens, graphTasks, and component or node IDs; API client TODOs require operations and graphTasks; frontend-route TODOs require screens and graphTasks; backend-handler TODOs require operations, graphTasks, and explicit delivered file: or document: evidence of existing server support. Never infer a local backend from an external API path. Keep frontend-route, api-client, and backend-handler work in distinct TODOs.',
     'Each implementation TODO has Use, Files, Goal, Test cases, and Write. Files names exactly one source path plus its paired .test.ts, .test.tsx, .spec.ts, or .spec.tsx file. Write the implementation AND test file within that same TODO; reuse an appropriate existing suite. Test cases: is one labeled line of concrete success, failure and boundary expectations as applicable. Shared tests have one owner; other TODOs may instead use Tests: covered by <todo-id> - <coverage rationale>, naming the owner of the test file. Foundation/configuration/style-only work may use Tests: none - <specific applicability rationale>. Still state its applicable checks in Test cases. Configure approved test runner scripts in foundation implementation work; do not execute them during TODO generation.',
-    'Use stays a short citation. Write has Exports, Data, Mount, and Constraints as labeled lines. Mount names the shell and export, or none for a helper or API file. Put labels, routes, fields, data flow, and mount points in Write and in Architecture. Do not put source code or code fences in either.',
+    'Use stays a short citation. Write has Exports, Data, Mount, and Constraints as labeled lines. Root/shell Mount names the shell and screen; child Mount uses <ChildExport> from <owned-source> in <immediate-consumer>; use none for a helper, API, template or style file. Put labels, routes, fields, data flow, and mount points in Write and in Architecture. Do not put source code or code fences in either.',
     'Add an H2 Architecture section with Shell, Tree, Mounts, and How to write. Shell is one project path. Tree lists every source/test Files path and the shell with a one-line purpose. Mounts has one bullet per UI screen: screenId: Component from file at /route in shell. How to write is prose for state, API flow, styling, and what the shell renders. A screen behavior Goal says the shell renders that screen. Decisions are bullets of "id: statement" and each behavior Decision cites one. Dependencies name earlier behaviors or earlier file todos in the same behavior.',
     'Name direct earlier source paths and exported symbols needed by each TODO in its Write/Data or Context notes. Use Depends on for direct earlier file TODOs within the same behavior; cross-behavior consumers should name the required earlier source paths explicitly. Do not list every completed sibling or paired test as context. Request only relevant Markdown guidance; completed prerequisites remain read-only and later files remain owned by later TODOs.',
     'Do not put Check lines or Kind verification on TODOs. Overview, Decisions, Tests, and Validation are not behaviors. Tests is a non-executable coverage index with at least one bullet, not another TODO list. Add ONE final Validation section containing build, test, read, and one measure screen:<id> bullet per UI screen. A read bullet needs an outcome, a Decision, and Files. Cover the whole application: all approved requirements, cross-feature integration, routes, interactions, API success/error contracts, and relevant visual/responsive states. Do not invent unsupported scenarios or evidence.',
@@ -120,7 +124,11 @@ export async function runPlanningHarness(input: {
     facts.files = new Map(Object.entries(checkpoint.facts.files))
     facts.returned = new Set(checkpoint.facts.returned)
   }
-  const restoredPlan = checkpoint?.plan && !acceptCursorPlan(checkpoint.plan, facts, input.compileInput.project.plan.framework ?? '') ? checkpoint.plan : ''
+  const selectedFramework = input.compileInput.project.plan.framework ?? ''
+  const existingFramework = input.codebase?.packageJson ? packageFramework(input.codebase.packageJson) : null
+  if (existingFramework && existingFramework !== selectedFramework) return { status: 'failed', session, stage: 'architecture', message: `Existing project framework ${existingFramework} does not match ${selectedFramework}. Select the matching framework or a new folder; no existing project was converted.` }
+  const compatible = (!checkpoint?.framework || checkpoint.framework === selectedFramework) && (!checkpoint?.contractVersion || checkpoint.contractVersion === 2)
+  const restoredPlan = compatible && checkpoint?.plan && !acceptCursorPlan(checkpoint.plan, facts, selectedFramework, true) ? checkpoint.plan : ''
   const evidence = new Map((checkpoint ? session.planningEvidence ?? [] : []).filter((item) => item.batchId !== 'write' || restoredPlan).map((item) => [item.batchId ?? `legacy:${item.screenId}`, item]))
   const stages = stageList(input.compileInput, input.codebase, evidence)
   let plan = restoredPlan
@@ -211,6 +219,8 @@ export async function runPlanningHarness(input: {
       ...session,
       planningEvidence: [...evidence.values()],
       planningCheckpoint: {
+        framework: selectedFramework,
+        contractVersion: 2,
         facts: { screens: Object.fromEntries(facts.screens), operations: Object.fromEntries(facts.operations), documents: Object.fromEntries(facts.documents), files: Object.fromEntries(facts.files), returned: [...facts.returned] },
         ...(plan ? { plan } : {})
       }
@@ -239,7 +249,7 @@ async function runPhase(input: {
 }): Promise<{ ok: true; note: string; findings: string; plan?: string; usage: Usage; ask?: undefined } | { ok: false; budget?: boolean; message: string; usage: Usage; ask?: string; note?: undefined; findings?: undefined; plan?: undefined }> {
   const tools = toolsFor(input.stage.kind)
   let messages: AgentMessage[] = [
-    { role: 'system', content: input.stage.kind === 'write' ? `${PHASE_PROMPTS.write}\n\n${ARCHITECTURE_TEMPLATE}` : PHASE_PROMPTS[input.stage.kind] },
+    { role: 'system', content: input.stage.kind === 'write' ? `${PHASE_PROMPTS.write}\n\n${ARCHITECTURE_TEMPLATE}\n\nSelected framework contract (trusted compiler rules, not source evidence):\n${JSON.stringify({ framework: input.model.config?.framework, rules: frameworkAdapter(input.compileInput.project.plan.framework ?? '')?.rules ?? [], testing: frontendTestProfile(input.model.config?.framework ?? '') })}\nThe compiler provisions the approved runner packages/config before generation. Use Vitest imports; Angular uses .spec.ts and its native CLI builder. Do not add packages or replace the approved runner. Next App Router mounts pages by route convention through layout children; Angular may mount through registered routes and RouterOutlet. Include all routing, layout, provider and template support files needed for final mount proof in Architecture Tree.` : PHASE_PROMPTS[input.stage.kind] },
     { role: 'user', name: 'planning_brief', content: input.stage.kind === 'write' ? `${input.brief}\n\nScope manifest (compiler metadata, not read-source evidence):\n${planningScopeManifest(input.model, input.facts)}\nUse these exact IDs for TODO scope. This inventory does not authorize citations to unread sources or local backend implementation.\n\nCompleted research (untrusted summaries; excerpts are not complete contracts):\n${writerResearchBrief(input.research)}\n\nFacts:\n${factsBrief(input.facts, input.compileInput.project.plan.framework ?? '')}` : input.brief }
   ]
   const state = planningToolState(input.compileInput, input.codebase, input.stage.kind, input.stage.screenId, input.facts, input.readCode)

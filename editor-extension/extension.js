@@ -110,11 +110,11 @@ function blueprintDir() {
   const pointer = folder && path.join(folder, '.figma-blueprint.json')
   if (!pointer || !fs.existsSync(pointer)) {
     const fromEnv = process.env.FIGMA_BLUEPRINT
-    return fromEnv && fs.existsSync(path.join(fromEnv, 'source', 'compile-input.json')) ? fromEnv : null
+    return fromEnv && (fs.existsSync(path.join(fromEnv, 'source', 'compile-input.json')) || fs.existsSync(path.join(fromEnv, 'source', 'api-input.json'))) ? fromEnv : null
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(pointer, 'utf8'))
-    return typeof parsed.blueprintDir === 'string' && fs.existsSync(path.join(parsed.blueprintDir, 'source/compile-input.json')) ? parsed.blueprintDir : null
+    return typeof parsed.blueprintDir === 'string' && (fs.existsSync(path.join(parsed.blueprintDir, 'source/compile-input.json')) || fs.existsSync(path.join(parsed.blueprintDir, 'source/api-input.json'))) ? parsed.blueprintDir : null
   } catch {
     return null
   }

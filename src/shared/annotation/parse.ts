@@ -1,4 +1,5 @@
 import { applyMarkup } from './markup.js'
+import { normalizeFramework } from '../generation/adapter.js'
 import { readNodeAnnotations } from './entries.js'
 import { readPermissionConfig } from './permissions.js'
 import { migrateV1 } from './migrate.js'
@@ -475,7 +476,7 @@ function readComponent(value: unknown): ComponentContract | null {
 function readPlan(value: unknown): PlanRecord {
   const plan = emptyPlan()
   if (!isRecord(value)) return plan
-  if (typeof value.framework === 'string' && value.framework.trim()) plan.framework = value.framework.trim()
+  if (typeof value.framework === 'string' && value.framework.trim()) plan.framework = normalizeFramework(value.framework) ?? value.framework.trim()
   plan.assumptions = readAssumptions(value.assumptions)
   plan.extraCriteria = readCriteria(value.extraCriteria)
   plan.links = readLinks(value.links)

@@ -10,6 +10,13 @@ const config = {
 }
 
 describe('extension allowlist', () => {
+  it('allows exact native nonwatch test commands but not arbitrary npm exec', () => {
+    for (const framework of ['react', 'vue', 'next', 'angular']) {
+      const test = { command: 'npm', args: framework === 'angular' ? ['exec', '--', 'ng', 'test', '--watch=false'] : ['exec', '--', 'vitest', 'run', '--config', 'vitest.config.ts'] }
+      assert.equal(reviewShell('model', test.command, test.args, { ...config, framework, test }), null)
+      assert.notEqual(reviewShell('model', 'npm', ['exec', '--', 'unapproved-runner'], { ...config, framework, test }), null)
+    }
+  })
   it('refuses paths and commands the extension must refuse', () => {
     const root = '/tmp/project'
     assert.match(reviewEdit(root, '../secrets', ['src/App.tsx']), /Rejected/)
