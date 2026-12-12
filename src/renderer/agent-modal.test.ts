@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { emptyProject } from '../shared/annotation/index.ts'
 import type { DesignFile } from '../shared/design.ts'
-import { annotationScreenChoices, annotationScreenForNode, confirmedLayerId } from './agent-modal.ts'
+import { activateProposal, annotationScreenChoices, annotationScreenForNode, chooseProposalCandidate, confirmedLayerId } from './agent-modal.ts'
+import type { ProposalCard } from '../shared/annotation/agent/annotation-resolve.ts'
 import type { PlanRow } from '../shared/annotation/agent/compile.ts'
 
 describe('annotation screens', () => {
@@ -32,4 +33,66 @@ describe('annotation screens', () => {
     assert.equal(confirmedLayerId(rows), '2:8')
     assert.equal(confirmedLayerId([{ ...rows[0]!, nodeId: null }]), null)
   })
+
+  it('selects a wired card and does not save it', () => {
+    const selected: string[] = []
+    let saved = 0
+    const card = proposal({ status: 'wired', nodeId: 'email-text', included: true })
+    activateProposal(card, {
+      selectNode(nodeId) {
+        selected.push(nodeId)
+      }
+    })
+    assert.deepEqual(selected, ['email-text'])
+    assert.equal(saved, 0)
+  })
+
+  it('wires only the candidate the user clicks', () => {
+    const selected: string[] = []
+    const card = proposal({
+      status: 'ambiguous',
+      nodeId: null,
+      included: false,
+      candidates: [
+        { key: 'a', nodeId: 'email-text', nodeName: 'Email', reason: 'text is Email' },
+        { key: 'b', nodeId: 'email-copy', nodeName: 'Email', reason: 'text is Email' }
+      ]
+    })
+    const chosen = chooseProposalCandidate([card], card.id, 'email-copy', {
+      selectNode(nodeId) {
+        selected.push(nodeId)
+      }
+    })
+    assert.deepEqual(selected, ['email-copy'])
+    assert.equal(chosen[0]?.nodeId, 'email-copy')
+    assert.equal(chosen[0]?.status, 'wired')
+    const ignored = chooseProposalCandidate([card], card.id, 'rectangle', { selectNode() {} })
+    assert.equal(ignored[0]?.status, 'ambiguous')
+    assert.equal(ignored[0]?.nodeId, null)
+  })
 })
+
+function proposal(overrides: Partial<ProposalCard>): ProposalCard {
+  return {
+    id: 'proposal-email',
+    status: 'wired',
+    screenId: 'screen-login',
+    screenName: 'Login',
+    label: 'Email',
+    kind: 'note',
+    category: 'Notes',
+    summary: 'Required',
+    nodeId: 'email-text',
+    nodeName: 'Email',
+    reason: 'text is Email',
+    effect: 'add',
+    included: true,
+    candidates: [],
+    data: { content: 'Required' },
+    action: null,
+    query: null,
+    api: '',
+    problem: '',
+    ...overrides
+  }
+}

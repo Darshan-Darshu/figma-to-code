@@ -61,37 +61,49 @@
     <div id="agent-modal" hidden>
       <button id="agent-backdrop" class="modal-backdrop" type="button" aria-label="Close AI annotation"></button>
       <form id="agent-form" class="modal-dialog agent-dialog">
-        <div class="agent-columns">
-        <div class="agent-fields">
-        <h2>AI annotation</h2>
-        <p id="agent-page" class="agent-caption"></p>
-        <div id="agent-screen"></div>
-        <fieldset id="agent-apis">
-          <legend>APIs</legend>
-        </fieldset>
-        <fieldset id="agent-documents">
-          <legend>Documents</legend>
-        </fieldset>
-        <label>
-          Brief
-          <textarea id="agent-brief" rows="5" placeholder="Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error."></textarea>
-        </label>
-        </div>
-        <section id="agent-result" hidden>
-          <h3>Result</h3>
-          <div id="agent-questions" hidden>
-            <p class="agent-caption">Questions</p>
+        <header id="agent-drag" class="agent-drag">
+          <h2>AI annotation</h2>
+          <div class="agent-drag-side">
+            <p id="agent-page" class="agent-caption"></p>
+            <button id="agent-minimize" type="button">Minimize</button>
           </div>
-          <div id="agent-preview" hidden></div>
-          <div id="agent-activity" hidden></div>
-        </section>
+        </header>
+        <div class="agent-body">
+          <div class="agent-brief-pane">
+            <label class="agent-screen-field">
+              Screen
+              <select id="agent-screen-choice"></select>
+            </label>
+            <label class="agent-brief-field">
+              Brief
+              <textarea id="agent-brief" placeholder="Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error."></textarea>
+            </label>
+          </div>
+          <section id="agent-result">
+            <h3>Review</h3>
+            <div id="agent-activity" hidden></div>
+            <div id="agent-preview" hidden></div>
+            <div id="agent-questions" hidden></div>
+            <p id="agent-review-empty" class="agent-note">Annotations show up here. Click one to select its layer on the canvas.</p>
+            <div id="agent-chat" class="agent-chat" hidden>
+              <div id="agent-thread" class="agent-thread"></div>
+              <label class="agent-chat-field">
+                Change a proposal
+                <textarea id="agent-message" placeholder="Change export to call POST /export."></textarea>
+              </label>
+              <button id="agent-send" type="button" disabled>Send</button>
+            </div>
+          </section>
         </div>
-        <p id="agent-status" role="status"></p>
-        <div class="modal-actions">
-          <button id="agent-cancel" type="button">Cancel</button>
-          <button id="agent-confirm" type="button" disabled>Confirm</button>
-          <button id="agent-run" type="submit" disabled>Annotate</button>
-        </div>
+        <footer class="agent-footer">
+          <p id="agent-status" role="status"></p>
+          <div class="modal-actions">
+            <button id="agent-cancel" type="button">Cancel</button>
+            <button id="agent-confirm" type="button" disabled>Apply</button>
+            <button id="agent-run" type="submit" disabled>Annotate</button>
+          </div>
+        </footer>
+        <button id="agent-resize" type="button" aria-label="Resize dialog"></button>
       </form>
     </div>
     <div class="workspace" hidden>

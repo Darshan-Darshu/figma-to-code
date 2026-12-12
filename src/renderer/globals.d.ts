@@ -2,6 +2,8 @@ import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageL
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
+import type { AnnotationProgress, AnnotationRunRequest } from '../shared/annotation/agent/annotation-harness.js'
+import type { ProposalCard } from '../shared/annotation/agent/annotation-resolve.js'
 import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
 
 declare global {
@@ -27,6 +29,9 @@ declare global {
       exportNode(input: ExportNodeInput): Promise<ExportNodeResult>
       renderNodes(input: RenderNodesInput): Promise<RenderNodesResult>
       parseAnnotationIntent(input: IntentInput): Promise<IntentResult>
+      runAnnotationAgent(input: AnnotationRunRequest): Promise<{ ok: boolean; message: string; cards: ProposalCard[]; skipped: { name: string; reason: string }[]; note: string; reply: string; question: { question: string; choices: string[] } | null }>
+      cancelAnnotationAgent(): Promise<void>
+      onAnnotationProgress(callback: (progress: AnnotationProgress) => void): void
       matchAnnotationVision(input: VisionInput): Promise<VisionResult>
       retrieveAnnotationDocuments(input: RetrieveInput): Promise<RetrieveResult>
       prepareGeneration(input: GenerationRequest): Promise<GenerationResponse>

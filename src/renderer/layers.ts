@@ -7,6 +7,21 @@ export function resetLayerState(): void {
   expanded.clear()
 }
 
+export function expandLayerAncestors(nodes: Record<string, DesignNode>, nodeId: string): boolean {
+  let changed = false
+  const seen = new Set<string>()
+  let current: string | null = nodes[nodeId]?.parentId ?? null
+  while (current && !seen.has(current)) {
+    seen.add(current)
+    if (!expanded.has(current)) {
+      expanded.add(current)
+      changed = true
+    }
+    current = nodes[current]?.parentId ?? null
+  }
+  return changed
+}
+
 export function renderLayerTree(
   list: HTMLElement,
   file: DesignFile,

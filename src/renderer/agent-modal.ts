@@ -1,12 +1,8 @@
-import type { IntentOperation } from '../shared/agent.js'
-import { briefLine, imageDisagreed, imageLine, layerLines, NO_SCREEN_PASSAGE, pageLine, passageLine } from '../shared/annotation/agent/activity.js'
-import { compilePlan, type PlanRow, type PlanStatus } from '../shared/annotation/agent/compile.js'
-import { decide } from '../shared/annotation/agent/decide.js'
-import { applyDocumentEvidence, PASSAGE_SEND_LIMIT, passagesToSend, screenPassageQuery, selectScreenPassages } from '../shared/annotation/agent/evidence.js'
-import { chooseGrounding, framesOnPage, groundMentions, skipGrounding, visionOffers, type GroundHit } from '../shared/annotation/agent/ground.js'
-import type { Intent, Mention } from '../shared/annotation/agent/intent.js'
+import type { AnnotationProgress } from '../shared/annotation/agent/annotation-harness.js'
+import { applyIncludedCards, setIncluded, wireCandidate, type ProposalCard } from '../shared/annotation/agent/annotation-resolve.js'
+import type { PlanRow } from '../shared/annotation/agent/compile.js'
 import type { AnnotationProject } from '../shared/annotation/index.js'
-import type { DesignFile, DesignNode } from '../shared/design.js'
+import type { DesignFile } from '../shared/design.js'
 
 const BRIEF_PLACEHOLDER =
   'Create a login page. Email and password are required. Validate email format. On clicking Login, call POST /api/auth/login. If successful, navigate to Dashboard. If credentials are invalid, show an error.'
@@ -27,10 +23,15 @@ export interface AgentModalHost {
   project(): AnnotationProject
   onBusy(busy: boolean): void
   applyProject(project: AnnotationProject, nodeId: string | null): Promise<string | null>
+  selectNode(nodeId: string): void
 }
 
 export interface AgentModal {
   open(request: AgentRequest): void
+}
+
+export interface ReviewHost {
+  selectNode(nodeId: string): void
 }
 
 export function confirmedLayerId(rows: PlanRow[]): string | null {
@@ -38,11 +39,13 @@ export function confirmedLayerId(rows: PlanRow[]): string | null {
   return row?.nodeId ?? null
 }
 
-export function annotationScreenChoices(project: AnnotationProject): ScreenChoice[] {
-  return project.screens.map((screen) => ({
-    id: screen.id,
-    label: screen.route ? `${screen.name} · ${screen.route}` : screen.name
-  }))
+export function annotationScreenChoices(project: AnnotationProject, file?: DesignFile | null): ScreenChoice[] {
+  return project.screens.map((screen) => {
+    const base = screen.route ? `${screen.name} · ${screen.route}` : screen.name
+    if (!file) return { id: screen.id, label: base }
+    const frames = screen.frames.map((frame) => file.nodes[frame.nodeId]?.name).filter((name): name is string => Boolean(name))
+    return { id: screen.id, label: frames.length > 0 ? `${base} · ${frames.join(', ')}` : `${base} · no frame` }
+  })
 }
 
 export function annotationScreenForNode(project: AnnotationProject, file: DesignFile | null, nodeId: string): ScreenChoice | null {
@@ -58,6 +61,17 @@ export function annotationScreenForNode(project: AnnotationProject, file: Design
   return annotationScreenChoices(project).find((choice) => choice.id === screenId) ?? null
 }
 
+export function activateProposal(card: ProposalCard, host: ReviewHost): void {
+  if (card.status === 'wired' && card.nodeId) host.selectNode(card.nodeId)
+}
+
+export function chooseProposalCandidate(cards: ProposalCard[], cardId: string, nodeId: string, host: ReviewHost): ProposalCard[] {
+  const card = cards.find((item) => item.id === cardId)
+  if (!card || card.status !== 'ambiguous' || !card.candidates.some((item) => item.nodeId === nodeId)) return cards
+  host.selectNode(nodeId)
+  return wireCandidate(cards, cardId, nodeId)
+}
+
 function directAnnotationScreen(project: AnnotationProject, nodeId: string): string | null {
   const binding = project.bindings.find((item) => item.nodeId === nodeId)
   if (binding && project.screens.some((screen) => screen.id === binding.screenId)) return binding.screenId
@@ -66,272 +80,254 @@ function directAnnotationScreen(project: AnnotationProject, nodeId: string): str
 
 export function mountAgentModal(root: HTMLElement, host: AgentModalHost): AgentModal {
   const form = required<HTMLFormElement>('#agent-form', root)
-  const screen = required<HTMLElement>('#agent-screen', root)
-  const apis = required<HTMLFieldSetElement>('#agent-apis', root)
-  const documents = required<HTMLFieldSetElement>('#agent-documents', root)
   const brief = required<HTMLTextAreaElement>('#agent-brief', root)
+  const screenChoice = required<HTMLSelectElement>('#agent-screen-choice', root)
   const pageName = required<HTMLElement>('#agent-page', root)
   const result = required<HTMLElement>('#agent-result', root)
   const activity = required<HTMLElement>('#agent-activity', root)
   const status = required<HTMLElement>('#agent-status', root)
-  const questions = required<HTMLElement>('#agent-questions', root)
   const preview = required<HTMLElement>('#agent-preview', root)
   const run = required<HTMLButtonElement>('#agent-run', root)
   const confirm = required<HTMLButtonElement>('#agent-confirm', root)
   const backdrop = required<HTMLButtonElement>('#agent-backdrop', root)
   const cancel = required<HTMLButtonElement>('#agent-cancel', root)
-  let request: AgentRequest | null = null
-  let lockedScreen: ScreenChoice | null = null
+  const drag = required<HTMLElement>('#agent-drag', root)
+  const minimize = required<HTMLButtonElement>('#agent-minimize', root)
+  const resize = required<HTMLButtonElement>('#agent-resize', root)
+  const reviewEmpty = required<HTMLElement>('#agent-review-empty', root)
+  const questions = required<HTMLElement>('#agent-questions', root)
+  const chat = required<HTMLElement>('#agent-chat', root)
+  const threadEl = required<HTMLElement>('#agent-thread', root)
+  const message = required<HTMLTextAreaElement>('#agent-message', root)
+  const send = required<HTMLButtonElement>('#agent-send', root)
   let busy = false
-  let intent: Intent | null = null
-  let hits: GroundHit[] = []
-  let rows: PlanRow[] = []
-  let draft: AnnotationProject | null = null
-  let warnings: string[] = []
-  let plannedScreenId: string | null = null
-  let stages: { label: string; lines: string[] }[] = []
+  let cards: ProposalCard[] = []
+  let skipped: { name: string; reason: string }[] = []
+  let stages: AnnotationProgress[] = []
+  let thread: { role: 'user' | 'assistant'; text: string }[] = []
+  let question: { question: string; choices: string[] } | null = null
+  let lastNode: string | null = null
+  let restoreWidth = 0
+  let restoreHeight = 0
 
   brief.placeholder = BRIEF_PLACEHOLDER
   confirm.disabled = true
-  backdrop.addEventListener('click', close)
-  cancel.addEventListener('click', close)
+  confirm.textContent = 'Apply'
+  window.api.onAnnotationProgress((progress) => {
+    stages = [...stages.filter((item) => item.line !== progress.line), progress]
+    renderActivity()
+  })
+  backdrop.addEventListener('click', () => {
+    void requestClose()
+  })
+  cancel.addEventListener('click', () => {
+    void requestClose()
+  })
   confirm.addEventListener('click', () => {
     void confirmPlan()
   })
-  form.addEventListener('input', invalidate)
-  form.addEventListener('change', invalidate)
+  form.addEventListener('input', () => {
+    refreshRun()
+  })
+  form.addEventListener('change', () => {
+    refreshRun()
+  })
   form.addEventListener('submit', (event) => {
     event.preventDefault()
     void annotate()
   })
+  send.addEventListener('click', () => {
+    void revise()
+  })
+  drag.addEventListener('pointerdown', startDrag)
+  minimize.addEventListener('click', toggleMinimize)
+  resize.addEventListener('pointerdown', startResize)
 
   return { open }
 
-  function open(next: AgentRequest): void {
-    request = next
-    lockedScreen = next.mode === 'selection' && next.nodeId ? annotationScreenForNode(host.project(), host.file(), next.nodeId) : null
-    brief.value = ''
-    clearPlan()
-    setStatus(host.file()?.pendingNodeIds?.length ? 'Node details are still loading. Wait for content loading to complete before AI annotation.' : '')
-    renderPage()
-    renderScreen()
-    renderApis()
-    renderDocuments()
-    refreshRun()
-    root.hidden = false
+  function startDrag(event: PointerEvent): void {
+    if (event.button !== 0) return
+    if (event.target instanceof Element && event.target.closest('button')) return
+    const rect = placeDialog()
+    const origin = { x: event.clientX, y: event.clientY, left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    const move = (next: PointerEvent) => {
+      const left = clamp(origin.left + next.clientX - origin.x, 8, Math.max(8, window.innerWidth - origin.width - 8))
+      const top = clamp(origin.top + next.clientY - origin.y, 8, Math.max(8, window.innerHeight - origin.height - 8))
+      form.style.left = `${left}px`
+      form.style.top = `${top}px`
+    }
+    const stop = () => {
+      drag.removeEventListener('pointermove', move)
+      drag.removeEventListener('pointerup', stop)
+      drag.removeEventListener('pointercancel', stop)
+    }
+    drag.setPointerCapture(event.pointerId)
+    drag.addEventListener('pointermove', move)
+    drag.addEventListener('pointerup', stop)
+    drag.addEventListener('pointercancel', stop)
   }
 
-  function close(): void {
-    if (busy) return
+  function startResize(event: PointerEvent): void {
+    if (event.button !== 0 || form.classList.contains('is-minimized')) return
+    event.preventDefault()
+    const rect = placeDialog()
+    const origin = { x: event.clientX, y: event.clientY, width: rect.width, height: rect.height, left: rect.left, top: rect.top }
+    const move = (next: PointerEvent) => {
+      const width = clamp(origin.width + next.clientX - origin.x, 480, Math.max(480, window.innerWidth - origin.left - 8))
+      const height = clamp(origin.height + next.clientY - origin.y, 320, Math.max(320, window.innerHeight - origin.top - 8))
+      form.style.width = `${width}px`
+      form.style.height = `${height}px`
+    }
+    const stop = () => {
+      resize.removeEventListener('pointermove', move)
+      resize.removeEventListener('pointerup', stop)
+      resize.removeEventListener('pointercancel', stop)
+    }
+    resize.setPointerCapture(event.pointerId)
+    resize.addEventListener('pointermove', move)
+    resize.addEventListener('pointerup', stop)
+    resize.addEventListener('pointercancel', stop)
+  }
+
+  function toggleMinimize(): void {
+    if (form.classList.contains('is-minimized')) {
+      form.classList.remove('is-minimized')
+      form.style.width = `${restoreWidth}px`
+      form.style.height = `${restoreHeight}px`
+      minimize.textContent = 'Minimize'
+      return
+    }
+    const rect = placeDialog()
+    restoreWidth = rect.width
+    restoreHeight = rect.height
+    form.classList.add('is-minimized')
+    form.style.width = '280px'
+    form.style.height = 'auto'
+    minimize.textContent = 'Restore'
+  }
+
+  function placeDialog(): DOMRect {
+    const rect = form.getBoundingClientRect()
+    form.classList.add('is-placed')
+    form.style.left = `${rect.left}px`
+    form.style.top = `${rect.top}px`
+    if (!form.classList.contains('is-minimized')) {
+      form.style.width = `${rect.width}px`
+      form.style.height = `${rect.height}px`
+    }
+    return rect
+  }
+
+  function open(request: AgentRequest): void {
+    const file = host.file()
+    const name = file?.pages.find((item) => item.id === request.pageId)?.name ?? 'this file'
+    pageName.textContent = `Opened from ${name}`
+    form.classList.remove('is-placed', 'is-minimized')
+    form.style.left = ''
+    form.style.top = ''
+    form.style.width = ''
+    form.style.height = ''
+    minimize.textContent = 'Minimize'
+    brief.value = ''
+    renderScreenChoices(request.nodeId)
+    clearPlan()
+    const choices = annotationScreenChoices(host.project(), file)
+    setStatus(file?.pendingNodeIds?.length ? 'Node details are still loading. Wait for content loading to complete before AI annotation.' : choices.length === 0 ? 'Add a screen on the frame in Annotation, then choose it here.' : 'Nothing is saved until you apply.')
+    refreshRun()
+    root.hidden = false
+    brief.focus()
+  }
+
+  async function requestClose(): Promise<void> {
+    if (busy) {
+      await window.api.cancelAnnotationAgent()
+      return
+    }
     root.hidden = true
   }
 
-  function renderPage(): void {
-    const file = host.file()
-    const name = file?.pages.find((item) => item.id === request?.pageId)?.name ?? 'this page'
-    pageName.textContent = `Page · ${name}`
-  }
-
-  function renderScreen(): void {
-    screen.replaceChildren()
-    const choices = annotationScreenChoices(host.project())
-    const label = document.createElement('label')
-    label.textContent = 'Screen'
-    const select = document.createElement('select')
-    select.id = 'agent-screen-choice'
-    const empty = document.createElement('option')
-    empty.value = ''
-    empty.textContent = choices.length > 0 ? 'Choose a screen' : 'Add a screen in Annotation'
-    select.append(empty)
-    for (const choice of choices) {
-      const option = document.createElement('option')
-      option.value = choice.id
-      option.textContent = choice.label
-      if (choice.id === lockedScreen?.id) option.selected = true
-      select.append(option)
-    }
-    label.append(select)
-    screen.append(label)
-    if (request?.mode !== 'selection') return
-    const scope = document.createElement('ul')
-    scope.className = 'agent-scope'
-    for (const node of scopeNodes()) {
-      const item = document.createElement('li')
-      item.textContent = node.text ? `${node.name} — ${node.text}` : node.name
-      scope.append(item)
-    }
-    if (scope.childElementCount > 0) screen.append(caption('Layers considered'), scope)
-  }
-
-  function renderApis(): void {
-    const legend = apis.querySelector('legend')
-    apis.replaceChildren(legend ?? caption('APIs'))
-    const operations = host.project().operations
-    if (operations.length === 0) {
-      const note = document.createElement('p')
-      note.className = 'agent-note'
-      note.textContent = 'Add APIs on the left, then choose them here.'
-      apis.append(note)
-      return
-    }
-    const list = document.createElement('div')
-    list.className = 'agent-api'
-    for (const operation of operations) {
-      const label = document.createElement('label')
-      const input = document.createElement('input')
-      input.type = 'checkbox'
-      input.name = 'operation'
-      input.value = operation.id
-      label.append(input, document.createTextNode(`${operation.method} ${operation.path} · ${operation.name}`))
-      list.append(label)
-    }
-    apis.append(list)
-  }
-
-  function renderDocuments(): void {
-    const legend = documents.querySelector('legend')
-    documents.replaceChildren(legend ?? caption('Documents'))
-    const items = host.project().documents
-    if (items.length === 0) {
-      const note = document.createElement('p')
-      note.className = 'agent-note'
-      note.textContent = 'Add a document on the left, then choose it here.'
-      documents.append(note)
-      return
-    }
-    const list = document.createElement('div')
-    list.className = 'agent-api'
-    for (const item of items) {
-      const label = document.createElement('label')
-      const input = document.createElement('input')
-      input.type = 'checkbox'
-      input.name = 'document'
-      input.value = item.id
-      label.append(input, document.createTextNode(item.name || 'Untitled document'))
-      list.append(label)
-    }
-    documents.append(list)
-  }
-
   async function annotate(): Promise<void> {
-    if (host.file()?.pendingNodeIds?.length) {
+    const file = host.file()
+    if (file?.pendingNodeIds?.length) {
       setStatus('Node details are still loading. Wait for content loading to complete before AI annotation.', true)
       return
     }
-    const chosen = selectedScreen()
-    const operations = selectedOperations()
     const text = brief.value.trim()
-    if (!chosen) {
-      setStatus('Choose a screen.', true)
+    const screenId = selectedScreenId()
+    if (!text || !file || !screenId) {
+      setStatus(!file ? 'Open a design file first.' : !screenId ? 'Choose an annotation screen.' : 'Add a brief.', true)
       return
     }
-    if (operations.length === 0) {
-      setStatus('Choose an API.', true)
-      return
-    }
-    if (!text) {
-      setStatus('Add a brief.', true)
-      return
-    }
-    const record = host.project().screens.find((item) => item.id === chosen.id)
-    if (!record || record.frames.length === 0) {
-      clearPlan()
-      setStatus('Place this screen on a frame first.', true)
-      return
-    }
-    const file = host.file()
-    if (!file || !request) {
-      clearPlan()
-      setStatus('Open a design file first.', true)
-      return
-    }
-    const pageId = request.pageId
-    if (framesOnPage(file, pageId, record.frames).length === 0) {
-      clearPlan()
-      setStatus('This screen is not on the current page.', true)
-      return
-    }
-    const currentPage = file.pages.find((item) => item.id === pageId)?.name ?? 'this page'
     busy = true
     host.onBusy(true)
-    refreshRun()
     clearPlan()
-    setStage('Brief', ['Reading the brief…'])
-    setStage('Page', [pageLine(currentPage)])
+    brief.disabled = true
+    screenChoice.disabled = true
+    refreshRun()
     setStatus('')
     try {
-      const chosenDocuments = selectedDocuments()
-      const screen = { name: record.name, route: record.route }
-      let passages = chosenDocuments.length === 0 ? [] : selectScreenPassages(chosenDocuments, screen, operations)
-      if (passages.length > PASSAGE_SEND_LIMIT) {
-        setStage('Documents', ['Reading the selected document…'])
-        const retrieved = await window.api.retrieveAnnotationDocuments({
-          ...screenPassageQuery(screen, operations),
-          documents: passages.map((passage) => ({ name: passage.documentName, text: passage.text }))
-        })
-        const ranked = retrieved.ok && !retrieved.note ? retrieved.passages : null
-        passages = passagesToSend(passages, ranked)
-      }
-      if (chosenDocuments.length === 0) setStage('Documents', ['No document selected.'])
-      else if (passages.length === 0) setStage('Documents', [NO_SCREEN_PASSAGE])
-      else setStage('Documents', [passageLine(passages, null)])
-      const result = await window.api.parseAnnotationIntent({
-        brief: text,
-        screenName: chosen.label,
-        operations,
-        notes: passages.map((passage) => `${passage.documentName}\n${passage.text}`).join('\n\n')
-      })
-      if (!result.ok) {
-        setStage('Brief', [result.message])
-        setStatus(result.message, true)
-        return
-      }
-      setStage('Brief', [briefLine(result.intent.mentions.length)])
-      warnings = result.warnings
-      plannedScreenId = record.id
-      intent = applyDocumentEvidence(result.intent, passages, operations)
-      setStage('Layers', ['Matching layers…'])
-      const groundInput = {
-        file,
-        pageId,
-        screenFrames: record.frames,
-        selectionId: request.mode === 'selection' ? request.nodeId : null,
-        mentions: intent.mentions
-      }
-      const textHits = groundMentions(groundInput)
-      setStage('Layers', layerLines(textHits).length > 0 ? layerLines(textHits) : ['No mentions to match.'])
-      const batch = visionOffers(groundInput)
-      const imageUrl = batch ? file.nodes[batch.frameId]?.imageUrl : null
-      setStage('Image', ['Reading the frame image…'])
-      let imageNote: string | null = null
-      hits = textHits
-      if (batch && !imageUrl) imageNote = 'Image matching skipped. This frame has no rendered image.'
-      if (batch && imageUrl) {
-        const vision = await window.api.matchAnnotationVision({ imageUrl, offers: batch.offers })
-        if (!vision.ok) imageNote = vision.message
-        else {
-          imageNote = vision.note
-          hits = decide(textHits, batch.offers, vision.picks)
-        }
-      }
-      setStage('Image', [imageLine(imageNote, imageDisagreed(textHits, hits))])
-      setStage('Decision', ['Choosing the annotation…'])
-      publish()
+      const outcome = await window.api.runAnnotationAgent({ brief: text, project: host.project(), file, screenId })
+      cards = outcome.cards
+      skipped = outcome.skipped
+      question = outcome.question
+      renderPreview()
+      setStatus(outcome.ok ? (cards.length > 0 || skipped.length > 0 || question ? 'Nothing is saved until you apply.' : outcome.message || 'No annotations were proposed.') : outcome.message, !outcome.ok)
+      renderThread()
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'AI annotation failed.', true)
     } finally {
       busy = false
+      brief.disabled = false
+      screenChoice.disabled = false
       host.onBusy(false)
       refreshRun()
     }
   }
 
+  async function revise(answer?: string): Promise<void> {
+    const file = host.file()
+    const text = (answer ?? message.value).trim()
+    const screenId = selectedScreenId()
+    if (busy || !text || !file || !screenId || !hasReview()) return
+    thread = [...thread, { role: 'user', text }]
+    message.value = ''
+    renderThread()
+    busy = true
+    host.onBusy(true)
+    refreshRun()
+    try {
+      const outcome = await window.api.runAnnotationAgent({ brief: brief.value.trim(), project: host.project(), file, screenId, message: text, cards })
+      if (!outcome.ok) {
+        thread = [...thread, { role: 'assistant', text: outcome.message }]
+        setStatus(outcome.message, true)
+      } else {
+        cards = outcome.cards
+        skipped = outcome.skipped
+        question = outcome.question
+        thread = [...thread, { role: 'assistant', text: outcome.reply || 'No changes.' }]
+        renderPreview()
+        setStatus('Nothing is saved until you apply.')
+      }
+    } catch (error) {
+      const line = error instanceof Error ? error.message : 'AI annotation failed.'
+      thread = [...thread, { role: 'assistant', text: line }]
+      setStatus(line, true)
+    } finally {
+      busy = false
+      host.onBusy(false)
+      renderThread()
+      refreshRun()
+    }
+  }
+
   async function confirmPlan(): Promise<void> {
-    if (!draft || !applicable(rows) || busy) return
+    if (busy || !cards.some((card) => card.included && card.status === 'wired')) return
     busy = true
     host.onBusy(true)
     refreshRun()
     let saved = false
     try {
-      const message = await host.applyProject(draft, confirmedLayerId(rows))
+      const message = await host.applyProject(applyIncludedCards(host.project(), cards), lastNode)
       if (message) {
         setStatus(message, true)
         return
@@ -346,171 +342,202 @@ export function mountAgentModal(root: HTMLElement, host: AgentModalHost): AgentM
       host.onBusy(false)
       refreshRun()
     }
-    if (saved) close()
+    if (saved) root.hidden = true
   }
 
-  function publish(): void {
-    if (!intent || !plannedScreenId) return
-    const compiled = compilePlan({
-      project: host.project(),
-      screenId: plannedScreenId,
-      scopeRootId: scopeRootId(),
-      intent,
-      hits
-    })
-    draft = compiled.project
-    rows = compiled.rows
-    renderQuestions()
-    renderPreview()
-    const outcome = hits.some((hit) => hit.status === 'ambiguous')
-      ? 'Choose a layer, or skip it.'
-      : applicable(rows)
-        ? 'Review the preview, then confirm.'
-        : 'Nothing new to apply.'
-    setStage('Decision', [outcome])
-    setStatus(outcome)
-    refreshRun()
-  }
-
-  function renderQuestions(): void {
-    questions.replaceChildren(caption('Questions'))
-    const ambiguous = hits.filter((hit): hit is Extract<GroundHit, { status: 'ambiguous' }> => hit.status === 'ambiguous')
-    for (const hit of ambiguous) {
-      const block = document.createElement('div')
-      block.className = 'agent-question'
-      const title = document.createElement('p')
-      title.className = 'agent-note'
-      title.textContent = questionText(hit)
-      const actions = document.createElement('div')
-      actions.className = 'agent-question-actions'
-      for (const candidate of hit.candidates) {
-        const button = document.createElement('button')
-        button.type = 'button'
-        button.textContent = candidate.nodeName
-        button.addEventListener('click', () => {
-          hits = chooseGrounding(hits, hit.key, candidate.nodeId)
-          publish()
-        })
-        actions.append(button)
-      }
-      const skip = document.createElement('button')
-      buttonTypeSkip(skip)
-      skip.addEventListener('click', () => {
-        hits = skipGrounding(hits, hit.key)
-        publish()
-      })
-      actions.append(skip)
-      block.append(title, actions)
-      questions.append(block)
+  function renderActivity(): void {
+    result.hidden = false
+    activity.hidden = stages.length === 0
+    reviewEmpty.hidden = stages.length > 0 || !preview.hidden
+    activity.replaceChildren()
+    for (const stage of stages) {
+      const line = document.createElement('p')
+      line.className = 'agent-note'
+      line.textContent = stage.line
+      activity.append(line)
     }
-    questions.hidden = ambiguous.length === 0
   }
 
   function renderPreview(): void {
     preview.replaceChildren()
-    for (const warning of warnings) preview.append(note(warning))
-    for (const hit of hits) {
-      if (hit.status === 'unresolved') preview.append(note(`No layer matched ${mentionLabel(hit.mention)}.`))
+    for (const item of skipped) preview.append(note(`${item.name}: ${item.reason}`))
+    const groups = new Map<string, ProposalCard[]>()
+    for (const card of cards) {
+      const group = groups.get(card.screenId) ?? []
+      group.push(card)
+      groups.set(card.screenId, group)
     }
-    if (intent && intent.mentions.length === 0 && warnings.length === 0) preview.append(note('No annotations were found in the brief.'))
-    if (rows.length > 0) preview.append(caption('Plan'))
-    const list = document.createElement('ul')
-    list.id = 'agent-mention-list'
-    for (const row of rows) list.append(planRow(row))
-    if (list.childElementCount > 0) preview.append(list)
+    for (const group of groups.values()) {
+      const section = document.createElement('section')
+      section.className = 'agent-screen-group'
+      const heading = document.createElement('h4')
+      heading.textContent = group[0]?.screenName ?? 'Screen'
+      section.append(heading)
+      for (const card of group) section.append(cardView(card))
+      preview.append(section)
+    }
     preview.hidden = preview.childElementCount === 0
+    result.hidden = false
+    reviewEmpty.hidden = !preview.hidden || !activity.hidden || question !== null
+    renderQuestion()
+    renderThread()
   }
 
-  function invalidate(event: Event): void {
-    const target = event.target
-    if (target instanceof Element && questions.contains(target)) return
-    if (draft || hits.length > 0 || stages.length > 0) {
-      clearPlan()
-      setStatus('')
+  function renderQuestion(): void {
+    questions.replaceChildren()
+    if (!question) {
+      questions.hidden = true
+      return
     }
-    refreshRun()
+    questions.hidden = false
+    const caption = document.createElement('p')
+    caption.className = 'agent-caption'
+    caption.textContent = question.question
+    const actions = document.createElement('div')
+    actions.className = 'agent-question-actions'
+    for (const choice of question.choices) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.textContent = choice
+      button.addEventListener('click', () => {
+        void revise(`Use ${choice}.`)
+      })
+      actions.append(button)
+    }
+    questions.append(caption, actions)
+  }
+
+  function hasReview(): boolean {
+    return cards.length > 0 || skipped.length > 0 || question !== null
+  }
+
+  function cardView(card: ProposalCard): HTMLElement {
+    const article = document.createElement('article')
+    article.className = `agent-card is-${card.status}`
+    const header = document.createElement('div')
+    header.className = 'agent-card-title'
+    if (card.status === 'wired') {
+      const label = document.createElement('label')
+      const input = document.createElement('input')
+      input.type = 'checkbox'
+      input.checked = card.included
+      input.addEventListener('click', (event) => {
+        event.stopPropagation()
+      })
+      input.addEventListener('change', () => {
+        cards = setIncluded(cards, card.id, input.checked)
+        refreshRun()
+      })
+      const name = document.createElement('button')
+      name.type = 'button'
+      name.className = 'agent-card-name'
+      name.textContent = card.nodeName || card.label
+      label.append(input)
+      header.append(label, name)
+    } else {
+      const title = document.createElement('p')
+      title.textContent = card.label
+      header.append(title)
+    }
+    const reason = document.createElement('p')
+    reason.className = 'agent-match'
+    reason.textContent = card.reason
+    const summary = document.createElement('p')
+    summary.className = 'agent-note'
+    summary.textContent = card.summary
+    article.append(header, reason, summary)
+    if (card.status === 'wired' && card.nodeId) {
+      article.dataset.nodeId = card.nodeId
+      article.classList.toggle('is-current', card.nodeId === lastNode)
+      article.addEventListener('click', () => {
+        activateProposal(card, host)
+        lastNode = card.nodeId
+        for (const item of preview.querySelectorAll<HTMLElement>('.agent-card')) {
+          item.classList.toggle('is-current', item.dataset.nodeId === card.nodeId)
+        }
+      })
+    }
+    if (card.status === 'ambiguous') {
+      const choices = document.createElement('div')
+      choices.className = 'agent-candidates'
+      for (const candidate of card.candidates) {
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.textContent = `${candidate.nodeName} · ${candidate.reason}`
+        button.addEventListener('click', () => {
+          cards = chooseProposalCandidate(cards, card.id, candidate.nodeId, host)
+          lastNode = candidate.nodeId
+          renderPreview()
+          refreshRun()
+        })
+        choices.append(button)
+      }
+      article.append(choices)
+    }
+    return article
+  }
+
+  function renderThread(): void {
+    threadEl.replaceChildren()
+    for (const item of thread) {
+      const line = document.createElement('p')
+      line.className = item.role === 'user' ? 'agent-chat-user' : 'agent-note'
+      line.textContent = item.role === 'user' ? `You: ${item.text}` : item.text
+      threadEl.append(line)
+    }
+    chat.hidden = !hasReview()
   }
 
   function clearPlan(): void {
-    intent = null
-    hits = []
-    rows = []
-    draft = null
-    warnings = []
-    plannedScreenId = null
+    cards = []
+    skipped = []
     stages = []
-    result.hidden = true
+    thread = []
+    question = null
+    questions.hidden = true
+    questions.replaceChildren()
+    message.value = ''
+    lastNode = null
+    result.hidden = false
     activity.hidden = true
     activity.replaceChildren()
-    questions.hidden = true
-    questions.replaceChildren(caption('Questions'))
     preview.hidden = true
     preview.replaceChildren()
+    reviewEmpty.hidden = false
+    chat.hidden = true
+    threadEl.replaceChildren()
+  }
+
+  function renderScreenChoices(nodeId: string | null): void {
+    const project = host.project()
+    const file = host.file()
+    const choices = annotationScreenChoices(project, file)
+    const preferred = nodeId ? annotationScreenForNode(project, file, nodeId)?.id : undefined
+    screenChoice.replaceChildren()
+    const empty = document.createElement('option')
+    empty.value = ''
+    empty.textContent = choices.length > 0 ? 'Choose a screen' : 'Add a screen on the frame first'
+    screenChoice.append(empty)
+    for (const choice of choices) {
+      const option = document.createElement('option')
+      option.value = choice.id
+      option.textContent = choice.label
+      if (choice.id === preferred) option.selected = true
+      screenChoice.append(option)
+    }
+    if (!preferred && choices.length === 1) screenChoice.value = choices[0]!.id
+  }
+
+  function selectedScreenId(): string | null {
+    const id = screenChoice.value
+    return annotationScreenChoices(host.project()).some((choice) => choice.id === id) ? id : null
   }
 
   function refreshRun(): void {
-    const ready = !busy && selectedScreen() !== null && brief.value.trim().length > 0 && selectedOperations().length > 0
-    run.disabled = !ready
-    confirm.disabled = busy || !draft || !applicable(rows)
-  }
-
-  function scopeRootId(): string | null {
-    const screen = host.project().screens.find((item) => item.id === plannedScreenId)
-    return screen?.frames.find((frame) => frame.role === 'default')?.nodeId ?? screen?.frames[0]?.nodeId ?? null
-  }
-
-  function selectedScreen(): ScreenChoice | null {
-    const select = screen.querySelector<HTMLSelectElement>('#agent-screen-choice')
-    return annotationScreenChoices(host.project()).find((item) => item.id === select?.value) ?? null
-  }
-
-  function selectedDocuments(): { name: string; text: string }[] {
-    const ids = new Set([...documents.querySelectorAll<HTMLInputElement>('input[name="document"]:checked')].map((input) => input.value))
-    return host.project().documents.filter((item) => ids.has(item.id)).map((item) => ({ name: item.name, text: item.text }))
-  }
-
-  function selectedOperations(): IntentOperation[] {
-    const ids = new Set([...apis.querySelectorAll<HTMLInputElement>('input[name="operation"]:checked')].map((input) => input.value))
-    return host.project().operations.filter((operation) => ids.has(operation.id)).map((operation) => ({
-      id: operation.id,
-      method: operation.method,
-      path: operation.path,
-      name: operation.name
-    }))
-  }
-
-  function scopeNodes(): DesignNode[] {
-    const file = host.file()
-    if (!file || !request?.nodeId) return []
-    return walk(file, request.nodeId)
-  }
-
-  function setStage(label: string, lines: string[]): void {
-    const index = stages.findIndex((stage) => stage.label === label)
-    if (index >= 0) stages[index] = { label, lines }
-    else stages.push({ label, lines })
-    result.hidden = false
-    activity.hidden = false
-    const title = result.querySelector('h3')
-    if (title) title.textContent = stages.some((stage) => stageRunning(stage.lines)) ? 'Annotating' : 'Result'
-    activity.replaceChildren()
-    for (const stage of stages) {
-      const block = document.createElement('div')
-      block.className = 'agent-stage'
-      if (stageRunning(stage.lines)) block.classList.add('is-running')
-      if (stage.lines.some((line) => STAGE_WARN.test(line))) block.classList.add('is-warn')
-      const marker = document.createElement('span')
-      marker.className = 'agent-step'
-      marker.setAttribute('aria-hidden', 'true')
-      const body = document.createElement('div')
-      body.className = 'agent-stage-body'
-      const lines = document.createElement('div')
-      lines.className = 'agent-stage-lines'
-      for (const line of stage.lines) lines.append(note(line))
-      body.append(caption(stage.label), lines)
-      block.append(marker, body)
-      activity.append(block)
-    }
+    run.disabled = busy || brief.value.trim().length === 0 || selectedScreenId() === null
+    confirm.disabled = busy || !cards.some((card) => card.included && card.status === 'wired')
+    send.disabled = busy || message.value.trim().length === 0 || selectedScreenId() === null || !hasReview()
+    message.disabled = busy || !hasReview()
   }
 
   function setStatus(message: string, error = false): void {
@@ -519,71 +546,15 @@ export function mountAgentModal(root: HTMLElement, host: AgentModalHost): AgentM
   }
 }
 
-function walk(file: DesignFile, id: string): DesignNode[] {
-  const node = file.nodes[id]
-  if (!node) return []
-  return [node, ...node.childIds.flatMap((child) => walk(file, child))]
-}
-
-function applicable(rows: PlanRow[]): boolean {
-  return rows.some((row) => row.status === 'add' || row.status === 'fill' || row.status === 'unmapped')
-}
-
-function statusLabel(status: PlanStatus): string {
-  if (status === 'fill') return 'fill missing'
-  return status
-}
-
-function questionText(hit: Extract<GroundHit, { status: 'ambiguous' }>): string {
-  return `Which layer is ${mentionLabel(hit.mention)}?`
-}
-
-function mentionLabel(mention: Mention): string {
-  if (mention.kind === 'feature') return mention.role
-  if (mention.kind === 'call') return `${mention.method} ${mention.path}`
-  return mention.label
-}
-
-const STAGE_WARN = /needs a choice|no layer matched|skipped|too long|not running|could not/i
-
-function stageRunning(lines: string[]): boolean {
-  return lines.some((line) => /…|\.\.\.|\b(Reading|Matching|Choosing)\b/.test(line))
-}
-
 function note(text: string): HTMLElement {
   const item = document.createElement('p')
   item.className = 'agent-note'
-  if (STAGE_WARN.test(text)) item.classList.add('is-warn')
   item.textContent = text
   return item
 }
 
-function planRow(row: PlanRow): HTMLElement {
-  const item = document.createElement('li')
-  item.className = 'agent-plan'
-  const name = document.createElement('p')
-  name.className = 'agent-plan-name'
-  name.textContent = row.nodeName || row.label
-  const summary = document.createElement('p')
-  summary.className = 'agent-plan-summary'
-  summary.textContent = row.summary
-  const state = document.createElement('p')
-  state.className = `agent-plan-status is-${row.status}`
-  state.textContent = statusLabel(row.status)
-  item.append(name, summary, state)
-  return item
-}
-
-function buttonTypeSkip(button: HTMLButtonElement): void {
-  button.type = 'button'
-  button.textContent = 'Skip'
-}
-
-function caption(text: string): HTMLElement {
-  const element = document.createElement('p')
-  element.className = 'agent-caption'
-  element.textContent = text
-  return element
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max)
 }
 
 function required<T extends Element>(selector: string, root: ParentNode): T {

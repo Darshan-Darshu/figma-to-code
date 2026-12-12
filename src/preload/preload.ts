@@ -3,6 +3,8 @@ import type { ImportInput, ImportProgress, ImportResult, OpenRecentResult, PageL
 import type { EditDocument, EditLoad, EditSaveResult } from '../shared/edit.js'
 import type { AppSpec, ExportNodeInput, ExportNodeResult, SpecLoad, SpecSaveResult } from '../shared/spec.js'
 import type { IntentInput, IntentResult, RetrieveInput, RetrieveResult, VisionInput, VisionResult } from '../shared/agent.js'
+import type { AnnotationProgress, AnnotationRunRequest } from '../shared/annotation/agent/annotation-harness.js'
+import type { ProposalCard } from '../shared/annotation/agent/annotation-resolve.js'
 import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
 
 contextBridge.exposeInMainWorld('api', {
@@ -26,6 +28,14 @@ contextBridge.exposeInMainWorld('api', {
   exportNode: (input: ExportNodeInput): Promise<ExportNodeResult> => ipcRenderer.invoke('figma:export-node', input),
   renderNodes: (input: RenderNodesInput): Promise<RenderNodesResult> => ipcRenderer.invoke('figma:render-nodes', input),
   parseAnnotationIntent: (input: IntentInput): Promise<IntentResult> => ipcRenderer.invoke('agent:intent', input),
+  runAnnotationAgent: (input: AnnotationRunRequest): Promise<{ ok: boolean; message: string; cards: ProposalCard[]; skipped: { name: string; reason: string }[]; note: string; reply: string; question: { question: string; choices: string[] } | null }> => ipcRenderer.invoke('agent:annotate', input),
+  cancelAnnotationAgent: (): Promise<void> => ipcRenderer.invoke('agent:annotate-cancel'),
+  onAnnotationProgress: (callback: (progress: AnnotationProgress) => void): void => {
+    ipcRenderer.removeAllListeners('agent:annotation-progress')
+    ipcRenderer.on('agent:annotation-progress', (_event, progress: AnnotationProgress) => {
+      callback(progress)
+    })
+  },
   matchAnnotationVision: (input: VisionInput): Promise<VisionResult> => ipcRenderer.invoke('agent:vision', input),
   retrieveAnnotationDocuments: (input: RetrieveInput): Promise<RetrieveResult> => ipcRenderer.invoke('agent:retrieve', input),
   prepareGeneration: (input: GenerationRequest): Promise<GenerationResponse> => ipcRenderer.invoke('generation:prepare', input),

@@ -38,7 +38,7 @@ import {
   type ResizeHandle
 } from './edit-model.js'
 import { mountInspector, type InspectorPaint, type InspectorProperty, type InspectorTarget } from './inspector.js'
-import { markSelected, renderLayerTree, resetLayerState } from './layers.js'
+import { expandLayerAncestors, markSelected, renderLayerTree, resetLayerState } from './layers.js'
 import { detachedTextIds, plateLayerIds, textIsDetached } from './plate.js'
 import { mountToolbar, toolFromShortcut, type ToolName } from './toolbar.js'
 import { applyWheel, openingView, unionBounds, worldPoint, type ViewState } from './view.js'
@@ -475,7 +475,8 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
 
   const select = (id: string | null): void => {
     selectedId = id
-    markSelected(layers, id)
+    if (id && file && pageId && expandLayerAncestors(file.nodes, id)) renderLayers()
+    else markSelected(layers, id)
     placeSelection()
     refreshInspector()
     annotations.focusNode(id)
@@ -494,16 +495,17 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     const bounds = boundsFor(id)
     if (!bounds) return
     const rect = viewport.getBoundingClientRect()
+    const area = clearCanvasArea(rect)
     const left = view.panX + bounds.x * view.zoom
     const top = view.panY + bounds.y * view.zoom
     const right = left + bounds.width * view.zoom
     const bottom = top + bounds.height * view.zoom
     const margin = 24
-    if (left >= margin && top >= margin && right <= rect.width - margin && bottom <= rect.height - margin) return
+    if (left >= area.x + margin && top >= area.y + margin && right <= area.x + area.w - margin && bottom <= area.y + area.h - margin) return
     view = {
       ...view,
-      panX: rect.width / 2 - (bounds.x + bounds.width / 2) * view.zoom,
-      panY: rect.height / 2 - (bounds.y + bounds.height / 2) * view.zoom
+      panX: area.x + area.w / 2 - (bounds.x + bounds.width / 2) * view.zoom,
+      panY: area.y + area.h / 2 - (bounds.y + bounds.height / 2) * view.zoom
     }
     stickToFit = false
     applyTransform()
@@ -737,6 +739,20 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
     space = false
   })
 
+  const pageForNode = (design: DesignFile | null, nodeId: string): string | null => {
+    if (!design) return null
+    let current: string | null = nodeId
+    const seen = new Set<string>()
+    while (current && !seen.has(current)) {
+      const id: string = current
+      seen.add(id)
+      const page = design.pages.find((item) => item.childIds.includes(id))
+      if (page) return page.id
+      current = design.nodes[id]?.parentId ?? null
+    }
+    return null
+  }
+
   const agent = mountAgentModal(elements.agentModal, {
     file: () => file,
     project: () => annotations.project(),
@@ -744,6 +760,13 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       agentBusy = busy
       renderPages()
       annotations.setAgentBusy(busy)
+    },
+    selectNode(nodeId) {
+      const page = pageForNode(file, nodeId)
+      if (page && page !== pageId) showPage(page, false)
+      select(nodeId)
+      revealNode(nodeId)
+      document.querySelector<HTMLButtonElement>('#inspector-tab-annotation')?.click()
     },
     async applyProject(next, nodeId) {
       const saved = await host.saveSpec(next)
@@ -1569,6 +1592,25 @@ export function mountViewer(elements: ViewerElements, host: ViewerHost): Viewer 
       if (!result.ok && generation === saveGeneration) host.setStatus(result.message)
     })
   }
+}
+
+function clearCanvasArea(viewportRect: DOMRect): { x: number; y: number; w: number; h: number } {
+  const full = { x: 0, y: 0, w: viewportRect.width, h: viewportRect.height }
+  const modal = document.querySelector<HTMLElement>('#agent-modal')
+  const dialog = document.querySelector<HTMLElement>('#agent-form')
+  if (!modal || modal.hidden || !dialog) return full
+  const box = dialog.getBoundingClientRect()
+  const left = box.left - viewportRect.left
+  const top = box.top - viewportRect.top
+  const right = box.right - viewportRect.left
+  const bottom = box.bottom - viewportRect.top
+  const regions = [
+    { x: 0, y: 0, w: left, h: viewportRect.height },
+    { x: right, y: 0, w: viewportRect.width - right, h: viewportRect.height },
+    { x: 0, y: 0, w: viewportRect.width, h: top },
+    { x: 0, y: bottom, w: viewportRect.width, h: viewportRect.height - bottom }
+  ].filter((region) => region.w > 120 && region.h > 120)
+  return regions.sort((a, b) => b.w * b.h - a.w * a.h)[0] ?? full
 }
 
 function place(element: HTMLElement, bounds: Bounds): void {

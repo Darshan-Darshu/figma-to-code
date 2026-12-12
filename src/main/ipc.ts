@@ -8,7 +8,8 @@ import { emptyEditDocument, parseEditDocument } from '../renderer/edit-model.js'
 import { emptyProject, loadProject } from '../shared/annotation/index.js'
 import { isIntentInput, isRetrieveInput, isVisionInput, type IntentResult, type RetrieveResult, type VisionResult } from '../shared/agent.js'
 import type { GenerationRequest, GenerationResponse } from '../shared/generation/types.js'
-import { matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './agent/ollama.js'
+import { completeAgentTurn, matchAnnotationVision, parseAnnotationIntent, retrieveDocuments } from './agent/ollama.js'
+import { isAnnotationRunRequest, runAnnotationHarness } from '../shared/annotation/agent/annotation-harness.js'
 import { prepareGeneration, readGenerationState } from './generation/prepare.js'
 import { readProjectFolder, saveProjectFolder } from './generation/project-folder.js'
 import { FigmaApiError, RATE_LIMIT_MESSAGE } from './figma/client.js'
@@ -283,6 +284,39 @@ export function registerFigmaIpc(userData: string): void {
     } catch (error) {
       const message = error instanceof Error ? error.message : 'These layers could not be rendered.'
       return { ok: false, message }
+    }
+  })
+
+  const annotationStops = new Map<number, { stopped: boolean }>()
+
+  ipcMain.handle('agent:annotate-cancel', (event) => {
+    const run = annotationStops.get(event.sender.id)
+    if (run) run.stopped = true
+  })
+
+  ipcMain.handle('agent:annotate', async (event, input: unknown) => {
+    if (!isAnnotationRunRequest(input)) return { ok: false, message: 'Add a brief before annotating.', cards: [], skipped: [], note: '', reply: '', question: null }
+    const flag = { stopped: false }
+    annotationStops.set(event.sender.id, flag)
+    try {
+      const result = await runAnnotationHarness({
+        brief: input.brief,
+        project: input.project,
+        file: input.file,
+        screenId: input.screenId,
+        message: input.message,
+        cards: input.cards,
+        shouldStop: () => flag.stopped,
+        onProgress(progress) {
+          if (!event.sender.isDestroyed()) event.sender.send('agent:annotation-progress', progress)
+        },
+        complete: (messages, tools) => completeAgentTurn(messages, tools)
+      })
+      return { ok: true, message: result.note, ...result }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'AI annotation failed.', cards: [], skipped: [], note: '', reply: '', question: null }
+    } finally {
+      annotationStops.delete(event.sender.id)
     }
   })
 
